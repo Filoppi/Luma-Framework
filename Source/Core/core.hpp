@@ -858,8 +858,12 @@ namespace
 #endif
    }
 
-   // TODO: if this was ever too slow (it is, at least in dev builds because they use the shader folder with all the games), given we iterate through the shader folder which also contains (possibly hundreds of) dumps and our built binaries,
-   // we could split it up in 3 main branches (shaders code, shaders binaries and shaders dump).
+   // Shaders compiled from hlsl are saved in this sub folder of their hlsl directory (e.g. "Luma/<Game>/Compiled/"),
+   // so they can be wiped by deleting the folder, without being mixed up with the pre-built cso files that sit next to the hlsl files.
+   constexpr const char* compiled_shaders_folder_name = "Compiled";
+
+   // TODO: if this was ever too slow (it is, at least in dev builds because they use the shader folder with all the games), given we iterate through the shader folder which also contains (possibly hundreds of) dumps and our compiled shaders,
+   // we could split it up in 3 main branches (shaders code, compiled shaders and shaders dump).
    // Alternatively we could make separate iterators for each main shaders folder, however, we've now gotten it fast enough.
    //
    // Note: the paths here might also be hardcoded in GitHub actions (build scripts)
@@ -1030,58 +1034,67 @@ namespace
       return count;
    }
 
+   // Deletes the shaders we compiled from hlsl (in all the shader directories we'd load from), so they are rebuilt the next time they are loaded.
+   // Pre-built cso files that sit next to the hlsl files are kept.
    // Expects "s_mutex_loading" to make sure we don't try to compile/load any other files we are currently deleting
-   // Note: this will create the "meta" files too!
    void CleanShadersCache()
    {
-      if (!std::filesystem::exists(shaders_path))
+      std::error_code ec;
+      if (!std::filesystem::is_directory(shaders_path, ec))
       {
          return;
       }
 
-      for (const auto& entry : std::filesystem::recursive_directory_iterator(shaders_path)
-         | std::views::filter([](const std::filesystem::directory_entry& e) {
-            return e.is_regular_file() &&
-               (e.path().extension() == ".cso" ||
-                  e.path().extension() == ".meta");
-            }))
+      // Shader directories are either the first level ones (e.g. "Global", "<Game>") or sub directories of them (e.g. "<Game>/Dev").
+      // Only list the content of the directories we'd load from, to avoid going through all the dumps.
+      std::vector<std::filesystem::path> shaders_directories;
+      bool is_global = false;
+      for (const auto& entry : std::filesystem::directory_iterator(shaders_path, ec))
       {
-         bool is_global = false;
-         const auto& entry_path = entry.path();
-         if (!IsValidShadersSubPath(shaders_path, entry_path, is_global))
+         if (!entry.is_directory(ec) || !IsValidShadersSubPath(shaders_path, entry.path() / compiled_shaders_folder_name, is_global))
          {
             continue;
          }
-         if (!entry.is_regular_file())
+         shaders_directories.push_back(entry.path());
+         for (const auto& sub_entry : std::filesystem::directory_iterator(entry.path(), ec))
          {
-            continue;
+            if (sub_entry.is_directory(ec) && sub_entry.path().filename() != compiled_shaders_folder_name && IsValidShadersSubPath(shaders_path, sub_entry.path() / compiled_shaders_folder_name, is_global))
+            {
+               shaders_directories.push_back(sub_entry.path());
+            }
          }
-         const bool is_cso = entry_path.extension().compare(".cso") == 0;
-         const bool is_meta = entry_path.extension().compare(".meta") == 0;
-         if (!entry_path.has_extension() || !entry_path.has_stem() || !(is_cso || is_meta))
-         {
-            continue;
-         }
+      }
 
-         const auto filename_no_extension_string = entry_path.stem().string();
-         
-         if (is_cso)
+      for (const auto& shaders_directory : shaders_directories)
+      {
+         std::filesystem::remove_all(shaders_directory / compiled_shaders_folder_name, ec);
+
+         // Older versions of the mod saved the compiled shaders (and their "meta" files) next to their hlsl files, delete them too.
+         // Pre-built cso files were told apart by having a "!" in their name, or by starting with their hash (e.g. cso files copied from the dumps).
+         std::vector<std::filesystem::path> legacy_compiled_shaders;
+         for (const auto& entry : std::filesystem::directory_iterator(shaders_directory, ec))
          {
-            // If this is named CSO with exclamation mark, it's user pre-built which needs to be skipped
-            if (filename_no_extension_string.find("!") != std::string::npos)
+            const auto& entry_path = entry.path();
+            const bool is_cso = entry_path.extension() == ".cso";
+            if (!entry.is_regular_file(ec) || !(is_cso || entry_path.extension() == ".meta"))
             {
                continue;
             }
+            const auto filename_no_extension_string = entry_path.stem().string();
+            if (is_cso && filename_no_extension_string.find('!') != std::string::npos)
+            {
+               continue;
+            }
+            if (filename_no_extension_string.length() >= (HASH_CHARACTERS_LENGTH + 2) && filename_no_extension_string.starts_with("0x"))
+            {
+               continue;
+            }
+            legacy_compiled_shaders.push_back(entry_path);
          }
-
-#if 1 // Optionally leave any "raw" cso that was likely copied from the dumped shaders folder (these were not compiled from a custom hlsl shader by the same hash)
-         if (filename_no_extension_string.length() >= (HASH_CHARACTERS_LENGTH + 2) && filename_no_extension_string[0] == '0' && filename_no_extension_string[1] == 'x') // Matches "strlen("0x12345678")"
+         for (const auto& legacy_compiled_shader : legacy_compiled_shaders)
          {
-            continue;
+            std::filesystem::remove(legacy_compiled_shader, ec);
          }
-#endif
-
-         std::filesystem::remove(entry_path);
       }
    }
 
@@ -1609,8 +1622,7 @@ namespace
             // Note that if we have two shaders with the same hash but different overall name (e.g. the description part of the shader),
             // whichever is iterated last will load on top of the previous one (whether they are both cso, or cso and hlsl etc).
             // We don't care about "fixing" that because it's not a real world case.
-            const auto filename_hlsl_string = filename_no_extension_string + ".hlsl";
-            if (std::filesystem::exists(filename_hlsl_string)) continue;
+            if (std::filesystem::exists(entry_path.parent_path() / (filename_no_extension_string + ".hlsl"))) continue;
          }
          // Any other case (non hlsl non cso) is already earlied out above
 
@@ -1752,7 +1764,7 @@ namespace
             const std::unique_lock lock(s_mutex_loading); // Don't lock until now as we didn't access any shared data
             auto& custom_shader = custom_shaders_cache[shader_hash]; // Add default initialized shader
             const bool has_custom_shader = (custom_shaders_cache.find(shader_hash) != custom_shaders_cache.end()) && (custom_shader != nullptr); // Weird code...
-            std::wstring trimmed_file_path_cso; // Only valid for hlsl files. Identical for "is_luma_native" files.
+            std::filesystem::path trimmed_file_path_cso; // Only valid for hlsl files. Identical for "is_luma_native" files.
 
             if (is_hlsl)
             {
@@ -1788,7 +1800,7 @@ namespace
                   std::wstring hash_wstring = std::wstring(hash_string.begin(), hash_string.end());
                   file_name_cso.replace(first_hash_pos + 2 /*0x*/, HASH_CHARACTERS_LENGTH, hash_wstring.c_str());
                }
-               trimmed_file_path_cso = entry_path.parent_path() / (file_name_cso + L".cso");
+               trimmed_file_path_cso = entry_path.parent_path() / compiled_shaders_folder_name / (file_name_cso + L".cso");
             }
 
             // Fill up the shader data the first time it's found
@@ -1803,8 +1815,6 @@ namespace
                if (should_load_compiled_shader && reshade::get_config_value(nullptr, NAME_ADVANCED_SETTINGS.c_str(), &config_name[0], preprocessed_hash))
                {
                   // This will load the matching cso if it exists
-                  // TODO: move these to a "Bin" sub folder called "cache"? It'd make everything cleaner (and the "CompileCustomShaders()" could simply nuke a directory then, and we could remove the restriction where hlsl files need to have a name in front of the hash),
-                  // but it would make it harder to manually remove a single specific shader cso we wanted to nuke for test reasons (especially if we exclusively put the hash in their cso name).
                   if (Shader::LoadCompiledShaderFromFile(custom_shader->code, trimmed_file_path_cso.c_str()))
                   {
                      // If both reading the pre-processor hash from config and the compiled shader from disk succeeded, then we are free to continue as if this shader was working
@@ -1957,6 +1967,12 @@ namespace
                   reshade::log::message(reshade::log::level::debug, s.str().c_str());
                }
 #endif
+
+               if (!prevent_shader_cache_saving)
+               {
+                  std::error_code ec;
+                  std::filesystem::create_directories(trimmed_file_path_cso.parent_path(), ec);
+               }
 
                bool error = false;
                Shader::CompileShaderFromFile(
@@ -12128,14 +12144,9 @@ void Init(bool async)
       {
          if (config_version < Globals::VERSION)
          {
-            if (async)
-               s_mutex_loading.lock();
             // NOTE: put behaviour to load previous versions into new ones here
-            CleanShadersCache(); // Force recompile shaders, just for extra safety (theoretically changes are auto detected through the preprocessor, but we can't be certain). We don't need to change the last config serialized shader defines.
-            delete_old_shaders = true;
+            delete_old_shaders = true; // This also cleans the shaders cache, once we know the shaders path
             do_shader_defines_reset = true;
-            if (async)
-               s_mutex_loading.unlock();
          }
          else if (config_version > Globals::VERSION)
          {
@@ -12237,6 +12248,14 @@ void Init(bool async)
    }
 
    shaders_path = GetShadersRootPath(); // Needs to be done after "custom_shaders_path" was set
+   if (delete_old_shaders)
+   {
+      if (async)
+         s_mutex_loading.lock();
+      CleanShadersCache(); // Force recompile shaders, just for extra safety (theoretically changes are auto detected through the preprocessor, but we can't be certain). We don't need to change the last config serialized shader defines.
+      if (async)
+         s_mutex_loading.unlock();
+   }
    // Delete old shaders from previous version
 #if DEVELOPMENT && defined(SOLUTION_DIR) && (!defined(REMOTE_BUILD) || !REMOTE_BUILD)
    // Development shader folder would always be up to date

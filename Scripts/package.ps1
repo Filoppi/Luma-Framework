@@ -51,7 +51,7 @@ function Copy-PackageShaders {
         $destinationPath = Join-Path $Destination $entry.Name
         if ($entry.PSIsContainer) {
             if ($Mount -eq $Project -and $entry.Name -like "Dump*") { continue }
-            if ($entry.Name -in @("Unused", "Dev", "Sample")) { continue }
+            if ($entry.Name -in @("Unused", "Dev", "Sample", "Compiled")) { continue }
             if (-not $RelativePath -and $Mount -eq "Global" -and $entry.Name -eq "Textures" -and -not $useLumaFastNoise) { continue }
             Copy-PackageShaders -Source $entry.FullName -Destination $destinationPath -Mount $Mount -RelativePath $relative
             continue
