@@ -266,7 +266,7 @@ namespace
    std::recursive_mutex s_mutex_dumping;
    // For "custom_shaders_cache", "pipelines_to_reload". In general for loading shaders from disk and compiling them
    recursive_shared_mutex s_mutex_loading;
-   // Mutex for created shader DX objects (and "created_native_shaders")
+   // Mutex for created shader DX objects (and for "created_native_shaders" and "native_shaders_definitions")
    std::shared_mutex s_mutex_shader_objects;
    // Mutex for shader defines ("shader_defines_data", "code_shaders_defines", "shader_defines_data_index")
    std::shared_mutex s_mutex_shader_defines;
@@ -508,7 +508,7 @@ namespace
    // A list of luma native shader definitions, to be later compiled in the device data. The hash can be used globally to identify and retrieve them (they need to be unique!).
    // We define the shader name and the file shader because we can make different permutations out of the same code file.
    // Games can add shaders to this list, though they should generally not remove from it.
-   // Do not edit this after init, it's not thread safe.
+   // Needs "s_mutex_shader_objects", except on initialization, where it's safe for edits.
    // As of now, these need the "Luma_" prefix in the file.
    std::unordered_map<uint32_t, ShaderDefinition> native_shaders_definitions =
    {
@@ -1516,7 +1516,7 @@ namespace
          }
 
          const auto filename_no_extension_string = entry_path.stem().string();
-         std::vector<std::pair<std::string, const ShaderDefinition*>> shader_definitions_and_hashes;
+         std::vector<std::pair<std::string, std::optional<ShaderDefinition>>> shader_definitions_and_hashes;
          std::string shader_target;
 
          bool is_luma_native = is_global;
@@ -1542,12 +1542,13 @@ namespace
 
             if (is_luma_native)
             {
+               const std::shared_lock lock_shader_objects(s_mutex_shader_objects);
                for (const auto& native_shader_definition : native_shaders_definitions)
                {
                   if (native_shader_definition.second.file_name == filename_no_extension_string)
                   {
                      // Add the shader target type, to make sure the same luma native shader names can be used with different shader types (by generating a different hash for it)
-                     shader_definitions_and_hashes.emplace_back(std::make_pair(Shader::Hash_NumToStr(native_shader_definition.first), &native_shader_definition.second)); // Store a pointer to the shader definition, "native_shaders_definitions" is immutable at this point
+                     shader_definitions_and_hashes.emplace_back(std::make_pair(Shader::Hash_NumToStr(native_shader_definition.first), native_shader_definition.second)); // Copy the definition, as "native_shaders_definitions" can be edited from other threads
                   }
                }
             }
@@ -1579,12 +1580,12 @@ namespace
                      if (this_redirected_shader_hashes != redirected_shader_hashes.end())
                      {
                         for (const auto& redirected_shader_hash : this_redirected_shader_hashes->second)
-                           shader_definitions_and_hashes.emplace_back(std::make_pair(redirected_shader_hash, nullptr));
+                           shader_definitions_and_hashes.emplace_back(std::make_pair(redirected_shader_hash, std::nullopt));
                      }
                   }
                   else
                   {
-                     shader_definitions_and_hashes.emplace_back(std::make_pair(current_hash, nullptr)); // The definition here is not needed as none of the data is defined at the moment
+                     shader_definitions_and_hashes.emplace_back(std::make_pair(current_hash, std::nullopt)); // The definition here is not needed as none of the data is defined at the moment
                   }
                   next_hash_pos = filename_no_extension_string.find("0x", next_hash_pos + 1);
                } while (next_hash_pos != std::string::npos);
@@ -1613,7 +1614,7 @@ namespace
                reshade::log::message(reshade::log::level::warning, s.str().c_str());
                continue;
             }
-            shader_definitions_and_hashes.emplace_back(std::make_pair(filename_no_extension_string.substr(hash_pos + 2 /*0x*/, HASH_CHARACTERS_LENGTH), nullptr));
+            shader_definitions_and_hashes.emplace_back(std::make_pair(filename_no_extension_string.substr(hash_pos + 2 /*0x*/, HASH_CHARACTERS_LENGTH), std::nullopt));
 
             // Only directly load the cso if no hlsl by the same name exists,
             // which implies that we either did not ship the hlsl and shipped the pre-compiled cso(s),
@@ -10029,6 +10030,7 @@ namespace
 
                   if (selected_custom_shader->is_luma_native)
                   {
+                     const std::shared_lock lock_shader_objects(s_mutex_shader_objects);
                      for (const auto& native_shader_definition : native_shaders_definitions)
                      {
                         if (native_shader_definition.second.file_name == selected_custom_shader->definition.file_name

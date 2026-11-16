@@ -557,8 +557,14 @@ namespace Mcp
          }
          else if (entry.custom_shader_hash != 0)
          {
-            if (const auto definition = native_shaders_definitions.find(entry.custom_shader_hash); definition != native_shaders_definitions.end())
-               w->Field("luma_shader", definition->second.file_name);
+            const char* luma_shader_name = nullptr;
+            {
+               const std::shared_lock lock_shader_objects(s_mutex_shader_objects);
+               if (const auto definition = native_shaders_definitions.find(entry.custom_shader_hash); definition != native_shaders_definitions.end())
+                  luma_shader_name = definition->second.file_name;
+            }
+            if (luma_shader_name)
+               w->Field("luma_shader", luma_shader_name);
             if (const auto* custom_shader = FindNativeShader(entry.custom_shader_hash))
                WriteCustomShader(w, *custom_shader, false);
          }

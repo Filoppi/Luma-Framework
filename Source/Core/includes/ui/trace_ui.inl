@@ -1750,8 +1750,15 @@ namespace UI
                                  }
                               }
 
-                              if (const auto definition = native_shaders_definitions.find(draw_call_data.custom_shader_hash); is_luma_pass && definition != native_shaders_definitions.end() && definition->second.file_name)
-                                 ImGui::Text("Luma Shader: %s", definition->second.file_name);
+                              const char* luma_shader_name = nullptr;
+                              if (is_luma_pass)
+                              {
+                                 const std::shared_lock lock_shader_objects(s_mutex_shader_objects);
+                                 if (const auto definition = native_shaders_definitions.find(draw_call_data.custom_shader_hash); definition != native_shaders_definitions.end())
+                                    luma_shader_name = definition->second.file_name;
+                              }
+                              if (luma_shader_name)
+                                 ImGui::Text("Luma Shader: %s", luma_shader_name);
 
                               if (pipeline)
                               {
