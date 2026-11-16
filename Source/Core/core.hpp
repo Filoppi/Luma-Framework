@@ -60,6 +60,7 @@
 #include <functional>
 #include <regex>
 #include <ranges>
+#include <future>
 
 // DirectX dependencies
 #include <DirectXMath.h>
@@ -9556,6 +9557,10 @@ namespace
    }
 #pragma optimize("", on) // Restore the previous state
 
+#if DEVELOPMENT && ALLOW_SHADERS_DUMPING
+#include "includes/decompiler.inl"
+#endif
+
 #if LUMA_PATCH_PROVIDERS & (LUMA_PATCH_PROVIDER_BYTECODE_ASYNC | LUMA_PATCH_PROVIDER_RECIPE_ASYNC)
    void AutoLoadShaders(DeviceData* device_data)
    {
@@ -9892,6 +9897,9 @@ namespace
          ImGui::PopID();
       }
 #endif // DEVELOPMENT
+#if DEVELOPMENT && ALLOW_SHADERS_DUMPING
+      Decompiler::Update(device_data);
+#endif
       if (ImGui::BeginTabBar("##TabBar", ImGuiTabBarFlags_None))
       {
          bool open_settings_tab = false;

@@ -657,6 +657,7 @@
   <ItemGroup>
     <None Include="includes\resource_upgrades.inl" />
     <None Include="includes\mcp_server.inl" />
+    <None Include="includes\decompiler.inl" />
     <None Include="includes\trace.inl" />
     <None Include="includes\ui\trace_ui.inl" />
   </ItemGroup>

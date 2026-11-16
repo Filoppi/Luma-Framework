@@ -1803,6 +1803,30 @@ namespace UI
                                     ImGui::SetTooltip("Recompile and/or load/unload the custom shader that replaces the original one.");
                                  }
 
+#if ALLOW_SHADERS_DUMPING
+                                 // Game shaders that have no replacement, neither loaded nor as a file
+                                 const uint32_t decompile_shader_hash = pipeline->shader_hashes.empty() ? 0 : pipeline->shader_hashes[0];
+                                 const bool decompiling = decompile_shader_hash != 0 && Decompiler::IsRunning(decompile_shader_hash);
+                                 if (decompile_shader_hash != 0 && (decompiling || (!custom_shader && !pipeline->cloned && !Decompiler::HasShaderFile(decompile_shader_hash))))
+                                 {
+                                    ImGui::SameLine();
+                                    ImGui::BeginDisabled(decompiling);
+                                    if (ImGui::Button(decompiling ? "Decompiling..." : "Decompile"))
+                                    {
+                                       Decompiler::Start(pipeline_handle, decompile_shader_hash, pipeline->custom_name);
+                                    }
+                                    ImGui::EndDisabled();
+                                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                                    {
+                                       ImGui::SetTooltip("Decompiles the dumped shader with 3DMigoto into an hlsl in the game shaders folder (named after the \"Shader Custom Name\"), then loads it.");
+                                    }
+                                 }
+                                 if (!Decompiler::status.empty() && !pipeline->shader_hashes.empty() && Decompiler::status_shader_hash == pipeline->shader_hashes[0])
+                                 {
+                                    ImGui::TextUnformatted(Decompiler::status.c_str());
+                                 }
+#endif
+
                                  bool copy_shader_hash = false;
                                  bool copy_shader_hash_exclude_0x = true;
                                  copy_shader_hash |= ImGui::Button("Copy Shader Hash to Clipboard");
