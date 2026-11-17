@@ -5418,7 +5418,18 @@ namespace
                if (Trace::debug_draw_auto_gamma)
                {
                   // TODO: if this is depth and depth is inverted (or not), should we flip the gamma direction? Gamma to linear looks good on direct/linear depth
-                  if (!IsLinearFormat(device_data.debug_draw_texture_format)) // We don't use the view format as we create a new view with the native format
+                  // The game told us how the command list color was encoded when the texture was copied, trust that for color textures
+                  if (device_data.debug_draw_texture_display_encoding != DisplayEncodingType::Unknown && IsRGBAFormat(device_data.debug_draw_texture_format, false))
+                  {
+                     Trace::debug_draw_options &= ~(uint32_t)Trace::DebugDrawTextureOptionsMask::LinearToGamma;
+                     Trace::debug_draw_options &= ~(uint32_t)Trace::DebugDrawTextureOptionsMask::GammaToLinear;
+                     // sRGB views already decode on sampling
+                     if (device_data.debug_draw_texture_display_encoding == DisplayEncodingType::sRGB && !IsLinearFormat(device_data.debug_draw_texture_format))
+                     {
+                        Trace::debug_draw_options |= (uint32_t)Trace::DebugDrawTextureOptionsMask::GammaToLinear;
+                     }
+                  }
+                  else if (!IsLinearFormat(device_data.debug_draw_texture_format)) // We don't use the view format as we create a new view with the native format
                   {
                      Trace::debug_draw_options |= (uint32_t)Trace::DebugDrawTextureOptionsMask::GammaToLinear;
                   }
@@ -10459,12 +10470,14 @@ namespace
 
                         device_data.debug_draw_texture = selected_resource.get();
                         device_data.debug_draw_texture_format = selected_texture_format;
+                        device_data.debug_draw_texture_display_encoding = DisplayEncodingType::Unknown;
                         device_data.debug_draw_texture_size = selected_texture_size;
                      }
                      else // Disabled
                      {
                         device_data.debug_draw_texture = nullptr;
                         device_data.debug_draw_texture_format = DXGI_FORMAT_UNKNOWN;
+                        device_data.debug_draw_texture_display_encoding = DisplayEncodingType::Unknown;
                         device_data.debug_draw_texture_size = {};
                      }
                   }

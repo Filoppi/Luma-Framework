@@ -774,7 +774,7 @@ namespace Trace
          const uint32_t name_hash = Math::CompileTimeStringHash(name);
          if (debug_draw_custom_pass == name_hash && (debug_draw_pipeline_target_thread == std::thread::id() || debug_draw_pipeline_target_thread == std::this_thread::get_id())
              && IsTargetInstance(debug_draw_custom_pass_instance, debug_draw_pipeline_target_instance))
-            CopyDebugDrawTexture(debug_draw_mode, debug_draw_view_index, native_device_context, *device_data, stage == reshade::api::shader_stage::compute);
+            CopyDebugDrawTexture(debug_draw_mode, debug_draw_view_index, native_device_context, *device_data, native_device_context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE ? device_data->primary_command_list_data : nullptr, stage == reshade::api::shader_stage::compute);
          if (track_buffer_custom_pass == name_hash && IsTargetInstance(track_buffer_custom_pass_instance, track_buffer_pipeline_target_instance))
             TrackConstantBuffer(native_device_context, *device_data, stage);
          if (!running)
@@ -989,7 +989,7 @@ namespace Trace
       }
    }
 
-   bool CopyDebugDrawTexture(DebugDrawMode debug_draw_mode, int32_t debug_draw_view_index, ID3D11DeviceContext* native_device_context, DeviceData& device_data, bool is_dispatch)
+   bool CopyDebugDrawTexture(DebugDrawMode debug_draw_mode, int32_t debug_draw_view_index, ID3D11DeviceContext* native_device_context, DeviceData& device_data, const CommandListData* cmd_list_data, bool is_dispatch)
    {
       com_ptr<ID3D11Device> native_device_ptr;
       native_device_context->GetDevice(&native_device_ptr);
@@ -1160,6 +1160,7 @@ namespace Trace
          if (SUCCEEDED(hr) && device_data.debug_draw_texture)
          {
             native_device_context->CopyResource(device_data.debug_draw_texture.get(), texture_resource.get());
+            device_data.debug_draw_texture_display_encoding = cmd_list_data ? cmd_list_data->display_encoding : DisplayEncodingType::Unknown;
             return true;
          }
          else
@@ -1172,7 +1173,7 @@ namespace Trace
 
    bool CopyDebugDrawTexture(DebugDrawMode debug_draw_mode, int32_t debug_draw_view_index, reshade::api::command_list* cmd_list, bool is_dispatch)
    {
-      return CopyDebugDrawTexture(debug_draw_mode, debug_draw_view_index, (ID3D11DeviceContext*)(cmd_list->get_native()), *cmd_list->get_device()->get_private_data<DeviceData>(), is_dispatch);
+      return CopyDebugDrawTexture(debug_draw_mode, debug_draw_view_index, (ID3D11DeviceContext*)(cmd_list->get_native()), *cmd_list->get_device()->get_private_data<DeviceData>(), cmd_list->get_private_data<CommandListData>(), is_dispatch);
    }
 
    bool MapBufferData(com_ptr<ID3D11Buffer>& cb, ID3D11DeviceContext* native_device_context, std::vector<float>& buffer_data, UINT byte_width)
@@ -1347,7 +1348,7 @@ namespace Trace
             post_draw_state = CacheState(native_device_context, device_data, game_draw.is_dispatch);
             RestoreState(native_device_context, game_draw.pre_draw_state, game_draw.is_dispatch);
          }
-         CopyDebugDrawTexture(debug_draw_mode, debug_draw_view_index, native_device_context, device_data, game_draw.is_dispatch);
+         CopyDebugDrawTexture(debug_draw_mode, debug_draw_view_index, native_device_context, device_data, &cmd_list_data, game_draw.is_dispatch);
          if (read_original)
             RestoreState(native_device_context, post_draw_state, game_draw.is_dispatch);
          drawn = true;
@@ -1512,6 +1513,7 @@ namespace Trace
       device_data.debug_draw_frozen_draw_state_stack.reset(); // It might store the state of another type of pass ("DrawStateStack<DrawStateStackType::Compute>" or "DrawStateStack<DrawStateStackType::ExtendedGraphics>")
       device_data.debug_draw_texture = nullptr;
       device_data.debug_draw_texture_format = DXGI_FORMAT_UNKNOWN;
+      device_data.debug_draw_texture_display_encoding = DisplayEncodingType::Unknown;
       device_data.debug_draw_texture_size = {};
    }
 

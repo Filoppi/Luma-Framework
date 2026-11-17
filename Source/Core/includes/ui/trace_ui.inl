@@ -2369,6 +2369,7 @@ namespace UI
          device_data.debug_draw_frozen_draw_state_stack.reset();
          device_data.debug_draw_texture = nullptr;
          device_data.debug_draw_texture_format = DXGI_FORMAT_UNKNOWN;
+         device_data.debug_draw_texture_display_encoding = DisplayEncodingType::Unknown;
          device_data.debug_draw_texture_size = {};
       }
       ImGui::SameLine();
@@ -2714,6 +2715,7 @@ namespace UI
          if (ImGui::Checkbox("Debug Draw: Auto Clear Texture", &Trace::debug_draw_auto_clear_texture)) // Is it persistent or not (in case the target texture stopped being found on newer frames). We could also "freeze" it and stop updating it, but we don't need that for now.
          {
             device_data.debug_draw_texture_format = DXGI_FORMAT_UNKNOWN;
+            device_data.debug_draw_texture_display_encoding = DisplayEncodingType::Unknown;
             device_data.debug_draw_texture_size = {};
          }
       }

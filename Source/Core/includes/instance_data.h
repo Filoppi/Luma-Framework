@@ -58,6 +58,17 @@ enum class ShaderReplaceDrawType
    NaN,
    // TODO: Add a way to draw on a black render target to see the raw difference? Add a way to only draw 1 on alpha or RGB? Not very needed.
 };
+#if DEVELOPMENT
+// How the color currently being rendered in a command list is encoded, set by games where known.
+// Only used to pick the debug draw texture gamma automatically, it's fine if it's occasionally wrong.
+enum class DisplayEncodingType : uint8_t
+{
+   Unknown,
+   Linear,
+   sRGB,
+};
+#endif // DEVELOPMENT
+
 enum class ShaderCustomDepthStencilType
 {
    None,
@@ -87,6 +98,11 @@ struct __declspec(uuid("90d9d05b-fdf5-44ee-8650-3bfd0810667a")) CommandListData
    // Force resource scaling to output resolution for this command list (set during recording).
    // Used when has_drawn_sr isn't available during recording, potential issue if sr fails to draw.
    bool force_scale = false;
+
+#if DEVELOPMENT
+   // Not carried over when a secondary command list is executed on the primary one (we assume the main rendering happens on the primary one)
+   DisplayEncodingType display_encoding = DisplayEncodingType::Unknown;
+#endif // DEVELOPMENT
 
    reshade::api::pipeline pipeline_state_original_compute_shader = reshade::api::pipeline(0);
    reshade::api::pipeline pipeline_state_original_vertex_shader = reshade::api::pipeline(0);
@@ -437,6 +453,7 @@ struct __declspec(uuid("cfebf6d4-d184-4e1a-ac14-09d088e560ca")) DeviceData
    std::shared_ptr<void> debug_draw_frozen_draw_state_stack;
    com_ptr<ID3D11Resource> debug_draw_texture;
    DXGI_FORMAT debug_draw_texture_format = DXGI_FORMAT_UNKNOWN; // The view format, not the texture format
+   DisplayEncodingType debug_draw_texture_display_encoding = DisplayEncodingType::Unknown; // Of the command list the texture was copied from
    uint4 debug_draw_texture_size = {}; // 3rd and 4th channels are Array/MS/Mips
 
    struct TrackBufferData
