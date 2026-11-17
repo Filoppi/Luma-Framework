@@ -64,7 +64,13 @@
     <LumaZydisRoot>$(MSBuildThisFileDirectory)..\External\zydis</LumaZydisRoot>
   </PropertyGroup>
 
-  <ItemGroup Condition="'$(UseLumaSafetyHook)'=='true'">
+  <!-- Add implementation sources only during the build, so the IDE does not list them. -->
+  <PropertyGroup>
+    <ComputeCompileInputsTargets>LumaAddSafetyHookSources;$(ComputeCompileInputsTargets)</ComputeCompileInputsTargets>
+  </PropertyGroup>
+  <Target Name="LumaAddSafetyHookSources" AfterTargets="BuildGenerateSources" BeforeTargets="ClCompile"
+          Condition="'$(UseLumaSafetyHook)'=='true'">
+  <ItemGroup>
     <ClCompile Include="$(LumaSafetyHookRoot)\src\allocator.cpp">
       <ObjectFileName>$(IntDir)safetyhook\</ObjectFileName>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
@@ -110,7 +116,6 @@
     <!-- Zydis and Zycore have files with the same name (e.g. "String.c"), so they need separate object folders -->
     <ClCompile Include="$(LumaZydisRoot)\src\Decoder.c">
       <ObjectFileName>$(IntDir)zydis\</ObjectFileName>
-      <AdditionalIncludeDirectories>$(LumaZydisRoot)\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <CompileAs>CompileAsC</CompileAs>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <ForcedIncludeFiles></ForcedIncludeFiles>
@@ -118,7 +123,6 @@
     </ClCompile>
     <ClCompile Include="$(LumaZydisRoot)\src\DecoderData.c">
       <ObjectFileName>$(IntDir)zydis\</ObjectFileName>
-      <AdditionalIncludeDirectories>$(LumaZydisRoot)\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <CompileAs>CompileAsC</CompileAs>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <ForcedIncludeFiles></ForcedIncludeFiles>
@@ -126,7 +130,6 @@
     </ClCompile>
     <ClCompile Include="$(LumaZydisRoot)\src\Disassembler.c">
       <ObjectFileName>$(IntDir)zydis\</ObjectFileName>
-      <AdditionalIncludeDirectories>$(LumaZydisRoot)\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <CompileAs>CompileAsC</CompileAs>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <ForcedIncludeFiles></ForcedIncludeFiles>
@@ -134,7 +137,6 @@
     </ClCompile>
     <ClCompile Include="$(LumaZydisRoot)\src\Encoder.c">
       <ObjectFileName>$(IntDir)zydis\</ObjectFileName>
-      <AdditionalIncludeDirectories>$(LumaZydisRoot)\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <CompileAs>CompileAsC</CompileAs>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <ForcedIncludeFiles></ForcedIncludeFiles>
@@ -142,7 +144,6 @@
     </ClCompile>
     <ClCompile Include="$(LumaZydisRoot)\src\EncoderData.c">
       <ObjectFileName>$(IntDir)zydis\</ObjectFileName>
-      <AdditionalIncludeDirectories>$(LumaZydisRoot)\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <CompileAs>CompileAsC</CompileAs>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <ForcedIncludeFiles></ForcedIncludeFiles>
@@ -150,7 +151,6 @@
     </ClCompile>
     <ClCompile Include="$(LumaZydisRoot)\src\Formatter.c">
       <ObjectFileName>$(IntDir)zydis\</ObjectFileName>
-      <AdditionalIncludeDirectories>$(LumaZydisRoot)\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <CompileAs>CompileAsC</CompileAs>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <ForcedIncludeFiles></ForcedIncludeFiles>
@@ -158,7 +158,6 @@
     </ClCompile>
     <ClCompile Include="$(LumaZydisRoot)\src\FormatterATT.c">
       <ObjectFileName>$(IntDir)zydis\</ObjectFileName>
-      <AdditionalIncludeDirectories>$(LumaZydisRoot)\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <CompileAs>CompileAsC</CompileAs>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <ForcedIncludeFiles></ForcedIncludeFiles>
@@ -166,7 +165,6 @@
     </ClCompile>
     <ClCompile Include="$(LumaZydisRoot)\src\FormatterBase.c">
       <ObjectFileName>$(IntDir)zydis\</ObjectFileName>
-      <AdditionalIncludeDirectories>$(LumaZydisRoot)\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <CompileAs>CompileAsC</CompileAs>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <ForcedIncludeFiles></ForcedIncludeFiles>
@@ -174,7 +172,6 @@
     </ClCompile>
     <ClCompile Include="$(LumaZydisRoot)\src\FormatterBuffer.c">
       <ObjectFileName>$(IntDir)zydis\</ObjectFileName>
-      <AdditionalIncludeDirectories>$(LumaZydisRoot)\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <CompileAs>CompileAsC</CompileAs>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <ForcedIncludeFiles></ForcedIncludeFiles>
@@ -182,7 +179,6 @@
     </ClCompile>
     <ClCompile Include="$(LumaZydisRoot)\src\FormatterIntel.c">
       <ObjectFileName>$(IntDir)zydis\</ObjectFileName>
-      <AdditionalIncludeDirectories>$(LumaZydisRoot)\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <CompileAs>CompileAsC</CompileAs>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <ForcedIncludeFiles></ForcedIncludeFiles>
@@ -190,7 +186,6 @@
     </ClCompile>
     <ClCompile Include="$(LumaZydisRoot)\src\MetaInfo.c">
       <ObjectFileName>$(IntDir)zydis\</ObjectFileName>
-      <AdditionalIncludeDirectories>$(LumaZydisRoot)\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <CompileAs>CompileAsC</CompileAs>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <ForcedIncludeFiles></ForcedIncludeFiles>
@@ -198,7 +193,6 @@
     </ClCompile>
     <ClCompile Include="$(LumaZydisRoot)\src\Mnemonic.c">
       <ObjectFileName>$(IntDir)zydis\</ObjectFileName>
-      <AdditionalIncludeDirectories>$(LumaZydisRoot)\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <CompileAs>CompileAsC</CompileAs>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <ForcedIncludeFiles></ForcedIncludeFiles>
@@ -206,7 +200,6 @@
     </ClCompile>
     <ClCompile Include="$(LumaZydisRoot)\src\Register.c">
       <ObjectFileName>$(IntDir)zydis\</ObjectFileName>
-      <AdditionalIncludeDirectories>$(LumaZydisRoot)\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <CompileAs>CompileAsC</CompileAs>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <ForcedIncludeFiles></ForcedIncludeFiles>
@@ -214,7 +207,6 @@
     </ClCompile>
     <ClCompile Include="$(LumaZydisRoot)\src\Segment.c">
       <ObjectFileName>$(IntDir)zydis\</ObjectFileName>
-      <AdditionalIncludeDirectories>$(LumaZydisRoot)\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <CompileAs>CompileAsC</CompileAs>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <ForcedIncludeFiles></ForcedIncludeFiles>
@@ -222,7 +214,6 @@
     </ClCompile>
     <ClCompile Include="$(LumaZydisRoot)\src\SharedData.c">
       <ObjectFileName>$(IntDir)zydis\</ObjectFileName>
-      <AdditionalIncludeDirectories>$(LumaZydisRoot)\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <CompileAs>CompileAsC</CompileAs>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <ForcedIncludeFiles></ForcedIncludeFiles>
@@ -230,7 +221,6 @@
     </ClCompile>
     <ClCompile Include="$(LumaZydisRoot)\src\String.c">
       <ObjectFileName>$(IntDir)zydis\</ObjectFileName>
-      <AdditionalIncludeDirectories>$(LumaZydisRoot)\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <CompileAs>CompileAsC</CompileAs>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <ForcedIncludeFiles></ForcedIncludeFiles>
@@ -238,7 +228,6 @@
     </ClCompile>
     <ClCompile Include="$(LumaZydisRoot)\src\Utils.c">
       <ObjectFileName>$(IntDir)zydis\</ObjectFileName>
-      <AdditionalIncludeDirectories>$(LumaZydisRoot)\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <CompileAs>CompileAsC</CompileAs>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <ForcedIncludeFiles></ForcedIncludeFiles>
@@ -246,7 +235,6 @@
     </ClCompile>
     <ClCompile Include="$(LumaZydisRoot)\src\Zydis.c">
       <ObjectFileName>$(IntDir)zydis\</ObjectFileName>
-      <AdditionalIncludeDirectories>$(LumaZydisRoot)\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <CompileAs>CompileAsC</CompileAs>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <ForcedIncludeFiles></ForcedIncludeFiles>
@@ -344,6 +332,12 @@
       <TreatWarningAsError>false</TreatWarningAsError>
     </ClCompile>
   </ItemGroup>
+    <ItemGroup>
+      <ClCompile>
+        <AdditionalIncludeDirectories Condition="$([System.String]::Copy('%(ClCompile.Identity)').StartsWith('$(LumaZydisRoot)\src\'))">$(LumaZydisRoot)\src;%(ClCompile.AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      </ClCompile>
+    </ItemGroup>
+  </Target>
 
   <ItemDefinitionGroup>
     <ClCompile>
