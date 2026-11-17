@@ -30,7 +30,7 @@ namespace
    ShaderHashesList shader_hashes_SSAO;      // Added SSAO list
    ShaderHashesList shader_hashes_Dithering; // Dithering shader list
    ShaderHashesList shader_hashes_tonemap_candidates;
-   ShaderHashesList shader_hashes_tonemap_lut_candidates;
+   ShaderHashesList shader_hashes_combined_lut_candidates;
 
    // Final ScreenPercentage upscale pass. Its input is the internal render
    // resolution and its output is the backbuffer, which makes it the only slot
@@ -422,7 +422,7 @@ public:
       {
          if (type == reshade::api::pipeline_subobject_type::pixel_shader)
          {
-            shader_hashes_tonemap_lut_candidates.pixel_shaders.emplace(uint32_t(shader_hash));
+            shader_hashes_combined_lut_candidates.pixel_shaders.emplace(uint32_t(shader_hash));
             // Automatically upgrade these!!!
             auto_texture_format_upgrade_shader_hashes.try_emplace(
                uint32_t(shader_hash),
@@ -431,7 +431,7 @@ public:
          }
          else
          {
-            shader_hashes_tonemap_lut_candidates.compute_shaders.emplace(uint32_t(shader_hash));
+            shader_hashes_combined_lut_candidates.compute_shaders.emplace(uint32_t(shader_hash));
             auto_texture_format_upgrade_shader_hashes.try_emplace(
                uint32_t(shader_hash),
                std::vector<uint8_t>{},
