@@ -72,27 +72,31 @@ namespace Reinhard
   }
   
   // "ShoulderStrength" is expected to be > 0 or the math breaks. Neutral Reinhard at 1.
+  // "PeakIn" is the input that maps to "PeakOut" (FLT_MAX for an asymptotic peak), expected to be > "ShoulderStart".
   float3 ReinhardAdvanced(float3 Color, float3 ShoulderStart = MidGray, float3 PeakIn = FLT_MAX, float3 PeakOut = 1.0, float ShoulderStrength = 1.0)
   {
-      float3 RangeOut = PeakOut - ShoulderStart;
+    float3 RangeIn = PeakIn - ShoulderStart;
+    float3 RangeOut = PeakOut - ShoulderStart;
 
-      float3 ColorBelowShoulderStart = min(Color, ShoulderStart);
-      float3 ColorBeyondShoulderStart = Color - ColorBelowShoulderStart;
+    float3 ColorBelowShoulderStart = min(Color, ShoulderStart);
+    float3 ColorBeyondShoulderStart = Color - ColorBelowShoulderStart;
 
-      float3 NormalizedColorBeyondShoulderStart = ColorBeyondShoulderStart / RangeOut;
-      float3 NormalizedCompressedBeyondShoulderStart = 1.0 - pow(1.0 + (NormalizedColorBeyondShoulderStart / ShoulderStrength), -ShoulderStrength);
-      
-      if (all(PeakIn != FLT_MAX))
-      {
-          float3 RangeIn = PeakIn - ShoulderStart;
-          float3 WhiteRatio = RangeIn / RangeOut;
-          float3 YAtWhite = 1.0 - pow(1.0 + (WhiteRatio / ShoulderStrength), -ShoulderStrength);
-          float3 WhiteScale = (rcp(YAtWhite) - 1.0) / WhiteRatio;
-          NormalizedCompressedBeyondShoulderStart *= 1.0 + (NormalizedColorBeyondShoulderStart * WhiteScale);
-      }
+    float3 NormalizedColorBeyondShoulderStart = ColorBeyondShoulderStart / RangeOut;
 
-      return ColorBelowShoulderStart + NormalizedCompressedBeyondShoulderStart * RangeOut;
+    // Rational Reinhard with adjustable shoulder strength (<1 to soften highlights).
+    // The reciprocal form avoids 0/0 at the shoulder and inf/inf for overflowing highlights.
+    // Saturate clips values beyond "PeakIn" (expected to be >= "PeakOut").
+    float3 InvWhiteRatio = RangeOut / RangeIn;
+    float3 T = saturate(rcp(rcp(NormalizedColorBeyondShoulderStart) + 1.0 - InvWhiteRatio));
+
+    // Bend the Reinhard output, preserving its value and slope at the shoulder, and its peak.
+    float MidPoint = 1.0 - pow(1.0 + rcp(ShoulderStrength), -ShoulderStrength);
+    float K = 4.0 * (0.5 / MidPoint - 1.0);
+    float3 NormalizedCompressedBeyondShoulderStart = T / (1.0 + K * T * (1.0 - T));
+
+    return ColorBelowShoulderStart + NormalizedCompressedBeyondShoulderStart * RangeOut;
   }
+
   
   // This converts a color compressed with Reinhard with a white level to another white level
   // (it's a shortcut to avoid having to do inverse tonemapping and then tonemapping again with a different white level)
