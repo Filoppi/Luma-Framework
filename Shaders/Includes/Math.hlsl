@@ -155,6 +155,12 @@ float InverseLerp(float a, float b, float value)
   return (value - a) / (b - a);
 }
 
+float3 InverseLerp(float3 a, float3 b, float3 value)
+{
+  // Avoid division by zero, and default to the mid point (neutral)
+  return (a == b) ? 0.5 : ((value - a) / (b - a));
+}
+
 float Sign_Fast(float x)
 {
 #if 1
