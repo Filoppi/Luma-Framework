@@ -23,6 +23,16 @@ struct GameInfo
 // Macro to take the "id" variable name and store it as a shader define name (to avoid defining them twice)
 #define MAKE_GAME_INFO(title, internal_name, id, mod_authors) { title, internal_name, id, #id, mod_authors }
 
+// A Luma native shader ("native_shaders_definitions") that got a new shader object on a device, e.g. after recompiling shaders.
+// Either of them can be null.
+struct NativeShaderReplacementData
+{
+   uint32_t key; // "native_shaders_definitions" key
+   reshade::api::pipeline_subobject_type type;
+   ID3D11DeviceChild* old_shader;
+   ID3D11DeviceChild* new_shader;
+};
+
 // Per game implementation
 class Game
 {
@@ -47,6 +57,11 @@ public:
       delete device_data.game;
       device_data.game = nullptr;
    }
+
+   // Luma (re)created some of its native shaders on the device, e.g. after recompiling them.
+   // Replace any references to the old shader objects you cached (e.g. in saved draw states), otherwise they'd keep drawing with the previous version.
+   // Called with "s_mutex_shader_objects" locked (exclusively), so don't lock it in here.
+   virtual void OnNativeShadersRecreated(DeviceData& device_data, const std::vector<NativeShaderReplacementData>& replacements) {}
 
    virtual bool OverrideCopyResource(ID3D11Device* native_device, DeviceData& device_data, uint64_t& dst_resource, uint64_t& src_resource) { return false; }
    virtual bool OverrideCopyTextureRegion(ID3D11Device* native_device, DeviceData& device_data, uint64_t& dst_resource, uint32_t dst_subresource, const D3D11_BOX* dst_box, uint64_t& src_resource, uint32_t src_subresource, const D3D11_BOX* src_box) { return false; }

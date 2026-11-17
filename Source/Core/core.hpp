@@ -1152,22 +1152,34 @@ namespace
    void CreateDeviceNativeShaders(DeviceData& device_data, const std::set<uint32_t>* native_shaders_hashes_filter = nullptr, bool lock = true)
    {
       if (lock) s_mutex_shader_objects.lock();
+      // Keeps the previous and new objects alive until the game was notified
+      struct ShaderObjectReplacement { uint32_t key; reshade::api::pipeline_subobject_type type; com_ptr<ID3D11DeviceChild> old_shader; com_ptr<ID3D11DeviceChild> new_shader; };
+      std::vector<ShaderObjectReplacement> replaced_shaders;
+      const auto CreateShaderObjectLocal = [&]<typename T>(uint32_t key, reshade::api::pipeline_subobject_type type, com_ptr<T>& shader_object)
+      {
+         com_ptr<ID3D11DeviceChild> old_shader = shader_object.get();
+         CreateShaderObject(device_data.native_device, key, shader_object);
+         if (old_shader.get() != shader_object.get())
+            replaced_shaders.push_back({key, type, std::move(old_shader), com_ptr<ID3D11DeviceChild>(shader_object.get())});
+      };
       for (const auto& native_shader_definition : native_shaders_definitions)
       {
          if (!native_shaders_hashes_filter || native_shaders_hashes_filter->contains(native_shader_definition.first))
          {
-            switch (native_shader_definition.second.type)
+            const uint32_t key = native_shader_definition.first;
+            const auto type = native_shader_definition.second.type;
+            switch (type)
             {
             case reshade::api::pipeline_subobject_type::vertex_shader:
-               CreateShaderObject(device_data.native_device, native_shader_definition.first, device_data.native_vertex_shaders[native_shader_definition.first]); break;
+               CreateShaderObjectLocal(key, type, device_data.native_vertex_shaders[key]); break;
 #if GEOMETRY_SHADER_SUPPORT
             case reshade::api::pipeline_subobject_type::geometry_shader:
-               CreateShaderObject(device_data.native_device, native_shader_definition.first, device_data.native_geometry_shaders[native_shader_definition.first]); break;
+               CreateShaderObjectLocal(key, type, device_data.native_geometry_shaders[key]); break;
 #endif
             case reshade::api::pipeline_subobject_type::pixel_shader:
-               CreateShaderObject(device_data.native_device, native_shader_definition.first, device_data.native_pixel_shaders[native_shader_definition.first]); break;
+               CreateShaderObjectLocal(key, type, device_data.native_pixel_shaders[key]); break;
             case reshade::api::pipeline_subobject_type::compute_shader:
-               CreateShaderObject(device_data.native_device, native_shader_definition.first, device_data.native_compute_shaders[native_shader_definition.first]); break;
+               CreateShaderObjectLocal(key, type, device_data.native_compute_shaders[key]); break;
             default:
                ASSERT_ONCE(false); break;
             }
@@ -1217,6 +1229,14 @@ namespace
 #endif
       }
       device_data.created_native_shaders = true; // Some of the shader object creations above might have failed due to filtering, but they will likely be compiled soon after anyway
+      if (!replaced_shaders.empty())
+      {
+         std::vector<NativeShaderReplacementData> replacements;
+         replacements.reserve(replaced_shaders.size());
+         for (const auto& replaced_shader : replaced_shaders)
+            replacements.push_back({replaced_shader.key, replaced_shader.type, replaced_shader.old_shader.get(), replaced_shader.new_shader.get()});
+         game->OnNativeShadersRecreated(device_data, replacements);
+      }
       if (lock) s_mutex_shader_objects.unlock();
    }
 
@@ -2068,9 +2088,10 @@ namespace
       }
 
       // Refresh the persistent custom shaders we have.
+      // If the device never created them (e.g. they were all compiled before it existed), create all of them, not only the ones that changed in this compilation.
       if (optional_device_data)
       {
-         CreateDeviceNativeShaders(*optional_device_data, &changed_luma_native_shaders_hashes);
+         CreateDeviceNativeShaders(*optional_device_data, optional_device_data->created_native_shaders ? &changed_luma_native_shaders_hashes : nullptr);
       }
    }
 
