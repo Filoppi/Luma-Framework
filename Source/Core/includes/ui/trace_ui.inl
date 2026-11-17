@@ -379,16 +379,16 @@ namespace UI
 
                         if (draw_call_data.cancelled_or_replaced)
                         {
-                           name << " (cancelled/replaced)";
+                           name << " (Cancelled/Replaced)";
                            text_color = IM_COL32(128, 128, 128, 255); // Grey
                         }
                         else if (is_replaced_shader_clone && draw_call_data.drawn_origin == Shader::CloneOrigin::None)
                         {
-                           name << " (ran original)";
+                           name << " (ran original)"; // TODO: rename and clarify
                         }
                         if (!draw_call_data.replaced_slots.empty())
                         {
-                           name << " (updated)";
+                           name << " (Updated)";
                         }
 
                         if (same_as_selected)
