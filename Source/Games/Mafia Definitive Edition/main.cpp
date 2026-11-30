@@ -36,7 +36,7 @@
 //     (-0.5..0.5, quantised to an 8 phase Halton sequence). No NDC conversion, no sign flip.
 //   - DLAA always gets the game's motion vectors and jitter offsets. The player build leaves
 //     NGX motion-vector de-jittering off: the checked opaque chain has near-zero static motion,
-//     and the accepted K path uses this setting. Development can compare both modes.
+//     and the accepted K path uses this setting. The Development build can compare both modes.
 //   - The resolve runs TWICE per frame, for different parts of the image (the same shader hash
 //     both times; Mafia III's mod documents the same thing with "this happens 3 times"). The
 //     second call covers the character / skin / transparency layer. If it is left to run, the
@@ -49,9 +49,9 @@
 //     a 3840x2160 single slice R24G8_TYPELESS target, and the capture from the position fill pass
 //     MUST be validated: that pass is a bare "mov o0.xyzw, v0.xyzw" which the engine reuses for
 //     depth-only shadow draws, whose target is a 2048x2048 R16_TYPELESS atlas of two slices.
-//   - DLAA keeps visibly more noise than the game's TAA. That is inherent, not a bug: the TAA
-//     resolves the scene's stochastic lighting noise with real temporal samples, and DLAA cannot
-//     beat that without giving the sharpness back. RCAS on top is the accepted trade-off.
+//   - K uses the game's original lighting (mode B). M uses the tested reflection-history
+//     cap (mode C), retaining the original rejection and .96875 final clamp. Both keep the
+//     original diffuse history and feed the game's HDR colour directly to DLAA.
 //
 // DLAA only: keep the game's output format and colour pipeline. Luma does not add HDR output.
 //
@@ -102,10 +102,17 @@
 
 // UseLumaNGX is enabled in the .vcxproj, so the DLSS/DLAA code paths are compiled in.
 
+// Native shader clones must restore game b12/b13 after the custom pass. Mafia leaves
+// unrelated buffers bound in those slots, which the following game passes still need.
+#define ENABLE_AUTO_CBUFFER_RESTORATION 1
+// Select the reflection variant per dispatch so native AA retains the original shader.
+#define LUMA_PATCH_BYTECODE_SYNC 1
+#define LUMA_PATCH_SYNC_MODE_CLONE 1
+
 #include "..\..\Core\core.hpp"
-#include "hdr_proxy.h"
-#include "lighting_history.h"
 #include "taa_inputs.h"
+#include "reflection_history.h"
+#include "dlss_status.h"
 
 #include <fstream>
 #include <mutex>
@@ -140,6 +147,10 @@ static constexpr unsigned int m_mafia_dlss_preset = 13; // M, the previous defau
 #if DEVELOPMENT
 // Only the Development build honours the saved motion-vector de-jittering override.
 static int g_mvs_jittered_ini = 0;
+// A non-persisted reference mode: both original resolves must run to compare the engine's
+// temporal filtering with DLAA without also changing shader overrides or graphics settings.
+static int g_quality_native_taa = 0;
+static int g_quality_reflection_history = 0;
 #endif
 
 // Fill the pass hash lists during static initialisation rather than in Game::OnInit.
@@ -543,12 +554,8 @@ static const char* DepthFuncName(D3D11_COMPARISON_FUNC func)
 
 struct MafiaDefinitiveEditionGameDeviceData final : public GameDeviceData
 {
-   MafiaDE::HdrProxy hdr_proxy;
-   MafiaDE::HdrProxyPath hdr_proxy_path;
-   bool hdr_proxy_active = false; // The path used by the last successful SR evaluation.
-   uint32_t hdr_proxy_failures = 0;
+   unsigned int lighting_preset = UINT_MAX;
    bool sr_drawn_last_frame = false;
-
    // The scene depth, captured from the position fill pass. Only a target that passes
    // IsUsableMainDepth is ever stored, and a rejected candidate never overwrites a good one, so
    // this always holds the last *valid* main depth (the game reuses the same texture every frame).
@@ -717,7 +724,7 @@ struct MafiaDefinitiveEditionGameDeviceData final : public GameDeviceData
    float sharpen_amount_cached = -1.f;
    // RCAS on top of the SR output, like Mafia III's mod does. It used to be a load bearing part of
    // this mod (default 0.35) because DLAA looked noticeably softer than the game's TAA - but that
-   // the image became sharper with motion-vector jitter compensation off:
+   // softness turned out to be mostly the wrong motion vector declaration (see sr_mvs_jittered):
    // with the MVJittered flag off the base image got visibly sharp, and sharpening it further only
    // re-adds the noise that DLAA is already criticised for. So the default is now 0, which skips
    // the pass entirely (DrawSharpen returns before creating anything).
@@ -783,6 +790,7 @@ struct MafiaDefinitiveEditionGameDeviceData final : public GameDeviceData
    int aa_seen = 0;       // how often the resolve was hooked (lifetime)
    int aa_this_frame = 0; // how often it was hooked in the current frame
    int dlss_drawn = 0;    // how often the SR draw actually succeeded
+   MafiaDE::DlssDrawObservation dlss_draw_result;
    // Which resolve variant is currently firing: 0 = 0x37B05605, 1 = 0x7B9B914F, 2 = the PreTAA
    // copy, -1 = none has been seen yet. The game picks a different one depending on the anti
    // aliasing quality level, so the panel has to be able to say which. "DLSS: active" on its own
@@ -844,6 +852,65 @@ class MafiaDefinitiveEditionGame final : public Game
                                         : TextureFormatUpgradesType::None;
    }
 
+#if DEVELOPMENT
+   static void SetQualityNativeTaa(DeviceData& device_data, int value)
+   {
+      g_quality_native_taa = value;
+      device_data.force_reset_sr = true;
+      Probe::Line(g_quality_native_taa ? "[quality reference] original TAA: both resolves enabled"
+                                       : "[quality reference] DLAA restored; next successful draw resets history");
+   }
+
+   static void SetQualityReflectionHistory(DeviceData& device_data, int value)
+   {
+      g_quality_reflection_history = value;
+      device_data.force_reset_sr = true;
+      Probe::Line(g_quality_reflection_history ? "[quality experiment] reflection history cap raised"
+                                               : "[quality experiment] original reflection history cap");
+   }
+#endif
+
+   static void UpdateLightingPreset(DeviceData& device_data)
+   {
+      const bool using_default = dlss_render_preset == 0;
+      if (using_default)
+      {
+         dlss_render_preset = k_mafia_dlss_preset;
+         reshade::set_config_value(nullptr, NAME, "DLSSRenderPreset", static_cast<int>(dlss_render_preset));
+      }
+      auto& game_device_data = GetGameDeviceData(device_data);
+      if (!using_default && game_device_data.lighting_preset == dlss_render_preset) return;
+      game_device_data.lighting_preset = dlss_render_preset;
+      // Presets can change live in the core panel. Discard a temporary DEV comparison and
+      // reset DLAA once so the new preset starts with its own B/C lighting policy.
+      device_data.force_reset_sr = true;
+#if DEVELOPMENT
+      g_quality_native_taa = 0;
+      g_quality_reflection_history = dlss_render_preset == m_mafia_dlss_preset ? 1 : 0;
+#endif
+      Probe::Line(std::format("[lighting] preset={} mode={} HDR proxy=off diffuse=original", dlss_render_preset,
+         dlss_render_preset == m_mafia_dlss_preset ? "C" : "B"));
+   }
+
+   static bool UseReflectionHistory(DeviceData& device_data)
+   {
+#if DEVELOPMENT
+      if (g_quality_native_taa) return false;
+#endif
+      // Lighting precedes the resolve. Use last frame's actual SR result so Medium/High AA or
+      // refused DLSS inputs keep the game's lighting, even if DLSS remains selected.
+      return device_data.sr_type == SR::Type::DLSS && !device_data.sr_suppressed && GetGameDeviceData(device_data).sr_drawn_last_frame;
+   }
+
+   static bool DlssRequestedByUser()
+   {
+      // Core clears the live SR selection when initialization is unsupported, without saving
+      // that fallback. Read the saved user choice so this remains "unavailable", not "not selected".
+      int configured_type = static_cast<int>(SR::UserType::Auto);
+      reshade::get_config_value(nullptr, NAME, "SRUserType", configured_type);
+      return configured_type == static_cast<int>(SR::UserType::Auto) || configured_type == static_cast<int>(SR::UserType::DLSS);
+   }
+
 public:
    // Called from CoreMain right after reshade::register_addon() and before the load is
    // rejected. "failed" is true when register_addon() returned false, which is the ONLY way a
@@ -877,11 +944,6 @@ public:
       // Our own RCAS sharpening pass, drawn right after the SR output.
       native_shaders_definitions.emplace(CompileTimeStringHash("MafiaDE Sharpen PS"),
          ShaderDefinition{"Luma_MafiaDE_Sharpen", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "sharpen_ps"});
-      native_shaders_definitions.emplace(CompileTimeStringHash("MafiaDE HDR Proxy Encode"),
-         ShaderDefinition{"Luma_MafiaDE_HDRProxyEncode", reshade::api::pipeline_subobject_type::compute_shader});
-      native_shaders_definitions.emplace(CompileTimeStringHash("MafiaDE HDR Proxy Decode"),
-         ShaderDefinition{"Luma_MafiaDE_HDRProxyDecode", reshade::api::pipeline_subobject_type::compute_shader});
-
       GetShaderDefineData(POST_PROCESS_SPACE_TYPE_HASH).SetDefaultValue('0');
       GetShaderDefineData(EARLY_DISPLAY_ENCODING_HASH).SetDefaultValue('0');
       GetShaderDefineData(VANILLA_ENCODING_TYPE_HASH).SetDefaultValue('0');
@@ -893,6 +955,25 @@ public:
 
       default_luma_global_game_settings.GameSetting01 = cb_luma_global_settings.GameSettings.GameSetting01 = 0.5f;
       default_luma_global_game_settings.GameSetting02 = cb_luma_global_settings.GameSettings.GameSetting02 = 33;
+#if DEVELOPMENT
+      Mcp::RegisterInts({{"mafiade.quality_native_taa", &g_quality_native_taa, 0, 1,
+                            [](DeviceData& device_data, double value)
+                            {
+                               UpdateLightingPreset(device_data);
+                               SetQualityNativeTaa(device_data, static_cast<int>(value));
+                               return std::string();
+                            }},
+         { "mafiade.quality_reflection_history",
+            &g_quality_reflection_history,
+            0,
+            1,
+            [](DeviceData& device_data, double value)
+            {
+               UpdateLightingPreset(device_data);
+               SetQualityReflectionHistory(device_data, static_cast<int>(value));
+               return std::string();
+            } }});
+#endif
    }
 
    std::unique_ptr<std::byte[]> PatchShaderBytecodeSync(const std::byte* code, size_t& size,
@@ -901,7 +982,6 @@ public:
    {
       if (type != reshade::api::pipeline_subobject_type::compute_shader) return nullptr;
       if (shader_hash == 0xE967D545u) return MafiaDE::PatchReflectionHistoryCap(code, size);
-      if (shader_hash == 0x2991B691u) return MafiaDE::PatchDiffuseHistoryCap(code, size);
       return nullptr;
    }
 
@@ -910,28 +990,31 @@ public:
       const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes,
       std::function<void()>* original_draw_dispatch_func) override
    {
+      UpdateLightingPreset(device_data);
       const auto compute = reshade::api::shader_stage::compute;
-      if ((cmd_list_data.custom_compute_pipeline.patch_stages & compute) == 0)
-         return DrawOrDispatchOverrideType::None;
-      const bool diffuse = original_shader_hashes.Contains(0x2991B691u, compute);
-      if (!diffuse && !original_shader_hashes.Contains(0xE967D545u, compute))
+      if (!original_shader_hashes.Contains(0xE967D545u, compute) || (cmd_list_data.custom_compute_pipeline.patch_stages & compute) == 0)
          return DrawOrDispatchOverrideType::None;
 
-      // Lighting precedes the resolve. Use the original caps unless K DLAA actually drew
-      // on the previous frame, and validate the bindings because a shader can serve other passes.
-      bool use_patch = dlss_render_preset == k_mafia_dlss_preset && device_data.sr_type == SR::Type::DLSS && !device_data.sr_suppressed && GetGameDeviceData(device_data).sr_drawn_last_frame;
-      if (use_patch)
+      // Use mode C for M and the original reflection shader for K or when DLAA
+      // is inactive. The original rejection and final .96875 clamp stay in place.
+#if DEVELOPMENT
+      const bool reflection_requested = g_quality_reflection_history != 0;
+#else
+      const bool reflection_requested = dlss_render_preset == m_mafia_dlss_preset;
+#endif
+      bool use_candidate = reflection_requested && UseReflectionHistory(device_data);
+      if (use_candidate)
       {
          com_ptr<ID3D11ShaderResourceView> history_view, motion_view;
-         native_device_context->CSGetShaderResources(diffuse ? 6 : 8, 1, &history_view);
-         native_device_context->CSGetShaderResources(diffuse ? 7 : 11, 1, &motion_view);
+         native_device_context->CSGetShaderResources(8, 1, &history_view);
+         native_device_context->CSGetShaderResources(11, 1, &motion_view);
          com_ptr<ID3D11Resource> history, motion;
          const UINT width = static_cast<UINT>(device_data.render_resolution.x + .5f);
          const UINT height = static_cast<UINT>(device_data.render_resolution.y + .5f);
-         use_patch = MafiaDE::ReadResolveInput(history_view.get(), width, height, false, history) && MafiaDE::ReadResolveInput(motion_view.get(), width, height, true, motion);
+         use_candidate = MafiaDE::ReadResolveInput(history_view.get(), width, height, false, history) && MafiaDE::ReadResolveInput(motion_view.get(), width, height, true, motion);
       }
       Shader::UsePipelineVariant(cmd_list_data, native_device_context, compute,
-         use_patch ? Shader::PipelineVariant::Custom : Shader::PipelineVariant::Original);
+         use_candidate ? Shader::PipelineVariant::Custom : Shader::PipelineVariant::Original);
       return DrawOrDispatchOverrideType::None;
    }
 
@@ -939,7 +1022,7 @@ public:
    {
       auto* gd = new MafiaDefinitiveEditionGameDeviceData;
 #if DEVELOPMENT
-      gd->sr_mvs_jittered = g_mvs_jittered_ini;
+      gd->sr_mvs_jittered = g_mvs_jittered_ini; // the ini value LoadConfigs() already read
 #endif
       device_data.game = gd;
    }
@@ -1154,6 +1237,7 @@ public:
 
    DrawOrDispatchOverrideType OnDrawOrDispatch(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, reshade::api::shader_stage stages, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, bool is_custom_pass, bool& updated_cbuffers, std::function<void()>* original_draw_dispatch_func) override
    {
+      UpdateLightingPreset(device_data);
       if (is_custom_pass)
       {
          return DrawOrDispatchOverrideType::None; // Never touch our own passes
@@ -1404,7 +1488,7 @@ public:
                D3D11_TEXTURE2D_DESC d = {};
                tex2d->GetDesc(&d);
                Probe::Line(std::format("[tm] t{} = 2D {}x{}x{} mips={} format={:#x}", t, d.Width, d.Height, d.ArraySize, d.MipLevels, static_cast<uint32_t>(d.Format)));
-               if (d.Width == 1 && d.Height == 1 && game_device_data.tex_tm_1x1 == nullptr)
+               if (t == 4 && d.Width == 1 && d.Height == 1 && d.ArraySize == 1 && d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && game_device_data.tex_tm_1x1 == nullptr)
                {
                   game_device_data.tex_tm_1x1 = tex2d;
                }
@@ -1442,10 +1526,10 @@ public:
                D3D11_MAPPED_SUBRESOURCE pm = {};
                if (SUCCEEDED(native_device_context->Map(game_device_data.tex_tm_staging.get(), 0, D3D11_MAP_READ, 0, &pm)))
                {
-                  // The format is R16G16B16A16_FLOAT, so the texel is eight halves, not four floats.
+                  // The format is R16G16B16A16_FLOAT, so the texel is four halves, not four floats.
                   // Reading it as floats produced 2.19e12 nonsense on the first run of this probe.
-                  // Only .x (exposure) and .y (white point) are read by the shader, and those are
-                  // the two numbers the panel needs to show.
+                  // ld r0.yz, ..., t4.xywz reads .y (exposure) and .w (white point).
+                  // The producer 54D0E242 writes adapted luminance to .x and inverse exposure to .z.
                   const uint8_t* raw = static_cast<const uint8_t*>(pm.pData);
                   auto half = [](const uint8_t* p) -> float
                   {
@@ -1474,9 +1558,9 @@ public:
                      memcpy(&out, &bits, 4);
                      return out;
                   };
-                  game_device_data.tm_exposure_seen = half(raw + 0);
-                  game_device_data.tm_white_point_seen = half(raw + 2);
-                  Probe::Line(std::format("[tm] 1x1 exposure = {:.6f}, white point = {:.4f}  (shader reads .x and .y)",
+                  game_device_data.tm_exposure_seen = half(raw + 2);
+                  game_device_data.tm_white_point_seen = half(raw + 6);
+                  Probe::Line(std::format("[tm] 1x1 exposure = {:.6f}, white point = {:.4f}  (shader reads .y and .w)",
                      game_device_data.tm_exposure_seen, game_device_data.tm_white_point_seen));
                   native_device_context->Unmap(game_device_data.tex_tm_staging.get(), 0);
                }
@@ -1915,6 +1999,13 @@ public:
       // ---------------------------------------------------------------------------------
       // Replace the game's AA with DLSS (DLAA: no upscaling, render res == output res).
       // ---------------------------------------------------------------------------------
+#if DEVELOPMENT
+      if (g_quality_native_taa != 0)
+      {
+         // This must precede the second-resolve cancellation as well as the DLSS call.
+         return DrawOrDispatchOverrideType::None;
+      }
+#endif
       // The resolve is called more than once per frame (measured: 2 hooks per DLSS draw), the
       // later one for another part of the image - here the character / skin layer. DLSS only runs
       // once per frame and writes the whole frame, so a later occurrence is cancelled (see
@@ -2010,45 +2101,17 @@ public:
          return DrawOrDispatchOverrideType::None;
       }
 
-      D3D11_SHADER_RESOURCE_VIEW_DESC colour_view_desc = {};
-      srvs[slot]->GetDesc(&colour_view_desc);
-      const bool proxy_requested = device_data.sr_type == SR::Type::DLSS && dlss_render_preset == k_mafia_dlss_preset && game_device_data.sr_hdr != 0;
-      const bool was_mixed = game_device_data.hdr_proxy_path.mixed_formats;
-      const bool hdr_proxy = game_device_data.hdr_proxy_path.Select(proxy_requested, colour_view_desc.Format, output_desc.Format);
-      if (!was_mixed && game_device_data.hdr_proxy_path.mixed_formats)
-         Probe::Line(std::format("[SR colour] frame={} using original HDR until resolve gap ({} -> {})",
-            Probe::s_frame, static_cast<int>(colour_view_desc.Format), static_cast<int>(output_desc.Format)));
-
-      const auto proxy_decode = device_data.native_compute_shaders.find(CompileTimeStringHash("MafiaDE HDR Proxy Decode"));
-      if (hdr_proxy)
-      {
-         const auto encode = device_data.native_compute_shaders.find(CompileTimeStringHash("MafiaDE HDR Proxy Encode"));
-         HRESULT hr = E_FAIL;
-         if (game_device_data.main_depth && encode != device_data.native_compute_shaders.end() && proxy_decode != device_data.native_compute_shaders.end())
-            hr = game_device_data.hdr_proxy.Prepare(native_device, native_device_context,
-               srvs[slot].get(), render_width, render_height, output_desc.Format, encode->second.get());
-         if (FAILED(hr))
-         {
-            device_data.force_reset_sr = true;
-            if (++game_device_data.hdr_proxy_failures <= 3 || Probe::s_frame % 300 == 0)
-               Probe::Line(std::format("[SR colour] frame={} proxy prepare failed HRESULT=0x{:08X}, using game AA",
-                  Probe::s_frame, static_cast<unsigned int>(hr)));
-            return DrawOrDispatchOverrideType::None;
-         }
-      }
-      if (hdr_proxy != game_device_data.hdr_proxy_active) device_data.force_reset_sr = true;
-
       SR::SettingsData settings_data;
       settings_data.output_width = static_cast<unsigned int>(device_data.output_resolution.x + 0.5f);
       settings_data.output_height = static_cast<unsigned int>(device_data.output_resolution.y + 0.5f);
       settings_data.render_width = static_cast<unsigned int>(device_data.render_resolution.x + 0.5f);
       settings_data.render_height = static_cast<unsigned int>(device_data.render_resolution.y + 0.5f);
-      settings_data.hdr = game_device_data.sr_hdr != 0 && !hdr_proxy;
+      settings_data.hdr = game_device_data.sr_hdr != 0;
       settings_data.inverted_depth = game_device_data.sr_inverted_depth != 0;
+      settings_data.auto_exposure = game_device_data.sr_auto_exposure != 0;
 #if DEVELOPMENT
       settings_data.mvs_jittered = game_device_data.sr_mvs_jittered != 0;
 #endif
-      settings_data.auto_exposure = game_device_data.sr_auto_exposure != 0 && !hdr_proxy;
       const float mv_sign = game_device_data.mv_scale_sign > 0 ? 1.f : -1.f;
       settings_data.mvs_x_scale = (game_device_data.sr_mv_scale_by_resolution ? device_data.render_resolution.x : 1.f) * mv_sign;
       settings_data.mvs_y_scale = (game_device_data.sr_mv_scale_by_resolution ? device_data.render_resolution.y : 1.f) * mv_sign;
@@ -2069,7 +2132,7 @@ public:
       // (observed bind flags 0xA8), so normally we can use it directly.
       com_ptr<ID3D11Resource> dlss_output = output_color;
       const bool output_has_uav = (output_desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS) != 0;
-      if (!output_has_uav && !hdr_proxy)
+      if (!output_has_uav)
       {
          D3D11_TEXTURE2D_DESC desc = output_desc;
          desc.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
@@ -2087,15 +2150,6 @@ public:
 
       // Keep the validated MV resource alive through Draw; missing motion falls back to TAA.
       draw_data.motion_vectors = motion_vectors.get();
-      if (hdr_proxy)
-      {
-         // NGX sees bounded colour in explicit UNORM textures. The SDK uses unit exposure scale.
-         // Decode the reconstruction back into the game's HDR target before its output chain.
-         draw_data.source_color = game_device_data.hdr_proxy.input.get();
-         draw_data.output_color = game_device_data.hdr_proxy.output.get();
-         draw_data.pre_exposure = 1.f;
-      }
-
       // No valid main depth has been seen yet (a scene that never runs the position fill pass, or
       // the very first frames): DLSS/DLAA cannot reproject without it, so leave the game's own AA
       // in charge for this frame rather than handing the SR a null or a wrong depth.
@@ -2162,18 +2216,13 @@ public:
       draw_data.jitter_y = jitter_value.y * jitter_sign;
       draw_data.reset = device_data.force_reset_sr;
 
-      bool draw_ok = sr_implementation->Draw(sr_instance_data, native_device_context, draw_data);
-      if (draw_ok && hdr_proxy)
-      {
-         const HRESULT hr = game_device_data.hdr_proxy.Decode(native_device, native_device_context, proxy_decode->second.get());
-         if (FAILED(hr))
-         {
-            draw_ok = false;
-            if (++game_device_data.hdr_proxy_failures <= 3 || Probe::s_frame % 300 == 0)
-               Probe::Line(std::format("[SR colour] frame={} proxy decode failed HRESULT=0x{:08X}, using game AA",
-                  Probe::s_frame, static_cast<unsigned int>(hr)));
-         }
-      }
+      const bool is_dlss_draw = device_data.sr_type == SR::Type::DLSS;
+      const bool draw_ok = sr_implementation->Draw(sr_instance_data, native_device_context, draw_data);
+      if (is_dlss_draw)
+         game_device_data.dlss_draw_result = {true, draw_ok, cb_luma_global_settings.FrameIndex};
+
+      D3D11_SHADER_RESOURCE_VIEW_DESC colour_view_desc = {};
+      srvs[slot]->GetDesc(&colour_view_desc);
       const uint32_t colour_format_bit = colour_view_desc.Format == DXGI_FORMAT_R11G11B10_FLOAT ? 1u : 2u;
       if (game_device_data.logged_each[resolve_index] == 0 || (game_device_data.logged_colour_formats[resolve_index] & colour_format_bit) == 0 || ((game_device_data.logged_draw_ok[resolve_index] != draw_ok || draw_data.reset) && Probe::s_frame - game_device_data.last_sr_log_frame[resolve_index] >= 60))
       {
@@ -2196,12 +2245,12 @@ public:
          Probe::Line(std::format("=== SR hook (frame {}) draw_ok={}  resolve={} ===\n"
                                  "  validated slots: colour={} motion={}\n"
                                  "  all SRVs the resolve had bound:{}\n"
-                                 "  we used source : {}\n  output  : {}  (uav={})\n"
+                                 "  we used source : {}\n  SR output : {}\n  game target : {}  (uav={})\n"
                                  "  depth   : {}\n  mv      : {}\n"
                                  "  jitter={:.4},{:.4} (cb0 {:.6},{:.6})  mv_scale={},{}  mvs_jittered={}  hdr={}  auto_exposure={}  inverted_depth={}\n"
                                  "  render  = {}x{}   output = {}x{}   min_res={}   UpdateSettings={}   reset={}",
             Probe::s_frame, draw_ok, resolve_name, slot, mv_slot, srv_lines,
-            Probe::Describe(source_color.get()),
+            Probe::Describe(draw_data.source_color), Probe::Describe(draw_data.output_color),
             Probe::Describe(output_color.get()), output_has_uav,
             Probe::Describe(game_device_data.main_depth.get()),
             Probe::Describe(draw_data.motion_vectors),
@@ -2216,7 +2265,7 @@ public:
 
       if (!draw_ok)
       {
-         // DLSS refused this input set - fall back to the game's own AA for this frame.
+         // The SR call failed; keep the game's own AA.
          device_data.force_reset_sr = true;
          ++game_device_data.draw_failures;
          return DrawOrDispatchOverrideType::None;
@@ -2224,16 +2273,13 @@ public:
 
       // A reset is consumed only by a successful evaluation. Failed settings/draws must not lose it.
       device_data.force_reset_sr = false;
-      game_device_data.hdr_proxy_active = hdr_proxy;
       if (draw_data.reset) ++game_device_data.sr_resets;
       ++game_device_data.dlss_drawn;
       device_data.has_drawn_sr = true;
       device_data.taa_detected = true;
 
       // The game's AA draw never ran, so nothing wrote the render target: push our result in.
-      if (hdr_proxy)
-         native_device_context->CopyResource(output_color.get(), game_device_data.hdr_proxy.decoded.get());
-      else if (!output_has_uav)
+      if (!output_has_uav)
       {
          native_device_context->CopyResource(output_color.get(), dlss_output.get());
       }
@@ -2308,8 +2354,6 @@ public:
       device_data.has_drawn_sr = false;
       if (game_device_data.aa_this_frame == 0)
       {
-         // Rejected resolves reset history without reopening the bounded path.
-         game_device_data.hdr_proxy_path.Reset();
          device_data.taa_detected = false;
       }
       // The world was drawn but no resolve ran, i.e. the game's Anti-Aliasing is not on Low. Counted
@@ -2379,7 +2423,7 @@ public:
       reshade::get_config_value(runtime, NAME, "MVsJittered", mvs_jittered_cfg);
       g_mvs_jittered_ini = mvs_jittered_cfg != 0 ? 1 : 0;
 #endif
-      // The bounded colour path restores K's highlights in Mafia DE. M was previously
+      // K is the default with original HDR input and lighting (mode B). M was previously
       // pinned on startup, so migrate saved M once and honour deliberate later selections.
       bool migrated_to_k = false;
       reshade::get_config_value(runtime, NAME, "MafiaPresetKMigrated", migrated_to_k);
@@ -2395,10 +2439,14 @@ public:
       Probe::Line(std::format("[preset] DLSS render preset = {} ({})", dlss_render_preset,
          using_default ? "Mafia DE default" : migrate_old_m ? "migrated old M"
                                                             : "kept configuration"));
+#if DEVELOPMENT
+      g_quality_reflection_history = dlss_render_preset == m_mafia_dlss_preset ? 1 : 0;
+#endif
    }
 
    void DrawImGuiSettings(DeviceData& device_data) override
    {
+      UpdateLightingPreset(device_data);
       auto& game_device_data = GetGameDeviceData(device_data);
 
 #if ENABLE_SR
@@ -2411,65 +2459,81 @@ public:
       // only the selection: it stays set while nothing is being resolved at all (Anti-Aliasing on
       // Medium/High), and a line claiming "DLSS: active" directly above a warning that nothing is
       // being replaced is the kind of contradiction that makes a whole panel look untrustworthy.
-      const bool dlss_selected = (device_data.sr_type != SR::Type::None);
+      const bool dlss_selected = (device_data.sr_type == SR::Type::DLSS);
       // Two thresholds from the two counters, because the status line and the warning below it answer
       // different questions: "is it running right now" and "is it failing to run when it should". A
       // cutscene is neither - not running, but also not wrong.
       const bool resolve_running = (game_device_data.no_resolve_any_frames <= 90);
       const bool aa_setting_wrong = (game_device_data.no_resolve_frames > 90);
-      const char* dlss_state = "inactive, the game runs its own AA";
-      if (dlss_selected)
-      {
-         if (aa_setting_wrong)
-         {
-            dlss_state = "selected, but NOT running - Anti-Aliasing is not Low (see below)";
-         }
-         else if (!resolve_running)
-         {
-            dlss_state = "selected, idle right now - no 3D scene on screen to resolve";
-         }
-         else if (game_device_data.dlss_drawn == 0 && game_device_data.aa_seen > 0)
-         {
-            dlss_state = "selected, but every draw was refused - the game's own AA is in use";
-         }
-         else
-         {
-            dlss_state = "active";
-         }
-      }
-      ImGui::Text("DLSS: %s", dlss_state);
+      const auto dlss_instance = device_data.sr_implementations_instances.find(SR::Type::DLSS);
+      const auto dlss_implementation = sr_implementations.find(SR::Type::DLSS);
+      const bool dlss_available = dlss_instance != device_data.sr_implementations_instances.end() && dlss_instance->second && dlss_implementation != sr_implementations.end() && dlss_implementation->second && dlss_implementation->second->HasInit(dlss_instance->second) && dlss_implementation->second->IsSupported(dlss_instance->second);
+      MafiaDE::DlssStatusInput dlss_status;
+      dlss_status.requested = DlssRequestedByUser();
+      dlss_status.selected = dlss_selected;
+      dlss_status.available = dlss_available;
+      dlss_status.suppressed = device_data.sr_suppressed;
+      dlss_status.aa_setting_wrong = aa_setting_wrong;
+      dlss_status.resolve_running = resolve_running;
+      dlss_status.drew_recently = device_data.has_drawn_sr || game_device_data.sr_drawn_last_frame;
+      dlss_status.frame = cb_luma_global_settings.FrameIndex;
+      dlss_status.draw = game_device_data.dlss_draw_result;
+#if DEVELOPMENT
+      dlss_status.native_taa = g_quality_native_taa != 0;
+#endif
+      ImGui::Text("DLSS: %s", MafiaDE::GetDlssStatus(dlss_status));
       if (device_data.sr_type == SR::Type::DLSS)
       {
-         ImGui::TextWrapped("Mafia DE: K is recommended. With this mod it retains neon detail and was clearer than the game's TAA in testing. "
-                            "M remains an alternative and cost more to run in our DLAA tests.");
-         ImGui::TextWrapped("If NVIDIA App forces M for Mafia DE, open DLSS Override - Model Presets and set Super Resolution to "
-                            "Use the 3D application setting. The driver can override the preset Luma requests.");
+         ImGui::NewLine();
+         ImGui::TextUnformatted("Recommended preset: K");
+         ImGui::SameLine();
+         ImGui::TextDisabled("(?)");
+         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+         {
+            ImGui::SetTooltip("NVIDIA App may override the selected preset.\n"
+                              "Luma cannot confirm the preset actually used.\n\n"
+                              "To use Luma's selection:\n"
+                              "DLSS Override - Model Presets -> Super Resolution\n"
+                              "-> Use the 3D application setting");
+         }
+         ImGui::TextWrapped("K: Sharper image and lower GPU cost. Small bright lights may appear dimmer.");
+         ImGui::TextWrapped("M: Better preservation of small bright lights, but with higher GPU cost.");
+         ImGui::NewLine();
       }
 
-      // Whether DLSS is actually *drawing* is a separate question from whether it is selected: a draw
-      // can fail (the source slots or formats were not what DLSS accepts) and the mod then falls back
-      // to the game's own AA for that frame without changing the line above.
-      //
-      // "running" likewise has to mean running now. resolve_last_index is which variant ran last, so
-      // it keeps naming one long after the resolve has stopped - and the totals printed beside it
-      // freeze at that same instant. Both would otherwise contradict the warning a few lines below.
-      static const char* resolve_names[] = {"A (0x37B05605)", "B (0x7B9B914F)", "PreTAA copy (0xA75736C5)"};
-      const char* resolve_now = (game_device_data.resolve_last_index >= 0 && game_device_data.resolve_last_index < 3)
-                                   ? resolve_names[game_device_data.resolve_last_index]
-                                   : "none seen yet";
-      if (resolve_running)
+#if DEVELOPMENT
+      ImGui::Separator();
+      ImGui::TextUnformatted("Quality comparison (live, development only):");
+      const int quality_mode = g_quality_native_taa ? 0 : (g_quality_reflection_history ? 2 : 1);
+      static const char* quality_modes[] = {
+         "A: Native TAA + original reflections",
+         "B: DLAA + original reflections",
+         "C: DLAA + extended reflection history",
+      };
+      ImGui::Text("Selected: %s", quality_modes[quality_mode]);
+      for (int mode = 0; mode < 3; ++mode)
       {
-         ImGui::Text("  resolve running: %s   hooked %dx, DLSS drew %dx%s",
-            resolve_now, game_device_data.aa_seen, game_device_data.dlss_drawn,
-            game_device_data.dlss_drawn == 0 && game_device_data.aa_seen > 0
-               ? "   <-- the resolve IS hooked, DLSS refuses every draw"
-               : "");
+         if (ImGui::Button(quality_modes[mode]) && mode != quality_mode)
+         {
+            // Native TAA must also use the original reflection pass. Keep panel and MCP
+            // changes on the same reset/log path so comparisons remain traceable.
+            const int native_taa = mode == 0 ? 1 : 0;
+            const int reflection_history = mode == 2 ? 1 : 0;
+            if (g_quality_native_taa != native_taa)
+               SetQualityNativeTaa(device_data, native_taa);
+            if (g_quality_reflection_history != reflection_history)
+               SetQualityReflectionHistory(device_data, reflection_history);
+         }
       }
-      else
-      {
-         ImGui::Text("  resolve NOT running (last was %s)   hooked %dx, DLSS drew %dx",
-            resolve_now, game_device_data.aa_seen, game_device_data.dlss_drawn);
-      }
+      ImGui::TextUnformatted("Compare B / C for reflections; A / B for native TAA versus DLAA.");
+      ImGui::TextUnformatted("Comparisons are temporary. Changing the preset restores K/B or M/C.");
+      if (quality_mode != 0 && (device_data.sr_type != SR::Type::DLSS || device_data.sr_suppressed || !resolve_running || aa_setting_wrong || game_device_data.dlss_drawn == 0))
+         ImGui::TextUnformatted("[!] Selected comparison requires DLSS active and game Anti-Aliasing LOW.");
+      if (quality_mode == 2)
+         ImGui::TextUnformatted("M uses C by default; the original rejection and final history clamp remain in place.");
+      ImGui::Separator();
+#endif
+
       // Where the game's anti-aliasing setting stands, said out loud on every panel draw.
       //
       // This began as a warning that only appeared once the situation was already wrong, which
@@ -2481,27 +2545,27 @@ public:
       if (aa_setting_wrong)
       {
          ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.25f, 1.0f),
-            "  [!] Anti-Aliasing is not LOW: no temporal resolve is running, so DLAA");
-         ImGui::TextUnformatted("      has nothing to replace. Change it in the game's display settings.");
+            "[!] Set in-game Anti-Aliasing to Low to enable DLAA.");
       }
       else
       {
-         ImGui::TextUnformatted("  This mod requires the game's Anti-Aliasing to be set to LOW - Medium");
-         ImGui::TextUnformatted("  and High run no temporal resolve, so DLAA cannot engage there.");
+         ImGui::TextUnformatted("Game Anti-Aliasing must be set to Low.");
       }
 
-      ImGui::Text("RCAS sharpen amount: %.2f%s", game_device_data.sharpen_amount,
-         game_device_data.sharpen_amount == 0.f ? "  (off - the pass is skipped)" : "");
-      if (ImGui::Button("Sharpen -0.05"))
+      ImGui::NewLine();
+      ImGui::Text("Sharpen: %.2f%s", game_device_data.sharpen_amount,
+         game_device_data.sharpen_amount <= 0.f ? " (Off)" : "");
+      if (ImGui::Button("-0.05##MafiaDESharpenDecrease"))
       {
          game_device_data.sharpen_amount = (std::max)(-0.50f, game_device_data.sharpen_amount - 0.05f);
       }
       ImGui::SameLine();
-      if (ImGui::Button("Sharpen +0.05"))
+      if (ImGui::Button("+0.05##MafiaDESharpenIncrease"))
       {
          game_device_data.sharpen_amount = (std::min)(1.f, game_device_data.sharpen_amount + 0.05f);
       }
-      if (ImGui::Button("Sharpen 0 (off)"))
+      ImGui::SameLine();
+      if (ImGui::Button("Reset##MafiaDESharpenReset"))
       {
          game_device_data.sharpen_amount = 0.f;
       }
@@ -2511,6 +2575,21 @@ public:
       // "ScaleGameSharpenStrength" code path is left in place in case a future title or a menu case
       // does run it, but a control that provably does nothing is worse than no control.
       // (The "negative RCAS values blur instead" trick also stays out: it is a development aid.)
+
+      ImGui::NewLine();
+      if (ImGui::TreeNode("Diagnostics##MafiaDE"))
+      {
+         // A remembered shader and lifetime counters do not imply that a resolve is running now.
+         static const char* resolve_shaders[] = {"0x37B05605", "0x7B9B914F", "0xA75736C5"};
+         const char* resolve_shader = (game_device_data.resolve_last_index >= 0 && game_device_data.resolve_last_index < 3)
+                                         ? resolve_shaders[game_device_data.resolve_last_index]
+                                         : "none seen yet";
+         ImGui::Text("Resolve: %s", resolve_running ? "running" : "not running");
+         ImGui::Text(resolve_running ? "Shader: %s" : "Last shader: %s", resolve_shader);
+         ImGui::Text("Hooked: %d | SR draws: %d", game_device_data.aa_seen, game_device_data.dlss_drawn);
+         ImGui::TextUnformatted("Probe log: LumaMafiaDE-probe.log");
+         ImGui::TreePop();
+      }
 
 #if DEVELOPMENT
       // ---------------------------------------------------------------------------------------
@@ -2607,10 +2686,6 @@ public:
       {
          game_device_data.aa_mv_slot = (game_device_data.aa_mv_slot + 1) % 8;
       }
-      if (ImGui::Button(game_device_data.sr_auto_exposure ? "Auto exposure: ON" : "Auto exposure: OFF"))
-      {
-         game_device_data.sr_auto_exposure = !game_device_data.sr_auto_exposure;
-      }
       if (ImGui::Button(game_device_data.sr_inverted_depth ? "Inverted depth (reversed-Z): ON" : "Inverted depth (reversed-Z): OFF"))
       {
          game_device_data.sr_inverted_depth = !game_device_data.sr_inverted_depth;
@@ -2682,10 +2757,18 @@ public:
 
    void PrintImGuiAbout() override
    {
-      ImGui::Text("Mafia: Definitive Edition Luma mod", "");
-      ImGui::Text("TAA replaced by DLSS / DLAA + RCAS sharpening", "");
-      ImGui::Text("Probe log: LumaMafiaDE-probe.log next to the game executable", "");
-      ImGui::Text("Built on the Luma Framework by Pumbo: https://github.com/Filoppi/Luma-Framework/", "");
+      ImGui::TextUnformatted("Mafia: Definitive Edition Luma mod");
+      ImGui::NewLine();
+      ImGui::TextUnformatted("Native-resolution DLAA with optional sharpening.");
+      ImGui::NewLine();
+      ImGui::TextUnformatted("Mod by williamstosh");
+      ImGui::TextUnformatted("Built on Luma Framework by Pumbo (Filoppi)");
+      ImGui::NewLine();
+      if (ImGui::Button("Source code##MafiaDESource"))
+         ShellExecuteA(nullptr, "open", "https://github.com/Filoppi/Luma-Framework/tree/main/Source/Games/Mafia%20Definitive%20Edition", nullptr, nullptr, SW_SHOWNORMAL);
+      ImGui::SameLine();
+      if (ImGui::Button("Luma Framework##MafiaDEFramework"))
+         ShellExecuteA(nullptr, "open", "https://github.com/Filoppi/Luma-Framework/", nullptr, nullptr, SW_SHOWNORMAL);
    }
 };
 
