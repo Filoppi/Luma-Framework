@@ -44,29 +44,31 @@ namespace NGX
 
       virtual ~DLSSInstanceData()
       {
-         // Just to be explicit
-         device.Reset();
-         instance.command_list.Reset();
+         // Features and allocated parameter maps belong to this object. Keep its
+         // device/context references alive until those resources have been released.
 
          // We need to release these at the end, otherwise DLSS crashes as it holds references to them (there's probably a way to release them as they come but it doesn't really matter)
          for (NVSDK_NGX_Handle* handle : unique_handles)
          {
             if (handle != nullptr)
             {
-               assert(NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D11_ReleaseFeature(handle)));
+               [[maybe_unused]] const auto result = NVSDK_NGX_D3D11_ReleaseFeature(handle);
+               assert(NVSDK_NGX_SUCCEED(result));
             }
          }
          for (NVSDK_NGX_Parameter* parameter : unique_parameters)
          {
             if (parameter != nullptr)
             {
-               assert(NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D11_DestroyParameters(parameter)));
+               [[maybe_unused]] const auto result = NVSDK_NGX_D3D11_DestroyParameters(parameter);
+               assert(NVSDK_NGX_SUCCEED(result));
             }
          }
 
          if (capabilities_params != nullptr)
          {
-            assert(NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D11_DestroyParameters(capabilities_params)));
+            [[maybe_unused]] const auto result = NVSDK_NGX_D3D11_DestroyParameters(capabilities_params);
+            assert(NVSDK_NGX_SUCCEED(result));
          }
       }
 
@@ -223,9 +225,12 @@ void NGX::DLSS::Deinit(SR::InstanceData*& data, ID3D11Device* optional_device)
 
    if (custom_data != nullptr)
    {
+      // optional_device can be borrowed from the object being deleted. Retain the
+      // device through the complete cleanup, including the existing debug shutdown.
+      Microsoft::WRL::ComPtr<ID3D11Device> device_lifetime = custom_data->device;
       if (optional_device == nullptr)
       {
-         optional_device = custom_data->device.Get();
+         optional_device = device_lifetime.Get();
       }
       else
       {
@@ -236,6 +241,9 @@ void NGX::DLSS::Deinit(SR::InstanceData*& data, ID3D11Device* optional_device)
       delete custom_data;
       custom_data = nullptr;
 
+      // Preserve the existing NDEBUG shutdown policy. Shutdown1 is device-wide,
+      // not object-local; enabling it in Publishing needs a shared-consumer lifetime
+      // contract that this cache does not establish. Do not assume SDK ref-counting.
       assert(NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D11_Shutdown1(optional_device)));
    }
 }
