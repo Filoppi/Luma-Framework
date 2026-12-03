@@ -4,7 +4,7 @@ This is the engineering report for the Luma game mod in this folder. It is also 
 document: read §1–§3 to install and configure it, and §4 onward for the reverse engineering it is
 built on and for the measurements behind its defaults.
 
-Everything below was measured on the machine this mod was developed on:
+The historical measurements below used this setup:
 
 - Windows 11, RTX 5090, 3840x2160, DLAA at native resolution
 - ReShade 6.8.0.2155, loaded from `d3d11.dll`
@@ -30,8 +30,9 @@ What it specifically fixes, beyond running DLAA at all:
 | Motion vectors are in **UV space** but read as pixel space | Scales them by the render resolution |
 | The main depth is not bound to the resolve | Captures it from the position-buffer fill pass instead |
 | Depth is **reversed-Z** | Sets the matching DLSS flag (verified, not assumed) |
+| RenoDX can change the resolve colour format | Reads the resolve's colour and motion by their shader slots and validates both (§4.6) |
 
-It does not touch the game's rendering, its tonemapper, or its colour pipeline.
+It keeps the game's tonemapper and output colour pipeline.
 
 ---
 
@@ -52,21 +53,17 @@ It does not touch the game's rendering, its tonemapper, or its colour pipeline.
 2. Copy the `Luma` **shader** folder (from Luma-Framework's `Shaders/`) next to the executable too.
    This mod uses Luma's global shaders (`Luma/Luma_Scale_VS/PS`,
    `Luma/Luma_Copy_PS`, ...) as well as its own `Luma_MafiaDE_Sharpen`.
-3. Start the game and press **Home** to open the panel. The mod's section is at the bottom of
-   Luma's panel, and it reports whether DLSS came up ("`DLSS: active`").
-4. **Set the game's Anti-Aliasing setting to Low.** It is the only one of the three levels that runs
-   the temporal resolve this mod replaces; at Medium and High the game runs no temporal resolve at
-   all, so there is nothing for DLAA to stand in for. The panel says so directly if it detects that
-   the world is being rendered with no resolve running (§3.5, §6.5).
+3. Start the game and press **Home** to open the Luma panel.
+4. **Set the game's Anti-Aliasing setting to Low**, then check the DLSS status in Settings (§3.5).
 
-**The mod ships with every development diagnostic compiled out** (the `Publishing-Release`
-configuration defines no `DEVELOPMENT`), so a release build only contains the settings described in §3.
+The `Publishing-Release` build includes the player diagnostics described in §3.8.
+Development tools require a development build.
 
 ---
 
 ## 3. Settings that matter
 
-Everything below is set in the panel and persisted to `ReShade.ini`.
+Player controls are set in the panel and saved to `ReShade.ini`.
 
 ### 3.1 Super Resolution
 
@@ -75,38 +72,50 @@ control in this mod, on purpose: the combo already owns that state, and a duplic
 writes to a variable nothing reads is exactly the kind of thing that makes a panel look functional
 while doing nothing.
 
-### 3.2 DLSS render preset — pin it, do not leave it on Default
+### 3.2 DLSS render preset — K by default
 
-**Use `M`.** This is not a taste call: it is the only preset measured to reproduce the game's
-emissive and transparent layers correctly. See §6.1 for the full table.
+Use Luma Core's existing **DLSS Preset** dropdown. **Default** selects **K**, the recommended
+preset for a sharper image and lower GPU cost, with some small lights appearing dimmer. **M**
+preserves more small bright lights at a higher GPU cost (§6.1, §6.7).
 
-The mod pins **`M`** automatically, but **only when the preset is still `Default`**. A preset you
-picked yourself is never overwritten.
+The selected preset also sets the lighting mode. Older configurations with a saved M are migrated
+to K once. Select M again to use mode C.
 
-Why it matters, in one line: with `K` and `J` the neon behind a rain-covered window is far too dim
-and loses its glow entirely; with `E` and `F` the chroma is right but the glow is still missing. Only
-`M` matches the game's own TAA, which is the ground truth here because it involves no DLSS at all.
+| DLSS preset | Mode | Reflection history |
+| --- | --- | --- |
+| **Default** or explicit **K** | **B** | The game's original reflection history |
+| Explicit **M** | **C** | Raises one reflection-history cap from `0.875` to `1`, keeping the original rejection rules and final `0.96875` clamp (§4.7) |
 
-### 3.3 MVs jittered — default OFF, and it is fine to flip
+Both modes use the original HDR resolve input with DLSS automatic exposure enabled and the
+game's original diffuse history. Both builds skip proxy encoding and decoding and load no
+HDR proxy shaders.
 
-The default is **OFF**, which contradicts what the data says, and the code says so at the
-declaration. Read that comment before changing it back; in short:
+Development builds can temporarily select **A** (native TAA and original reflections),
+**B** (DLAA and original reflections), or **C** (DLAA with the raised reflection cap).
+Changing the preset restores its default mode.
 
-- The game's motion vectors **do** already contain the per-frame jitter delta (the resolve shader is
-  `prevUV = curUV + MV` and never reads the jitter floats), so the *correct* declaration is ON.
-- With DLSS 310.9.1.0, ON measures **softer and noisier**; OFF measures sharper with less noise at
-  the cost of more aliasing on high contrast edges.
-- OFF cannot smear: the offset it introduces is bounded by the jitter amplitude (≤0.5 px per axis),
-  so DLSS's history clamp absorbs it as reduced temporal accumulation rather than as a reprojection
-  onto the wrong content. Ghosting needs the filter to trust its history *more*.
+The **(?)** tooltip beside the preset recommendation explains that the NVIDIA driver can override
+Luma's requested preset. To use Luma's selection, set **DLSS Override - Model Presets → Super
+Resolution** to **Use the 3D application setting** in the NVIDIA App's Mafia DE program settings.
+The mod currently cannot read the preset the driver actually applies or warn automatically when
+the driver overrides it. [NVIDIA App instructions](https://www.nvidia.com/en-sg/geforce/news/nvidia-app-update-dlss-overrides-and-more/).
 
-Either choice is defensible and the switch is in the panel.
+### 3.3 Motion-vector jitter compensation — Off in the player build
+
+DLAA always receives the game's motion vectors, their scale, and the frame's jitter offsets.
+**Off** leaves the vectors as supplied. **On** declares that they already include jitter and
+asks NGX to subtract it. The checked opaque geometry path had near-zero vectors with a fixed
+camera; that observation does not cover every moving or transparent object.
+
+Older M comparisons sometimes showed more high-contrast edge aliasing with Off. Publishing
+uses Off even if an older configuration saved On. Development keeps the comparison switch
+and its saved value, with Off as the default.
 
 ### 3.4 RCAS sharpen — off, available
 
-Off by default. It is the only working sharpening control this mod has: negative values blur instead
-of sharpen, which is a cheap way to trade the noise for softness. See §4.5 for the two sharpening
-controls that *look* available and are not.
+Off by default. Positive values enable RCAS sharpening; zero and negative values skip the pass.
+Use **Reset** to return to zero. See §4.5 for the two sharpening controls that *look* available
+and are not.
 
 ### 3.5 AA quality must be **Low** — the other two levels cannot use DLAA
 
@@ -114,9 +123,9 @@ The game's anti-aliasing setting has Low/Medium/High, and **only Low runs the te
 mod replaces**. At Medium and High the game does not run a temporal anti-aliasing pass at all, so
 there is nothing for DLSS to stand in for. §6.5 has the measurements.
 
-This is not a defect of the mod, and there is nothing to fix on this side: set the game's AA to
-**Low** and let DLAA provide the anti-aliasing. The slider then stops describing anti-aliasing
-quality, which is the point of the mod in the first place.
+Settings reports `DLSS: active` when a recent successful DLSS draw supplied the resolve output
+(§4.6). If the required resolve is missing during gameplay, Settings warns you to set the game's
+AA to **Low**.
 
 ### 3.6 Fullscreen
 
@@ -126,13 +135,25 @@ exclusive fullscreen behaves with the DLAA-only configuration.
 
 ---
 
+### 3.7 Diffuse lighting
+
+K and M both use the game's diffuse indirect-light history. The FP16 history and extended
+diffuse-history cap experiments are retired (§4.7).
+
+### 3.8 Diagnostics
+
+Expand **Diagnostics** at the bottom of the player controls in **Settings** to see whether the
+resolve is running, its shader hash, and the **Hooked** and **SR draws** counts. The probe log
+listed here, `LumaMafiaDE-probe.log`, is written beside the game executable. Diagnostics starts
+collapsed.
+
 ## 4. How it works
 
 Passes are identified by **disassembly fingerprint × live binding**, not by hash alone.
 
 | Pass | Hash | Role |
 | --- | --- | --- |
-| Temporal resolve | `0x37B05605` / `0x7B9B914F` | **Replaced by DLSS.** 3 textures: t0 = jittered HDR colour (R11G11B10_FLOAT), t1 = TAA history, t2 = UV space motion vectors (R16G16B16A16_FLOAT). 3x3 Karis variance clamp. Runs at every quality level. |
+| Temporal resolve | `0x37B05605` / `0x7B9B914F` | **Replaced by DLSS.** 3 textures: t0 = jittered HDR colour (R11G11B10_FLOAT), t1 = TAA history, t2 = UV space motion vectors (R16G16B16A16_FLOAT). 3x3 Karis variance clamp. Runs only at AA Low. |
 | FXAA on R32 | `0x2B974E48` | **Deliberately not hooked.** All four of its FXAA taps read t0, which is a *single channel* R32_FLOAT auxiliary buffer, not the colour. Feeding it to DLSS as the colour source is what produced the original "heavy noise" report. |
 | Position fill | `0x121A4A96` | Geometry pass, depth test and write enabled → the main depth is captured from here, because the resolve itself runs with depth testing disabled and has no DSV bound. |
 | Tonemapper | `0x916B1D65` | Reference point, **not** replaced. Same hash as RenoDX's, so independently confirmed. See §6.3. |
@@ -195,6 +216,82 @@ That leaves the mod's own RCAS pass (§3.4) as the only real sharpening control.
 
 ---
 
+### 4.6 RenoDX resource upgrades and SR continuity
+
+The two temporal resolves use **t0=current colour, t1=history, t2=motion**, as confirmed by both
+disassemblies. RenoDX can hot-swap R11G11B10 colour targets to RGBA16F during effects/video
+processing. Selecting the first R11 texture as colour and the first RGBA16F texture as motion
+then selects history as colour, or colour/history as motion. The automatic path now uses the
+resolve's semantic t0/t2 bindings and validates the live views with `taa_inputs.h`.
+
+Colour accepts typed R11G11B10_FLOAT or R16G16B16A16_FLOAT; motion accepts typed
+R16G16B16A16_FLOAT. Inputs must be full render size, single mip/slice/sample and expose mip 0.
+R32, missing motion and unsupported subresources leave the game's AA in charge. The output is
+validated separately, and all acquired SRV/RTV references use `com_ptr`, including early returns.
+Typeless colour/MV resources are not part of this verified contract; the existing depth path is
+unchanged. No cross-format copy or RenoDX-specific private API is needed.
+
+The input-role fix alone was confirmed in game to remove the reported shake while keeping DLAA
+active with RenoDX in both scRGB and HDR10. The root-cause validation used that input-only build.
+
+SR history also becomes discontinuous when a resolve runs but SR rejects its inputs or fails.
+`OnPresent` requests a reset after any frame without a successful SR draw. Only a successful
+evaluation consumes that request; failed `UpdateSettings` is not followed by `Draw`. This
+lets DLAA restart history after a failed frame or a video. Alternating ping-pong resources
+during continuous successful frames preserves history.
+
+The probe records colour formats and changes in draw and reset outcomes. The panel reports
+`DLSS: active` only when a recent successful draw supplied the output. The status distinguishes
+DLSS selection from active rendering, an idle resolve and a fallback to the game's AA. If the
+world is rendering without a resolve, it prompts the player to set AA to Low.
+
+Startup status uses the saved SR selection. Core can clear its live selection when initialization
+is unavailable without saving that fallback; a saved or default Auto/DLSS request still reports
+`unavailable`, while an explicit None or another SR method reports `not selected`.
+
+The D3D11 WARP input tests cover four colour/history format combinations and seven invalid-input
+cases. The earlier RenoDX game validation covered input roles and recovery. The new K and M
+combinations have yet to be verified in game.
+
+### 4.7 Reflection and diffuse history
+
+Reflection compute shader `0xE967D545` reads history at **t8** and motion/metadata at **t11**.
+Mode B uses the original shader. Mode C raises the upper bound in
+`min(z * (.666 + .333 * w), cap)` from `0.875` to `1`. The roughness, luminance and
+spatial/motion rejection rules and the final `0.96875` clamp are retained. Samples at or below
+the original upper bound get the same weight. The patch requires the matching instruction and
+validated live bindings. Lighting runs before the resolve, so the raised cap requires a
+successful DLAA draw on the previous frame.
+
+Diffuse indirect lighting uses compute shader `0x2991B691`, with history at **t6** and
+motion/metadata at **t7**. Its output feeds the diffuse composite (`0xEF07B6AB`,
+`albedo * indirect + direct`). The longer-cap and private FP16 history experiments are archived.
+
+### 4.8 Development-only current-input exposure experiment
+
+The external exposure, exposure-scale and capture experiments are archived. Both product
+modes use DLSS AutoExposure with the original HDR colour input. The game's exposure texture
+is produced after the resolve in the inspected frame (§6.3).
+
+### 4.9 Standalone NGX content-retention reproduction
+
+Controlled NGX tests reproduced preset K's small-light loss from known HDR inputs outside
+the game's lighting chain. The tests established sensitivity to the colour/exposure
+configuration. The model-internal cause remains unknown.
+
+### 4.10 Bounded HDR proxy
+
+The retired K proxy converted the resolve colour to bounded UNORM for NGX and decoded the
+result back to HDR. During recovery from video, alternating R11 and FP16 bindings could
+switch the old proxy between LDR and HDR every frame, repeatedly resetting DLAA history.
+The proxy and its shaders are archived. Its neon and three-cutscene acceptance applies
+to that historical configuration only.
+
+The investigation into dark-room ghosting with K, proxy and NR, and into banding around the
+SR step, has ended. Same-frame captures attributed the observed band in the single-pass
+Upscaled sample to NR Auto black-level restoration's hard threshold. The ghosting cause was
+unresolved. This release changes the DLAA path and leaves NR unchanged.
+
 ## 5. Facts that took the longest to establish
 
 Do not re-litigate these; each cost a session.
@@ -203,7 +300,8 @@ Do not re-litigate these; each cost a session.
 2. **The MVs must be scaled by the render resolution**, not read as pixel space. Reading UV space
    vectors as pixel space shrinks the perceived motion by a factor of 3840, which makes DLSS see
    essentially random motion - that was the original "heavy noise".
-3. **The MVs already contain the jitter delta** (§3.3). The declaration is a fact about the data.
+3. **The frame jitter is a separate DLAA input.** The MV jitter flag only controls compensation
+   of the supplied vectors (§3.3).
 4. **Depth is reversed-Z, and it must be captured from the position fill pass**, with the shadow
    atlas trap handled (§4.3).
 5. **Jitter and depth flags show no visible difference in an A/B**, so they need a hard judge
@@ -225,43 +323,22 @@ Do not re-litigate these; each cost a session.
 
 ### 6.1 DLSS render presets
 
-Measured on this title over a rainy night scene (neon behind a wet window, puddles, dark bar floor,
-sofa) and sunlit ground at noon, DLAA at native resolution.
-
-| preset | sharpness | power draw | noise flicker | reflective / transparent correctness |
-| --- | --- | --- | --- | --- |
-| `E` (CNN) | lowest | lowest | lowest | chroma close to the game's TAA, **edge glow missing** |
-| `F` (CNN) | lowest | lowest | lowest | same as `E` |
-| `J` | high | low | lowest | **wrong** |
-| `K` | highest | low | lowest | **wrong** - neon far too dim, chroma wrong, no glow |
-| **`M`** | medium | very high | highest | **correct, matches the game's own TAA** |
-| `L` | slightly above `M` | highest | highest | not measured (eliminated on cost) |
-| `Default` | unknown | - | - | resolves to a model that mishandles reflective content |
-
-Notes:
-
-- **Reflective correctness is a separate axis from noise**, and it is the one that decides this. It
-  was measured against **`none`** mode (the game's own TAA, no DLSS involved) as ground truth.
-  An earlier version of this table wrongly merged the neon's *brightness* with three *noise*
-  readings into one score and concluded the opposite; that is corrected here.
-- The core's own tooltip for `J`/`K` ("issues with reflections and transparent effects /
-  volumetrics") is **correct** and is exactly what was measured.
-- `L` and `M` are the newest models and are meant for upscaling from a low resolution - this mod
-  runs DLAA at native resolution, which is the one case they are not tuned for, and they cost an
-  order of magnitude more power on top.
-- **`M` is therefore the shipping default**, despite being the noisiest and second most expensive:
-  losing an emissive layer is a content error that no post-process can undo, while `M`'s softness
-  is the kind of problem a sharpening pass can address.
+Earlier native-resolution comparisons used the original HDR colour path in a rainy night
+scene (neon behind a wet window, puddles, dark bar floor and sofa) and on sunlit ground at
+noon. K produced sharper results with less observed flicker, while M retained neon brightness
+and glow closer to native TAA. M drew more power in those comparisons. The observations
+cover those scenes and configurations. They predate the current K/B and M/C mapping.
 
 ### 6.2 `mvs_jittered` and jitter timing
 
+These earlier comparisons used the original colour path. See §3.3 for the current choice.
+
 | configuration | result |
 | --- | --- |
-| `ON` (correct declaration) | softer, more noise on bright sky / sunlit ground |
+| `ON` | softer, more noise on bright sky / sunlit ground |
 | `OFF` | sharper, less noise, more aliasing on high contrast edges; reflections unaffected |
 | jitter one frame late / sign flipped / both | **no visible difference** at all |
-| `auto_exposure` on/off | no visible difference |
-| `hdr` input off | breaks contrast, so HDR input must stay **on** |
+| `hdr` input off with unchanged HDR source | breaks contrast |
 | MV scale set to 1.0 (wrong) | dramatically worse - and the fastest way to see what real ghosting looks like here |
 
 ### 6.3 The tonemapper (`0x916B1D65`)
@@ -281,8 +358,14 @@ The raw disassembly dumps are not needed to build or run the mod. The essentials
   while **`-2` is literally `max(exposure * colour, 0)` with no curve and no clamp**, i.e. linear
   unclamped HDR, and `-1`, `-3`, `-4` are also unclamped.
 - **Exposure and white point are not in a constant buffer.** They live in a **1x1 texture** (t4,
-  R16G16B16A16_FLOAT): measured exposure 0.0019, white point 64.0. This is why DLSS's
-  `pre_exposure` was previously "ambiguous" - it was never in the CB.
+  R16G16B16A16_FLOAT). The producer `0x54D0E242` writes adapted luminance to `.x`, exposure `E`
+  to `.y`, `1/E` to `.z`, and the white point to `.w`. The tonemapper's
+  `ld r0.yz, ..., t4.xywz` reads **`.y` and `.w`**, then multiplies colour by `E`.
+  Earlier readings labelled `.x/.y` as exposure/white point; those labels were incorrect.
+  One later sample was approximately `[.004684, 63.969, .015625, .088379]`.
+  This exposure is produced **after** the temporal resolve in the inspected frame; neither its
+  `.x` nor an unverified previous-frame `.y` is a valid drop-in DLSS exposure. It also does not
+  establish that the SR input uses that value as pre-exposure.
 - The Uncharted2 parameters (`cb1[4]` = 0.22/0.30/0.10, `cb1[5]` = 0.20/0.01/0.30) are hardcoded
   engine constants and never change.
 
@@ -387,15 +470,25 @@ the signal is available at the exact frame the cutscene starts.
 
 ---
 
+### 6.7 Preset K exposure trade-off
+
+In an earlier original-HDR comparison with AutoExposure enabled, a rainy-window sign at
+the K resolve output measured about 47% of native TAA's mean linear brightness. A desk lamp
+stayed within about 1% and the sofa within 5%. The loss occurred before bloom and tonemapping
+and varied by feature.
+
+Disabling AutoExposure brightened the sign but produced severe character-edge ghosting on
+fast camera turns in dark scenes. The product keeps AutoExposure enabled and accepts the
+small-light loss with K.
+
 ## 7. Known limitations
 
-1. **DLSS render preset must be `M`** for correct reflective and transparent content (§6.1).
-2. **`M` is the noisiest and second most expensive preset.** That is the price of correctness, and
-   the only knob against it is the mod's RCAS, which trades sharpness for noise.
+1. **K can dim small lights** on the original HDR path (§6.7). A driver model override can take
+   precedence over the requested preset (§3.2).
+2. The mod uses the game's diffuse history, including its original temporal behaviour (§4.7).
 3. **No native HDR output through this mod** (§6.4). Not a game limitation; the mechanism is unsolved.
 4. **No game-side sharpness control exists to expose** (§6.3).
-5. The mod replaces the temporal resolve only. It does not upscale, so there is no performance win -
-   DLAA at native resolution costs more than the game's TAA.
+5. DLAA runs at native resolution and costs more than the game's TAA.
 6. **The game's AA must be set to Low.** Medium and High run no temporal resolve, so DLAA cannot
    engage there (§6.5). Nothing on this side can change that.
 7. **Cutscenes are pre-rendered video.** They cannot be anti-aliased, and they cannot be fed to
@@ -412,9 +505,13 @@ the signal is available at the exact frame the cutscene starts.
 
 ## 8. Credits and licence
 
-- Built on **Luma-Framework** by Filippo Tarpini (`Filoppi/Luma-Framework`) - the super resolution
-  abstraction, the display composition, the resource upgrade machinery and the add-on loader.
-  Licence: Custom MIT, see the repository root.
+**About** identifies the **Mafia: Definitive Edition Luma mod** and describes native-resolution
+DLAA with optional RCAS sharpening. It credits **williamstosh** for the mod and **Pumbo (Filoppi)**
+for Luma-Framework. Luma Core adds **Version** and **Development State** automatically.
+[Mod source](https://github.com/Filoppi/Luma-Framework/tree/main/Source/Games/Mafia%20Definitive%20Edition) · [Luma-Framework](https://github.com/Filoppi/Luma-Framework/)
+
+- Luma-Framework provides the super resolution abstraction, the display composition, the resource
+  upgrade machinery and the add-on loader. The Custom MIT licence is in the repository root.
 - The DLSS preset measurements, the tonemapper anatomy and the HDR container verdict were measured
   on this machine and are recorded with their raw logs; they are not theory.
 - The tonemapper findings above were obtained with `D3DDisassemble` on Luma shader dumps.
