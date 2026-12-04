@@ -2,6 +2,8 @@
 
 #define GEOMETRY_SHADER_SUPPORT 0
 #define DISABLE_AUTO_DEBUGGER 1
+// FSR 4 creates a D3D12 device through the DX11->DX12 interop, which Core has to ignore
+#define CHECK_GRAPHICS_API_COMPATIBILITY 1
 // SMAA replaces the game's FXAA (see DrawSMAAInPlaceOfFXAA)
 #define ENABLE_SMAA 1
 
@@ -671,7 +673,7 @@ public:
       assert(shader_defines_data.size() < MAX_SHADER_DEFINES);
 
       // The tonemap CS writes display encoded (gamma 2.2) values into a float texture, compose copies them to the swapchain through a UNORM view
-      GetShaderDefineData(POST_PROCESS_SPACE_TYPE_HASH).SetDefaultValue('0');
+      GetShaderDefineData(POST_PROCESS_SPACE_TYPE_HASH).SetDefaultValue('1');
       GetShaderDefineData(VANILLA_ENCODING_TYPE_HASH).SetDefaultValue('1');
       GetShaderDefineData(GAMMA_CORRECTION_TYPE_HASH).SetDefaultValue('1');
       // The tonemap scales the scene by game / UI paper white so the GUI layer blended over it in gamma space by compose lands at UI paper white
@@ -933,7 +935,7 @@ public:
    }
 
 #if ENABLE_SR
-   // DLAA / FSR 3 in place of the game's TAA dispatch, on its inputs (t0 color, t1 depth, t3 motion vectors, u0 output) converted to what SR takes.
+   // DLAA / FSR 3 / FSR 4 in place of the game's TAA dispatch, on its inputs (t0 color, t1 depth, t3 motion vectors, u0 output) converted to what SR takes.
    // Returns None, and the game's TAA runs, when SR is off or an input, the shader or the scratch is missing.
    DrawOrDispatchOverrideType DrawSRInPlaceOfTAA(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data)
    {
@@ -970,8 +972,8 @@ public:
       if (!sr_instance_data || output_size.x == 0 || output_size.y == 0 || output_size.x < sr_instance_data->min_resolution || output_size.y < sr_instance_data->min_resolution)
          return DrawOrDispatchOverrideType::None;
 
-      // (Re)create the converted inputs at the TAA resolution. DLSS reads the game's D24S8 depth as is; FSR has no 24 bit depth format, so it
-      // gets an R32_FLOAT copy.
+      // (Re)create the converted inputs at the TAA resolution. DLSS reads the game's D24S8 depth as is; FSR 3 has no 24 bit depth format, so it
+      // gets an R32_FLOAT copy. FSR 4 runs on DX12 through interop, which makes its own copy of the depth (see "FSR4::Draw()").
       const bool sr_inputs_changed = !game_device_data.sr_motion_vectors || !AreResourcesEqual(game_device_data.sr_motion_vectors.get(), output_color.get(), false);
       if (sr_inputs_changed)
       {
@@ -1017,7 +1019,7 @@ public:
       settings_data.hdr = true; // TAA runs on the scene linear HDR color, before tonemapping
       settings_data.mvs_jittered = sr_mvs_jittered;
       // FSR's auto exposure clips highlights
-      settings_data.auto_exposure = device_data.sr_type != SR::Type::FSR;
+      settings_data.auto_exposure = device_data.sr_type != SR::Type::FSR && device_data.sr_type != SR::Type::FSR_4;
       settings_data.render_preset = dlss_render_preset;
       sr_implementations[device_data.sr_type]->UpdateSettings(sr_instance_data, native_device_context, settings_data);
       SR_TIMING_MARK(SRStepUpdateSettings);
@@ -1041,7 +1043,30 @@ public:
       draw_data.source_color = source_color.get();
       draw_data.output_color = output_color.get();
       draw_data.motion_vectors = game_device_data.sr_motion_vectors.get();
-      draw_data.depth_buffer = (sr_depth_copy ? game_device_data.sr_depth.get() : source_depth.get());
+      draw_data.depth_buffer = (sr_depth_copy ? game_device_data.sr_depth.get() : source_depth.get()); // FSR 4 converts the D24S8 depth itself (Core's "Copy Depth CS")
+      // Without auto exposure, FSR 4 refuses a dispatch that has no exposure texture (FFX_API_RETURN_ERROR_PARAMETER).
+      // A constant 1, like FSR 3 gets with no exposure texture. This isn't the scene's real exposure: SR runs before the tonemap, which applies the
+      // game's adaptive exposure after it (KeyValue / exp2(LuminanceOutput[0])). Prey and Dishonored 2, which also run SR pre tonemap, feed the real one.
+      // Core frees the texture when SR is turned off.
+      if (device_data.sr_type == SR::Type::FSR_4)
+      {
+         if (!device_data.sr_exposure)
+         {
+            const D3D11_TEXTURE2D_DESC exposure_desc = {
+               .Width = 1,
+               .Height = 1,
+               .MipLevels = 1,
+               .ArraySize = 1,
+               .Format = DXGI_FORMAT_R32_FLOAT,
+               .SampleDesc = {.Count = 1},
+               .Usage = D3D11_USAGE_IMMUTABLE,
+               .BindFlags = D3D11_BIND_SHADER_RESOURCE,
+            };
+            const D3D11_SUBRESOURCE_DATA exposure_data = {.pSysMem = &device_data.sr_exposure_texture_value, .SysMemPitch = sizeof(float)};
+            native_device->CreateTexture2D(&exposure_desc, &exposure_data, &device_data.sr_exposure);
+         }
+         draw_data.exposure = device_data.sr_exposure.get();
+      }
       draw_data.render_width = output_size.x;
       draw_data.render_height = output_size.y;
       // Projection jitter (NDC, y up) to the sample offset in pixels (y down)
@@ -1379,7 +1404,7 @@ public:
 #else
       constexpr bool sr_active = false;
 #endif
-      DrawSettingCheckbox("Fix Native TAA Jitter", "FixNativeTAAJitter", &g_fix_native_taa_jitter, true, "The game's TAA only uses half of the detail it was designed to gather over frames. This fixes it, for a sharper, steadier image.\nDLAA and FSR 3 always use their own fix.", sr_active);
+      DrawSettingCheckbox("Fix Native TAA Jitter", "FixNativeTAAJitter", &g_fix_native_taa_jitter, true, "The game's TAA only uses half of the detail it was designed to gather over frames. This fixes it, for a sharper, steadier image.\nDLAA, FSR 3 and FSR 4 always use their own fix.", sr_active);
    }
 
 #if DEVELOPMENT
@@ -1471,8 +1496,8 @@ public:
       ImGui::PushTextWrapPos(0.f);
       ImGui::Text(
          "Luma for \"Saints Row: The Third Remastered\" is developed by DristoforColumb and is open source and free.\n"
-         "It adds HDR, replaces the game's TAA with DLAA or FSR 3 native anti-aliasing, its FXAA with SMAA and its SSAO with XeGTAO, plus 16x anisotropic filtering and a fix for the game's TAA jitter.\n"
-         "Set Anti-Aliasing in the game's display settings to TAA for DLAA and FSR 3, or to FXAA for SMAA, and enable Ambient Occlusion for XeGTAO.\n"
+         "It adds HDR, replaces the game's TAA with DLAA, FSR 3 or FSR 4 native anti-aliasing, its FXAA with SMAA and its SSAO with XeGTAO, plus 16x anisotropic filtering and a fix for the game's TAA jitter.\n"
+         "Set Anti-Aliasing in the game's display settings to TAA for DLAA, FSR 3 and FSR 4, or to FXAA for SMAA, and enable Ambient Occlusion for XeGTAO.\n"
          "Do NOT run another HDR mod (e.g. RenoDX) alongside it.\n"
          "Thanks to the Luma team and contributors.\n"
          "If you enjoy it, consider donating.");
@@ -1515,7 +1540,7 @@ public:
                   "\nImGui"
                   "\nSMAA (Iryoku)"
                   "\nXeGTAO (Intel)"
-                  "\nAMD FidelityFX (RCAS + FSR 3)"
+                  "\nAMD FidelityFX (RCAS + FSR 3 + FSR 4)"
                   "\nNVIDIA NGX (DLSS)");
    }
 };
