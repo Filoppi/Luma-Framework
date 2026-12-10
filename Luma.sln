@@ -27,6 +27,8 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Final Fantasy VII Remake", 
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Thief (2014)", "Source\Games\Thief (2014)\Thief (2014).vcxproj", "{91886F0A-E405-4386-9BBA-BF011C50922F}"
 EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "System Shock 2 25th Anniversary Remaster", "Source\Games\System Shock 2 25th Anniversary Remaster\System Shock 2 25th Anniversary Remaster.vcxproj", "{DB6FB4A7-13CD-4B42-86C6-8ACAFE96573A}"
+EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Watch Dogs 2", "Source\Games\Watch Dogs 2\Watch Dogs 2.vcxproj", "{D7A1B6B7-9CD7-46D2-9C42-E913F85966D4}"
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Blue Reflection Second Light", "Source\Games\Blue Reflection Second Light\Blue Reflection Second Light.vcxproj", "{23A5A14B-C2CA-4474-BC00-39C22C0CF778}"
@@ -332,6 +334,18 @@ Global
 		{91886F0A-E405-4386-9BBA-BF011C50922F}.Test-Release|Win32.ActiveCfg = Test-Release|x64
 		{91886F0A-E405-4386-9BBA-BF011C50922F}.Test-Release|x64.ActiveCfg = Test-Release|x64
 		{91886F0A-E405-4386-9BBA-BF011C50922F}.Test-Release|x64.Build.0 = Test-Release|x64
+		{DB6FB4A7-13CD-4B42-86C6-8ACAFE96573A}.Development-Debug|Win32.ActiveCfg = Development-Debug|x64
+		{DB6FB4A7-13CD-4B42-86C6-8ACAFE96573A}.Development-Debug|x64.ActiveCfg = Development-Debug|x64
+		{DB6FB4A7-13CD-4B42-86C6-8ACAFE96573A}.Development-Debug|x64.Build.0 = Development-Debug|x64
+		{DB6FB4A7-13CD-4B42-86C6-8ACAFE96573A}.Development-Release|Win32.ActiveCfg = Development-Release|x64
+		{DB6FB4A7-13CD-4B42-86C6-8ACAFE96573A}.Development-Release|x64.ActiveCfg = Development-Release|x64
+		{DB6FB4A7-13CD-4B42-86C6-8ACAFE96573A}.Development-Release|x64.Build.0 = Development-Release|x64
+		{DB6FB4A7-13CD-4B42-86C6-8ACAFE96573A}.Publishing-Release|Win32.ActiveCfg = Publishing-Release|x64
+		{DB6FB4A7-13CD-4B42-86C6-8ACAFE96573A}.Publishing-Release|x64.ActiveCfg = Publishing-Release|x64
+		{DB6FB4A7-13CD-4B42-86C6-8ACAFE96573A}.Publishing-Release|x64.Build.0 = Publishing-Release|x64
+		{DB6FB4A7-13CD-4B42-86C6-8ACAFE96573A}.Test-Release|Win32.ActiveCfg = Test-Release|x64
+		{DB6FB4A7-13CD-4B42-86C6-8ACAFE96573A}.Test-Release|x64.ActiveCfg = Test-Release|x64
+		{DB6FB4A7-13CD-4B42-86C6-8ACAFE96573A}.Test-Release|x64.Build.0 = Test-Release|x64
 		{D7A1B6B7-9CD7-46D2-9C42-E913F85966D4}.Development-Debug|Win32.ActiveCfg = Development-Debug|x64
 		{D7A1B6B7-9CD7-46D2-9C42-E913F85966D4}.Development-Debug|x64.ActiveCfg = Development-Debug|x64
 		{D7A1B6B7-9CD7-46D2-9C42-E913F85966D4}.Development-Debug|x64.Build.0 = Development-Debug|x64
@@ -1064,6 +1078,7 @@ Global
 		{163BA26C-1EA0-EB05-F492-C8AF046A1F46} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
 		{32621FBE-EECA-480C-B110-57D73246398A} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
 		{91886F0A-E405-4386-9BBA-BF011C50922F} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
+		{DB6FB4A7-13CD-4B42-86C6-8ACAFE96573A} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
 		{D7A1B6B7-9CD7-46D2-9C42-E913F85966D4} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
 		{23A5A14B-C2CA-4474-BC00-39C22C0CF778} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
 		{70AE6118-3F1D-463D-8D73-3C1528E4B838} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
