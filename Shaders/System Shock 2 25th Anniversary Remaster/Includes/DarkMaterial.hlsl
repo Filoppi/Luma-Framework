@@ -1,7 +1,7 @@
 #ifndef SS2_DARK_MATERIAL_HLSL
 #define SS2_DARK_MATERIAL_HLSL
 
-// Shared declarations and HDR helpers of the Dark material shaders (world 0x80336E8B and 0xA6CC80BC, objects 0xF9570072 and 0xB93962EF).
+// Shared declarations and HDR helpers of the Dark material shaders (WorldLightmapped_0x80336E8B_0xA6CC80BC and Objects_0xF9570072_0xB93962EF).
 #include "HDR.hlsl"
 
 cbuffer RenderView : register(b0)

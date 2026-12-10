@@ -2,6 +2,7 @@
 // times lightmap + animated light layers + dynamic lights (unclamped), times the incidence maps, then fog.
 // Luma (HDR only): rebuilds the clipped centers of the 8 bit lightmap ("HDR Lighting") and expands the cube map reflections ("HDR Reflections"),
 // and writes how much of the pixel these boosts make up to the boost mask.
+// Variants: _80336E8B = bilinear lightmap sampling, _A6CC80BC = bicubic lightmap (cubic B-spline from 4 bilinear taps, the game's smooth lightmap option).
 #include "Includes/Common.hlsl"
 #include "Includes/DarkMaterial.hlsl"
 
@@ -24,6 +25,42 @@ TextureCube<float4> uTex_tCubeMap : register(t4);
 Texture2D<float4> uTex_tAlphaIncidenceMap : register(t5);
 Texture2D<float4> uTex_tColorIncidenceMap : register(t6);
 Texture2D<float> lumaLightmapClippedDistance : register(t7); // Bound by the mod (null when "HDR Lighting" is off), same layout as the lightmap atlas
+
+#if _80336E8B
+float3 SampleLightmap(float2 uv)
+{
+	return uTex_tLightMapTexture.SampleLevel(uSampletLightMapTexture, uv, 0).rgb;
+}
+#elif _A6CC80BC
+// Cubic B-spline filter: 4 bilinear taps on the 1024 texel lightmap atlas
+float3 SampleLightmap(float2 uv)
+{
+	const float2 texelPosition = uv * 1024.0 + 0.5;
+	const float2 texelBase = floor(texelPosition);
+	const float2 f = frac(texelPosition);
+	const float2 f2 = f * f;
+	const float4 slope = f.xxyy * float4(3.0, -3.0, 3.0, -3.0) + float4(-6.0, 3.0, -6.0, 3.0); // x: 3f - 6, y: 3 - 3f (per axis)
+
+	const float2 w0 = f * ((3.0 - f) * f - 3.0) + 1.0; // (1 - f)^3, before the 1/6 scale
+	const float2 w1 = (f2 * slope.xz + 4.0) * 0.166667;
+	const float2 w01 = w0 * 0.166667 + w1;
+	const float2 w2 = f * (f * slope.yw + 3.0) + 1.0;
+	const float2 w3 = (f * f2) * 0.166667;
+	const float2 w23 = w2 * 0.166667 + w3;
+	const float2 pos0 = texelBase + w1 / w01;
+	const float2 pos1 = texelBase + w3 / w23;
+
+	const float4 coordsTop = (float4(pos0.x, pos0.y, pos1.x, pos0.y) + float4(-1.5, -1.5, 0.5, -1.5)) * 0.000977;
+	const float4 coordsBottom = (float4(pos0.x, pos1.y, pos1.x, pos1.y) + float4(-1.5, 0.5, 0.5, 0.5)) * 0.000977;
+	const float3 tap00 = uTex_tLightMapTexture.SampleLevel(uSampletLightMapTexture, coordsTop.xy, 0).rgb;
+	const float3 tap10 = uTex_tLightMapTexture.SampleLevel(uSampletLightMapTexture, coordsTop.zw, 0).rgb;
+	const float3 tap01 = uTex_tLightMapTexture.SampleLevel(uSampletLightMapTexture, coordsBottom.xy, 0).rgb;
+	const float3 tap11 = uTex_tLightMapTexture.SampleLevel(uSampletLightMapTexture, coordsBottom.zw, 0).rgb;
+	const float3 row0 = w23.x * tap10 + w01.x * tap00;
+	const float3 row1 = w23.x * tap11 + w01.x * tap01;
+	return w01.y * row0 + w23.y * row1;
+}
+#endif
 
 #if TONEMAP_TYPE >= 1
 [earlydepthstencil] // For the boost mask writes, so only the visible surfaces write it (the shader neither discards nor writes depth: nothing else changes)
@@ -67,7 +104,7 @@ void main(
 #endif
 	if (uShade == 1)
 	{
-		float3 lightmap = uTex_tLightMapTexture.SampleLevel(uSampletLightMapTexture, w3.xy, 0).rgb;
+		float3 lightmap = SampleLightmap(w3.xy);
 #if TONEMAP_TYPE >= 1
 		const float3 vanillaLightmap = lightmap;
 		if (hdr && LumaSettings.GameSettings.AppliedLightPoolBoost > 0.0)
@@ -79,7 +116,7 @@ void main(
 		{
 			const float brightness = animLightBrightness[i + w5];
 			i++;
-			animated += brightness * uTex_tLightMapTexture.SampleLevel(uSampletLightMapTexture, float(i) * v4.xy + w3.xy, 0).rgb;
+			animated += brightness * SampleLightmap(float(i) * v4.xy + w3.xy);
 		}
 		lightmap += animated;
 
