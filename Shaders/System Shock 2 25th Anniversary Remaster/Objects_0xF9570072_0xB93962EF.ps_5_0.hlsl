@@ -2,19 +2,55 @@
 // see VS 0x6FEB3DA7), times the incidence maps, then fog.
 // Luma (HDR only): expands the cube map reflections ("HDR Reflections") and the self-illumination of lamps, screens and indicator lights
 // ("Emissive Brightness" and "Emissive Highlights"), and writes how much of the pixel these boosts make up to the boost mask.
+// Variants: _F9570072 = plain objects (0xF9570072), _B93962EF = alpha test objects (0xB93962EF): they also discard below the draw's alpha reference,
+// and their boost mask write only happens where boosted (they discard, so they can't use early depth, and their hidden pixels run too).
 #include "Includes/Common.hlsl"
+#if _B93962EF
+#define DARK_MATERIAL_PARAMS_REGISTER b2
+#endif
 #include "Includes/DarkMaterial.hlsl"
+
+#if _B93962EF
+cbuffer DarkNewParams : register(b1)
+{
+	float2 uTerrainScale;
+	float2 uLightMapDimensions;
+	float uFogStart;
+	float uFogEnd;
+	int uFogEnabled;
+	int nDrawIndex;
+	int iFogZonePlusOne;
+	int pad0;
+	int pad1;
+	int pad2;
+};
+
+struct darkMDDrawCmd_s
+{
+	float4 sk[3]; // DarkModelShapeKeyParams (uSKParam, uSKWeight, uTexU + padding), unused
+	float4 ambientColor;
+	int nLightStart;
+	int nLightBits;
+	int nTransformStart;
+	float uAlphaRef;
+};
+#endif
 
 SamplerState uSampletBaseTexture : register(s0);
 SamplerState uSampletCubeMap : register(s4);
 SamplerState uSampletAlphaIncidenceMap : register(s5);
 SamplerState uSampletColorIncidenceMap : register(s6);
 Texture2D<float4> uTex_tBaseTexture : register(t0);
+#if _B93962EF
+StructuredBuffer<darkMDDrawCmd_s> drawCommandsArray : register(t1);
+#endif
 TextureCube<float4> uTex_tCubeMap : register(t4);
 Texture2D<float4> uTex_tAlphaIncidenceMap : register(t5);
 Texture2D<float4> uTex_tColorIncidenceMap : register(t6);
 #if TONEMAP_TYPE >= 1
+#if !_B93962EF
 [earlydepthstencil] // For the boost mask writes, so only the visible surfaces write it (the shader neither discards nor writes depth: nothing else changes)
+#endif
 #endif
 void main(
 	float4 v0 : SV_POSITION0,
@@ -41,6 +77,10 @@ void main(
 			emissiveNeighborhood = SampleEmissiveNeighborhood(uTex_tBaseTexture, uSampletBaseTexture, v3.xy);
 #endif
 	}
+#if _B93962EF
+	if (base.w - drawCommandsArray[nDrawIndex].uAlphaRef < 0.0)
+		discard;
+#endif
 #if TONEMAP_TYPE >= 1
 	const float3 vanillaBase = base.rgb * v4.rgb;
 	if (LumaSettings.DisplayMode == 1 && uCubeMap == 1)
@@ -73,6 +113,10 @@ void main(
 	o0 = ClipLikeVanillaInSDR(o0); // SDR: clipped like the original's 8 bit scene (the boost mask is only written in HDR)
 #if TONEMAP_TYPE >= 1
 	const float3 vanillaColor = v5.w * (vanillaBase * colorIncidence - v5.xyz) + v5.xyz;
+#if _B93962EF
+	WriteBoostMask(v0, o0.xyz, vanillaColor, o0.w, true);
+#else
 	WriteBoostMask(v0, o0.xyz, vanillaColor, o0.w);
+#endif
 #endif
 }
