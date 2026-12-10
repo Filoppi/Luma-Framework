@@ -31,7 +31,7 @@ struct SS2GameDeviceData final : public GameDeviceData
 
    // Luma Bloom
    bool has_drawn_luma_bloom = false;
-   bool skipping_game_bloom = false; // Luma Bloom replaces the game's: its passes are skipped from its prefilter to the final composite
+   bool skipping_game_bloom = false;                  // Luma Bloom replaces the game's: its passes are skipped from its prefilter to the final composite
    ComPtr<ID3D11Texture2D> luma_bloom_source_texture; // Linear, Karis averaged scene (the bloom's input)
    ComPtr<ID3D11UnorderedAccessView> luma_bloom_source_uav;
    ComPtr<ID3D11ShaderResourceView> luma_bloom_source_srv;
@@ -60,10 +60,10 @@ struct SS2GameDeviceData final : public GameDeviceData
    uint64_t frame = 0;
 
    // XeGTAO, replacing the game's ASSAO (see "Luma_SS2_XeGTAO.hlsl"). The chain runs at full resolution right before the ASSAO apply.
-   bool ao_taken_over = false; // This frame's ASSAO chain is skipped and ours runs (decided at its first pass, once everything is ready)
+   bool ao_taken_over = false;                    // This frame's ASSAO chain is skipped and ours runs (decided at its first pass, once everything is ready)
    ComPtr<ID3D11ShaderResourceView> ao_depth_srv; // The game's full res depth (first ASSAO pass, PS t0), valid for the current frame
-   ComPtr<ID3D11Buffer> ao_assao_cb; // The game's ASSAO_Params (first ASSAO pass, PS b1), valid for the current frame
-   ComPtr<ID3D11Resource> ao_normals_resource; // The game's view space normals (first ASSAO pass, u4)
+   ComPtr<ID3D11Buffer> ao_assao_cb;              // The game's ASSAO_Params (first ASSAO pass, PS b1), valid for the current frame
+   ComPtr<ID3D11Resource> ao_normals_resource;    // The game's view space normals (first ASSAO pass, u4)
    ComPtr<ID3D11ShaderResourceView> ao_normals_srv;
    ComPtr<ID3D11Texture2D> ao_depth_mips_texture; // Linear depth pyramid, 5 mips
    ComPtr<ID3D11UnorderedAccessView> ao_depth_mip_uavs[5];
@@ -87,7 +87,7 @@ struct SS2GameDeviceData final : public GameDeviceData
    ComPtr<ID3D11Texture2D> boost_mask_texture;
    ComPtr<ID3D11UnorderedAccessView> boost_mask_uav;
    ComPtr<ID3D11ShaderResourceView> boost_mask_srv;
-   uint64_t boost_mask_frame = UINT64_MAX; // The frame it was cleared and written in
+   uint64_t boost_mask_frame = UINT64_MAX;        // The frame it was cleared and written in
    ID3D11Resource* scene_render_target = nullptr; // The world shader's render target this frame (only compared)
 };
 
@@ -100,18 +100,18 @@ namespace
    // Gaussian sigma per bloom mip (in mip texels, so resolution independent). Wider than the Mass Effect Luma mod's { 1.5, 2, 2, 2, 1, 0.5 }:
    // that put half of the bloom within ~3 pixels of the source (the upsample blends each mip 50/50), which read as an outline hugging bright objects.
    // These spread it like the game's own bloom (measured: half of its edge value at ~16 pixels at 1440p).
-   constexpr float luma_bloom_sigmas[] = { 4.f, 3.f, 3.f, 3.f, 3.f, 3.f };
+   constexpr float luma_bloom_sigmas[] = {4.f, 3.f, 3.f, 3.f, 3.f, 3.f};
 
    // The game's Intel ASSAO passes (see the header of "Luma_SS2_XeGTAO.hlsl"), per frame after the world and objects
-   constexpr uint32_t ao_prepare_hash = 0x925ED8E7; // Prepare depths + normals (1 draw): the normals are written at full resolution
+   constexpr uint32_t ao_prepare_hash = 0x925ED8E7;    // Prepare depths + normals (1 draw): the normals are written at full resolution
    constexpr uint32_t ao_depth_mips_hash = 0x45375040; // Depth mips (x3)
-   constexpr uint32_t ao_generate_hash = 0xB500D766; // Generate AO (x4, one per interleave layer)
-   constexpr uint32_t ao_blur_hash = 0xAD6F8CF2; // Smart blur (x4)
-   constexpr uint32_t ao_apply_hash = 0xDC1397E9; // Apply (1 draw): multiplies the AO into the scene
-   constexpr UINT ao_apply_xegtao_slot = 1; // Free texture slots of the apply (it declares t0)
+   constexpr uint32_t ao_generate_hash = 0xB500D766;   // Generate AO (x4, one per interleave layer)
+   constexpr uint32_t ao_blur_hash = 0xAD6F8CF2;       // Smart blur (x4)
+   constexpr uint32_t ao_apply_hash = 0xDC1397E9;      // Apply (1 draw): multiplies the AO into the scene
+   constexpr UINT ao_apply_xegtao_slot = 1;            // Free texture slots of the apply (it declares t0)
    constexpr UINT ao_apply_scene_slot = 2;
    constexpr UINT ao_prepare_normals_uav_slot = 4; // The prepare pass writes its normals to u4 (the outputs 0-3 are render targets)
-   constexpr UINT ao_prepare_cbuffer_slot = 1; // ASSAO_Params in the prepare pass (the apply has it at b0)
+   constexpr UINT ao_prepare_cbuffer_slot = 1;     // ASSAO_Params in the prepare pass (the apply has it at b0)
    // Boost mask: written by the world and objects shaders (u1 for opaque draws, u2 for blended ones, after their only render target),
    // read by the final composites (t3, after t0-t2) and the Luma Bloom source (CS t1)
    constexpr UINT boost_mask_uav_slot = 1;
@@ -122,8 +122,8 @@ namespace
    constexpr uint32_t dev_bypass_bloom_unboosted_source = 1u << 6; // "SS2_BYPASS_BLOOM_UNBOOSTED_SOURCE" in HDR.hlsl
 
    // The Dark material shaders (all replaced): world, lightmapped or unlit (bilinear and bicubic lightmap variants), and objects (plain and alpha tested)
-   constexpr uint32_t world_pixel_shader_hashes[] = { 0x80336E8B, 0xA6CC80BC };
-   constexpr uint32_t objects_pixel_shader_hashes[] = { 0xF9570072, 0xB93962EF };
+   constexpr uint32_t world_pixel_shader_hashes[] = {0x80336E8B, 0xA6CC80BC};
+   constexpr uint32_t objects_pixel_shader_hashes[] = {0xF9570072, 0xB93962EF};
    // DEVELOPMENT slider: XeGTAO's darkness dial (visibility ^ power), to calibrate against the game's ASSAO live
    float g_xegtao_final_value_power = 1.f;
    // "Asset Highlight Boost": the boosts above SDR white (light pools, reflections, lamps and screens); off is vanilla
@@ -169,7 +169,7 @@ namespace
    constexpr double highlight_boosts_reference_peak_nits = 1060.0;
    constexpr double highlight_boosts_reference_paper_white_nits = 203.0;
    constexpr uint32_t dev_bypass_highlight_boosts_peak_scaling = 1u << 7; // "SS2_BYPASS_HIGHLIGHT_BOOSTS_PEAK_SCALING" in HDR.hlsl
-   constexpr float reflection_boost_max = 2.f; // The slider's top (HDRReflections 1): the reflections' quadratic gets steep, 8 bit cube maps band above it
+   constexpr float reflection_boost_max = 2.f;                            // The slider's top (HDRReflections 1): the reflections' quadratic gets steep, 8 bit cube maps band above it
 
    // Mirrors "FinalSceneToHDR()": "Tonemap::CInfinityRollOff::Apply()" by max channel, anchored at paper white (1), strength 1.5, in paper whites
    double HighlightRolloff(double x, double peak)
@@ -268,11 +268,11 @@ namespace
    // reflection and emissive ones over to the shaders (see "UpdateAppliedHighlightBoosts()"), and "AmbientOcclusion" picks the AO the apply reads.
    struct SS2UserSettings
    {
-      float HDRLighting; // 0-1: clipped lightmap reconstruction, boost 0-2 (the dome tends to 1 + boost; the 12 texel distance cap stops it at ~1.51x at 0.5, ~1.60x at 1)
-      float HDRReflections; // 0-1: cube map reflection expansion, max boost 0-2
+      float HDRLighting;        // 0-1: clipped lightmap reconstruction, boost 0-2 (the dome tends to 1 + boost; the 12 texel distance cap stops it at ~1.51x at 0.5, ~1.60x at 1)
+      float HDRReflections;     // 0-1: cube map reflection expansion, max boost 0-2
       float EmissiveBrightness; // 1-4: linear scale of the self-illuminated objects' own light (1 = vanilla)
       float EmissiveHighlights; // 1-10: linear brightness their whitest texels reach (1 = vanilla), see "GetEmissiveBoost()"
-      float AmbientOcclusion; // 0 = the game's ASSAO, 1 = XeGTAO (the user's toggle)
+      float AmbientOcclusion;   // 0 = the game's ASSAO, 1 = XeGTAO (the user's toggle)
    };
    SS2UserSettings default_user_settings = {};
    SS2UserSettings user_settings = {};
@@ -327,15 +327,15 @@ namespace
          settings.AppliedEmissiveExcessCurve = float((emissive_top_excess / target_excess - 1.0) / emissive_top_excess);
       }
    }
-}
+} // namespace
 
-   // Carries the boosts over to "settings" (see "UpdateAppliedHighlightBoostsValues()"). Returns whether any Applied* value changed (the cbuffer then needs an upload).
-   bool UpdateAppliedHighlightBoosts(const SS2UserSettings& user, CB::LumaGameSettings& settings, float peak_nits, float paper_white_nits, bool scale_to_display)
-   {
-      const CB::LumaGameSettings previous = settings;
-      UpdateAppliedHighlightBoostsValues(user, settings, peak_nits, paper_white_nits, scale_to_display);
-      return std::memcmp(&previous, &settings, sizeof(settings)) != 0;
-   }
+// Carries the boosts over to "settings" (see "UpdateAppliedHighlightBoostsValues()"). Returns whether any Applied* value changed (the cbuffer then needs an upload).
+bool UpdateAppliedHighlightBoosts(const SS2UserSettings& user, CB::LumaGameSettings& settings, float peak_nits, float paper_white_nits, bool scale_to_display)
+{
+   const CB::LumaGameSettings previous = settings;
+   UpdateAppliedHighlightBoostsValues(user, settings, peak_nits, paper_white_nits, scale_to_display);
+   return std::memcmp(&previous, &settings, sizeof(settings)) != 0;
+}
 
 class SS2Game final : public Game
 {
@@ -383,9 +383,7 @@ class SS2Game final : public Game
          source_desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
          source_desc.SampleDesc.Count = 1;
          source_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-         if (FAILED(native_device->CreateTexture2D(&source_desc, nullptr, game_device_data.luma_bloom_source_texture.put()))
-            || FAILED(native_device->CreateUnorderedAccessView(game_device_data.luma_bloom_source_texture.get(), nullptr, game_device_data.luma_bloom_source_uav.put()))
-            || FAILED(native_device->CreateShaderResourceView(game_device_data.luma_bloom_source_texture.get(), nullptr, game_device_data.luma_bloom_source_srv.put())))
+         if (FAILED(native_device->CreateTexture2D(&source_desc, nullptr, game_device_data.luma_bloom_source_texture.put())) || FAILED(native_device->CreateUnorderedAccessView(game_device_data.luma_bloom_source_texture.get(), nullptr, game_device_data.luma_bloom_source_uav.put())) || FAILED(native_device->CreateShaderResourceView(game_device_data.luma_bloom_source_texture.get(), nullptr, game_device_data.luma_bloom_source_srv.put())))
          {
             game_device_data.luma_bloom_source_srv.reset();
             game_device_data.luma_bloom_source_uav.reset();
@@ -403,7 +401,7 @@ class SS2Game final : public Game
 #if DEVELOPMENT
          unboosted_source &= (cb_luma_global_settings.GameSettings.DevBypassFlags & dev_bypass_bloom_unboosted_source) == 0;
 #endif
-         ID3D11ShaderResourceView* const srvs[2] = { srv_scene.get(), unboosted_source ? game_device_data.boost_mask_srv.get() : nullptr };
+         ID3D11ShaderResourceView* const srvs[2] = {srv_scene.get(), unboosted_source ? game_device_data.boost_mask_srv.get() : nullptr};
          ID3D11UnorderedAccessView* const uav = game_device_data.luma_bloom_source_uav.get();
          native_device_context->CSSetShader(source_cs->second.get(), nullptr, 0);
          native_device_context->CSSetShaderResources(0, 2, srvs);
@@ -416,7 +414,7 @@ class SS2Game final : public Game
 #endif
          ID3D11UnorderedAccessView* const null_uav = nullptr;
          native_device_context->CSSetUnorderedAccessViews(0, 1, &null_uav, nullptr);
-         ID3D11ShaderResourceView* const null_srvs[2] = { nullptr, nullptr };
+         ID3D11ShaderResourceView* const null_srvs[2] = {nullptr, nullptr};
          native_device_context->CSSetShaderResources(0, 2, null_srvs);
 
          compute_state.Restore(native_device_context);
@@ -465,9 +463,7 @@ class SS2Game final : public Game
          desc.Format = DXGI_FORMAT_R16_FLOAT;
          desc.SampleDesc.Count = 1;
          desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-         if (FAILED(native_device->CreateTexture2D(&desc, nullptr, entry.texture.put()))
-            || FAILED(native_device->CreateUnorderedAccessView(entry.texture.get(), nullptr, entry.uav.put()))
-            || FAILED(native_device->CreateShaderResourceView(entry.texture.get(), nullptr, entry.srv.put())))
+         if (FAILED(native_device->CreateTexture2D(&desc, nullptr, entry.texture.put())) || FAILED(native_device->CreateUnorderedAccessView(entry.texture.get(), nullptr, entry.uav.put())) || FAILED(native_device->CreateShaderResourceView(entry.texture.get(), nullptr, entry.srv.put())))
          {
             game_device_data.lightmap_clipped_distances.erase(atlas_resource.get());
             return nullptr;
@@ -556,8 +552,7 @@ class SS2Game final : public Game
       game_device_data.ao_depth_srv.reset();
       game_device_data.ao_assao_cb.reset();
 
-      if (!GetNativeComputeShader(device_data, "SS2 XeGTAO Prefilter Depths CS"_h) || !GetNativeComputeShader(device_data, "SS2 XeGTAO Main Pass CS"_h)
-         || !GetNativeComputeShader(device_data, "SS2 XeGTAO Denoise Pass 1 CS"_h) || !GetNativeComputeShader(device_data, "SS2 XeGTAO Denoise Pass 2 CS"_h))
+      if (!GetNativeComputeShader(device_data, "SS2 XeGTAO Prefilter Depths CS"_h) || !GetNativeComputeShader(device_data, "SS2 XeGTAO Main Pass CS"_h) || !GetNativeComputeShader(device_data, "SS2 XeGTAO Denoise Pass 1 CS"_h) || !GetNativeComputeShader(device_data, "SS2 XeGTAO Denoise Pass 2 CS"_h))
          return false;
 
       ComPtr<ID3D11ShaderResourceView> srv_depth;
@@ -576,9 +571,7 @@ class SS2Game final : public Game
       if (!GetView2DTexture(srv_depth.get(), depth_resource, depth_desc) || !GetView2DTexture(uav_normals.get(), normals_resource, normals_desc))
          return false;
       // The normals are signed 8 bit (or fp16 if upgraded): anything else (e.g. unorm, which would need a *2-1) isn't decoded
-      if (normals_desc.Width != depth_desc.Width || normals_desc.Height != depth_desc.Height
-         || (normals_desc.Format != DXGI_FORMAT_R8G8B8A8_SNORM && normals_desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT)
-         || depth_desc.SampleDesc.Count != 1 || normals_desc.SampleDesc.Count != 1)
+      if (normals_desc.Width != depth_desc.Width || normals_desc.Height != depth_desc.Height || (normals_desc.Format != DXGI_FORMAT_R8G8B8A8_SNORM && normals_desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT) || depth_desc.SampleDesc.Count != 1 || normals_desc.SampleDesc.Count != 1)
          return false;
 
       if (game_device_data.ao_normals_resource.get() != normals_resource.get() || !game_device_data.ao_normals_srv)
@@ -625,9 +618,7 @@ class SS2Game final : public Game
             scratch_desc.Format = format;
             scratch_desc.SampleDesc.Count = 1;
             scratch_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-            return SUCCEEDED(native_device->CreateTexture2D(&scratch_desc, nullptr, texture.put()))
-               && SUCCEEDED(native_device->CreateUnorderedAccessView(texture.get(), nullptr, uav.put()))
-               && SUCCEEDED(native_device->CreateShaderResourceView(texture.get(), nullptr, srv.put()));
+            return SUCCEEDED(native_device->CreateTexture2D(&scratch_desc, nullptr, texture.put())) && SUCCEEDED(native_device->CreateUnorderedAccessView(texture.get(), nullptr, uav.put())) && SUCCEEDED(native_device->CreateShaderResourceView(texture.get(), nullptr, srv.put()));
          };
          for (int i = 0; ok && i < 2; i++)
             ok = create_scratch(game_device_data.ao_working_textures[i], game_device_data.ao_working_uavs[i], game_device_data.ao_working_srvs[i], DXGI_FORMAT_R8G8_UNORM);
@@ -655,7 +646,7 @@ class SS2Game final : public Game
       D3D11_MAPPED_SUBRESOURCE mapped;
       if (FAILED(native_device_context->Map(game_device_data.ao_knobs_cb.get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
          return false;
-      const float knobs[8] = { g_xegtao_final_value_power, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+      const float knobs[8] = {g_xegtao_final_value_power, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
       std::memcpy(mapped.pData, knobs, sizeof(knobs));
       native_device_context->Unmap(game_device_data.ao_knobs_cb.get(), 0);
 
@@ -711,12 +702,12 @@ class SS2Game final : public Game
       const UINT width = game_device_data.ao_width;
       const UINT height = game_device_data.ao_height;
       // Prefilter: the game's depth to linear view depth and its mips (2x2 per thread, 16x16 per group)
-      dispatch(cs_prefilter, "XeGTAO Prefilter Depths", { game_device_data.ao_depth_srv.get() }, { game_device_data.ao_depth_mip_uavs[0].get(), game_device_data.ao_depth_mip_uavs[1].get(), game_device_data.ao_depth_mip_uavs[2].get(), game_device_data.ao_depth_mip_uavs[3].get(), game_device_data.ao_depth_mip_uavs[4].get() }, (width + 15) / 16, (height + 15) / 16);
+      dispatch(cs_prefilter, "XeGTAO Prefilter Depths", {game_device_data.ao_depth_srv.get()}, {game_device_data.ao_depth_mip_uavs[0].get(), game_device_data.ao_depth_mip_uavs[1].get(), game_device_data.ao_depth_mip_uavs[2].get(), game_device_data.ao_depth_mip_uavs[3].get(), game_device_data.ao_depth_mip_uavs[4].get()}, (width + 15) / 16, (height + 15) / 16);
       // Main pass: depth pyramid + the game's normals -> AO and edges
-      dispatch(cs_main, "XeGTAO Main Pass", { game_device_data.ao_depth_mips_srv.get(), game_device_data.ao_normals_srv.get() }, { game_device_data.ao_working_uavs[0].get() }, (width + 7) / 8, (height + 7) / 8);
+      dispatch(cs_main, "XeGTAO Main Pass", {game_device_data.ao_depth_mips_srv.get(), game_device_data.ao_normals_srv.get()}, {game_device_data.ao_working_uavs[0].get()}, (width + 7) / 8, (height + 7) / 8);
       // Denoise, twice (no temporal accumulation; 2 horizontal pixels per thread): the second writes the final AO
-      dispatch(cs_denoise_1, "XeGTAO Denoise 1", { game_device_data.ao_working_srvs[0].get() }, { game_device_data.ao_working_uavs[1].get() }, (width + 15) / 16, (height + 7) / 8);
-      dispatch(cs_denoise_2, "XeGTAO Denoise 2", { game_device_data.ao_working_srvs[1].get() }, { game_device_data.ao_final_uav.get() }, (width + 15) / 16, (height + 7) / 8);
+      dispatch(cs_denoise_1, "XeGTAO Denoise 1", {game_device_data.ao_working_srvs[0].get()}, {game_device_data.ao_working_uavs[1].get()}, (width + 15) / 16, (height + 7) / 8);
+      dispatch(cs_denoise_2, "XeGTAO Denoise 2", {game_device_data.ao_working_srvs[1].get()}, {game_device_data.ao_final_uav.get()}, (width + 15) / 16, (height + 7) / 8);
 
       compute_state.Restore(native_device_context);
 
@@ -755,8 +746,7 @@ class SS2Game final : public Game
          copy_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
          copy_desc.CPUAccessFlags = 0;
          copy_desc.MiscFlags = 0;
-         if (FAILED(native_device->CreateTexture2D(&copy_desc, nullptr, game_device_data.ao_scene_copy_texture.put()))
-            || FAILED(native_device->CreateShaderResourceView(game_device_data.ao_scene_copy_texture.get(), nullptr, game_device_data.ao_scene_copy_srv.put())))
+         if (FAILED(native_device->CreateTexture2D(&copy_desc, nullptr, game_device_data.ao_scene_copy_texture.put())) || FAILED(native_device->CreateShaderResourceView(game_device_data.ao_scene_copy_texture.get(), nullptr, game_device_data.ao_scene_copy_srv.put())))
          {
             game_device_data.ao_scene_copy_srv.reset();
             game_device_data.ao_scene_copy_texture.reset();
@@ -780,9 +770,9 @@ public:
 
       // Define these according to the game's original technical details and the mod's implementation (see their declarations for more).
       GetShaderDefineData(POST_PROCESS_SPACE_TYPE_HASH).SetDefaultValue('0'); // What space are the colors in? Was the swapchain linear (sRGB texture format)? Did we change post processing to store in linear space?
-      GetShaderDefineData(EARLY_DISPLAY_ENCODING_HASH).SetDefaultValue('0'); // Whether we do gamma correction and paper white scaling during post processing or we delay them until the final display composition pass
-      GetShaderDefineData(VANILLA_ENCODING_TYPE_HASH).SetDefaultValue('0'); // What SDR transfer curve was the game using? Most modern games used sRGB in SDR
-      GetShaderDefineData(GAMMA_CORRECTION_TYPE_HASH).SetDefaultValue('1'); // What SDR transfer curve to we want to emulate? This is relevant even if we work in linear space, as there can be a gamma mismatch on it
+      GetShaderDefineData(EARLY_DISPLAY_ENCODING_HASH).SetDefaultValue('0');  // Whether we do gamma correction and paper white scaling during post processing or we delay them until the final display composition pass
+      GetShaderDefineData(VANILLA_ENCODING_TYPE_HASH).SetDefaultValue('0');   // What SDR transfer curve was the game using? Most modern games used sRGB in SDR
+      GetShaderDefineData(GAMMA_CORRECTION_TYPE_HASH).SetDefaultValue('1');   // What SDR transfer curve to we want to emulate? This is relevant even if we work in linear space, as there can be a gamma mismatch on it
       // The UI draws on its own texture (the draws after the final composite, on its render target: the swapchain), which the display composition
       // puts on top of the scene at the UI paper white (see the UI separation fix in "OnDrawOrDispatch()").
       // 2 would also work: the final composite then scales the scene by "game paper white / UI paper white".
@@ -795,18 +785,18 @@ public:
 
       luma_settings_cbuffer_index = 13;
       luma_data_cbuffer_index = 12; // Needed for debugging textures and having custom per pass data (including handling the final pass properly).
-      luma_ui_cbuffer_index = -1; // Optional, see "UI_DRAW_TYPE" (this is for type 1)
+      luma_ui_cbuffer_index = -1;   // Optional, see "UI_DRAW_TYPE" (this is for type 1)
 
       default_luma_global_game_settings.DevBypassFlags = cb_luma_global_settings.GameSettings.DevBypassFlags = 0;
       default_luma_global_game_settings.VideoAutoHDR = cb_luma_global_settings.GameSettings.VideoAutoHDR = video_auto_hdr_on; // Toggle, on by default (off keeps the videos SDR)
-      default_luma_global_game_settings.VideoDeband = cb_luma_global_settings.GameSettings.VideoDeband = video_deband_on; // Toggle, on by default (1 8 bit code threshold)
+      default_luma_global_game_settings.VideoDeband = cb_luma_global_settings.GameSettings.VideoDeband = video_deband_on;     // Toggle, on by default (1 8 bit code threshold)
       default_luma_global_game_settings.VideoBicubicChroma = cb_luma_global_settings.GameSettings.VideoBicubicChroma = 1.f;
       default_luma_global_game_settings.LumaBloom = cb_luma_global_settings.GameSettings.LumaBloom = 1.f; // On by default (off is the game's bloom)
       default_luma_global_game_settings.LumaBloomIntensity = cb_luma_global_settings.GameSettings.LumaBloomIntensity = 1.f;
       default_luma_global_game_settings.LumaBloomThreshold = cb_luma_global_settings.GameSettings.LumaBloomThreshold = 0.45f; // The game's Dark bloom threshold (0.7, gamma space) in linear
 
-      default_user_settings.HDRLighting = user_settings.HDRLighting = 0.5f; // The deepest lightmap disc centers up to ~1.51x (~2.5x brighter), see the slider's readout
-      default_user_settings.HDRReflections = user_settings.HDRReflections = 0.5f; // Cube map reflections up to 2x
+      default_user_settings.HDRLighting = user_settings.HDRLighting = 0.5f;                                         // The deepest lightmap disc centers up to ~1.51x (~2.5x brighter), see the slider's readout
+      default_user_settings.HDRReflections = user_settings.HDRReflections = 0.5f;                                   // Cube map reflections up to 2x
       default_luma_global_game_settings.HueCorrection = cb_luma_global_settings.GameSettings.HueCorrection = 0.75f; // Luma's suggested hue restoration sweet spot
       default_luma_global_game_settings.ChrominanceCorrection = cb_luma_global_settings.GameSettings.ChrominanceCorrection = 0.75f;
       default_user_settings.EmissiveBrightness = user_settings.EmissiveBrightness = 1.f; // Vanilla
@@ -820,22 +810,22 @@ public:
       default_luma_global_game_settings.SDRTonemap = cb_luma_global_settings.GameSettings.SDRTonemap = 0.f; // Off: SDR is the original's clipped look
       default_luma_global_game_settings.Dithering = cb_luma_global_settings.GameSettings.Dithering = 1.f;
 
-      default_user_settings.AmbientOcclusion = user_settings.AmbientOcclusion = 1.f; // XeGTAO (0 = the game's ASSAO)
+      default_user_settings.AmbientOcclusion = user_settings.AmbientOcclusion = 1.f;                                                // XeGTAO (0 = the game's ASSAO)
       default_luma_global_game_settings.AmbientOcclusionActive = cb_luma_global_settings.GameSettings.AmbientOcclusionActive = 0.f; // Set per frame
 
-      native_shaders_definitions.emplace("SS2 Bloom Source CS"_h, ShaderDefinition{ "Luma_SS2_BloomSource", reshade::api::pipeline_subobject_type::compute_shader });
+      native_shaders_definitions.emplace("SS2 Bloom Source CS"_h, ShaderDefinition{"Luma_SS2_BloomSource", reshade::api::pipeline_subobject_type::compute_shader});
       // The display composition: Luma's (included unchanged) plus the HDR10 encoding and the output dithering ("Luma_SS2_DisplayComposition.hlsl")
       // Its HDR10 variant (PQ, reading the mod's float scene) is swapped in once the swapchain is known to be HDR10 (see "RedirectSwapchainDrawForHDR10()"):
       // the shaders compile at boot, before the display (and so the swapchain format) is known.
       native_shaders_definitions.erase(CompileTimeStringHash("Display Composition"));
-      native_shaders_definitions.emplace(CompileTimeStringHash("Display Composition"), ShaderDefinition{ "Luma_SS2_DisplayComposition", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, nullptr, { { "SS2_HDR10_OUTPUT", "0" } } });
-      native_shaders_definitions.emplace(CompileTimeStringHash("SS2 Display Composition HDR10"), ShaderDefinition{ "Luma_SS2_DisplayComposition", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, nullptr, { { "SS2_HDR10_OUTPUT", "1" } } });
-      native_shaders_definitions.emplace("SS2 Lightmap Reconstruct CS"_h, ShaderDefinition{ "Luma_SS2_LightmapReconstruct", reshade::api::pipeline_subobject_type::compute_shader });
+      native_shaders_definitions.emplace(CompileTimeStringHash("Display Composition"), ShaderDefinition{"Luma_SS2_DisplayComposition", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, nullptr, {{"SS2_HDR10_OUTPUT", "0"}}});
+      native_shaders_definitions.emplace(CompileTimeStringHash("SS2 Display Composition HDR10"), ShaderDefinition{"Luma_SS2_DisplayComposition", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, nullptr, {{"SS2_HDR10_OUTPUT", "1"}}});
+      native_shaders_definitions.emplace("SS2 Lightmap Reconstruct CS"_h, ShaderDefinition{"Luma_SS2_LightmapReconstruct", reshade::api::pipeline_subobject_type::compute_shader});
       // XeGTAO over the game's ASSAO (compute passes out of one file; the two denoise variants differ only by XE_GTAO_FINAL_APPLY)
-      native_shaders_definitions.emplace("SS2 XeGTAO Prefilter Depths CS"_h, ShaderDefinition{ "Luma_SS2_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "prefilter_depths16x16_cs" });
-      native_shaders_definitions.emplace("SS2 XeGTAO Main Pass CS"_h, ShaderDefinition{ "Luma_SS2_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "main_pass_cs" });
-      native_shaders_definitions.emplace("SS2 XeGTAO Denoise Pass 1 CS"_h, ShaderDefinition{ "Luma_SS2_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "denoise_pass_cs", { { "XE_GTAO_FINAL_APPLY", "0" } } });
-      native_shaders_definitions.emplace("SS2 XeGTAO Denoise Pass 2 CS"_h, ShaderDefinition{ "Luma_SS2_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "denoise_pass_cs", { { "XE_GTAO_FINAL_APPLY", "1" } } });
+      native_shaders_definitions.emplace("SS2 XeGTAO Prefilter Depths CS"_h, ShaderDefinition{"Luma_SS2_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "prefilter_depths16x16_cs"});
+      native_shaders_definitions.emplace("SS2 XeGTAO Main Pass CS"_h, ShaderDefinition{"Luma_SS2_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "main_pass_cs"});
+      native_shaders_definitions.emplace("SS2 XeGTAO Denoise Pass 1 CS"_h, ShaderDefinition{"Luma_SS2_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "denoise_pass_cs", {{"XE_GTAO_FINAL_APPLY", "0"}}});
+      native_shaders_definitions.emplace("SS2 XeGTAO Denoise Pass 2 CS"_h, ShaderDefinition{"Luma_SS2_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "denoise_pass_cs", {{"XE_GTAO_FINAL_APPLY", "1"}}});
    }
 
    // Before the game creates its swapchain: pick its format (the first device decides, the swapchain can't change format later)
@@ -876,8 +866,7 @@ public:
    static bool SceneBoostsActive(bool luma_tonemap)
    {
       const auto& settings = cb_luma_global_settings.GameSettings;
-      return luma_tonemap && cb_luma_global_settings.DisplayMode == DisplayModeType::HDR
-         && (settings.AppliedLightPoolBoost > 0.f || settings.AppliedReflectionBoost > 0.f || settings.AppliedEmissiveBrightness > 1.f || settings.AppliedEmissiveHighlights > 1.f);
+      return luma_tonemap && cb_luma_global_settings.DisplayMode == DisplayModeType::HDR && (settings.AppliedLightPoolBoost > 0.f || settings.AppliedReflectionBoost > 0.f || settings.AppliedEmissiveBrightness > 1.f || settings.AppliedEmissiveHighlights > 1.f);
    }
 
    // The boost mask for a world or objects draw: only when it draws to the scene (the world's render target this frame), cleared on the first one
@@ -911,9 +900,7 @@ public:
          desc.Format = DXGI_FORMAT_R16_FLOAT;
          desc.SampleDesc.Count = 1;
          desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-         if (FAILED(native_device->CreateTexture2D(&desc, nullptr, game_device_data.boost_mask_texture.put()))
-            || FAILED(native_device->CreateUnorderedAccessView(game_device_data.boost_mask_texture.get(), nullptr, game_device_data.boost_mask_uav.put()))
-            || FAILED(native_device->CreateShaderResourceView(game_device_data.boost_mask_texture.get(), nullptr, game_device_data.boost_mask_srv.put())))
+         if (FAILED(native_device->CreateTexture2D(&desc, nullptr, game_device_data.boost_mask_texture.put())) || FAILED(native_device->CreateUnorderedAccessView(game_device_data.boost_mask_texture.get(), nullptr, game_device_data.boost_mask_uav.put())) || FAILED(native_device->CreateShaderResourceView(game_device_data.boost_mask_texture.get(), nullptr, game_device_data.boost_mask_srv.put())))
          {
             game_device_data.boost_mask_texture.reset();
             game_device_data.boost_mask_uav.reset();
@@ -924,7 +911,7 @@ public:
       if (game_device_data.boost_mask_frame != game_device_data.frame)
       {
          game_device_data.boost_mask_frame = game_device_data.frame;
-         const float clear_value[4] = { 0.f, 0.f, 0.f, 0.f };
+         const float clear_value[4] = {0.f, 0.f, 0.f, 0.f};
          native_device_context->ClearUnorderedAccessViewFloat(game_device_data.boost_mask_uav.get(), clear_value);
       }
       return game_device_data.boost_mask_uav.get();
@@ -1054,9 +1041,7 @@ public:
       desc.SampleDesc.Count = 1;
       desc.Usage = D3D11_USAGE_DEFAULT;
       desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-      if (FAILED(native_device->CreateTexture2D(&desc, nullptr, game_device_data.hdr10_scene_texture.put()))
-         || FAILED(native_device->CreateRenderTargetView(game_device_data.hdr10_scene_texture.get(), nullptr, game_device_data.hdr10_scene_rtv.put()))
-         || FAILED(native_device->CreateShaderResourceView(game_device_data.hdr10_scene_texture.get(), nullptr, game_device_data.hdr10_scene_srv.put())))
+      if (FAILED(native_device->CreateTexture2D(&desc, nullptr, game_device_data.hdr10_scene_texture.put())) || FAILED(native_device->CreateRenderTargetView(game_device_data.hdr10_scene_texture.get(), nullptr, game_device_data.hdr10_scene_rtv.put())) || FAILED(native_device->CreateShaderResourceView(game_device_data.hdr10_scene_texture.get(), nullptr, game_device_data.hdr10_scene_srv.put())))
       {
          game_device_data.hdr10_scene_rtv.reset();
          game_device_data.hdr10_scene_srv.reset();
@@ -1151,7 +1136,7 @@ public:
                blend_state->GetDesc(&blend_desc);
                blended = blend_desc.RenderTarget[0].BlendEnable;
             }
-            ID3D11UnorderedAccessView* const uavs[2] = { blended ? nullptr : uav_mask, blended ? uav_mask : nullptr };
+            ID3D11UnorderedAccessView* const uavs[2] = {blended ? nullptr : uav_mask, blended ? uav_mask : nullptr};
             native_device_context->OMSetRenderTargetsAndUnorderedAccessViews(D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL, nullptr, nullptr, boost_mask_uav_slot, 2, uavs, nullptr);
          }
       }
@@ -1161,7 +1146,7 @@ public:
          // Always bound, null included (then nothing is taken out of the correction). The UAVs are unbound first, or the SRV wouldn't bind.
          if (boost_mask_written)
          {
-            ID3D11UnorderedAccessView* const null_uavs[2] = { nullptr, nullptr };
+            ID3D11UnorderedAccessView* const null_uavs[2] = {nullptr, nullptr};
             native_device_context->OMSetRenderTargetsAndUnorderedAccessViews(D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL, nullptr, nullptr, boost_mask_uav_slot, 2, null_uavs, nullptr);
          }
          ID3D11ShaderResourceView* const srv_mask = boost_mask_written ? game_device_data.boost_mask_srv.get() : nullptr;
@@ -1170,7 +1155,7 @@ public:
 
       // Luma Bloom replaces the game's bloom, which the final composite then never samples: skip its prefilter and its blurs (they only feed it).
       // The blurs ("PostProcess_DarkGaussian") are only skipped between a skipped prefilter and the final composite, in case they're used elsewhere.
-      static const uint32_t bloom_prefilter_hashes[] = { Shader::Hash_StrToNum("4BE50809"), Shader::Hash_StrToNum("24B72854") };
+      static const uint32_t bloom_prefilter_hashes[] = {Shader::Hash_StrToNum("4BE50809"), Shader::Hash_StrToNum("24B72854")};
       static const uint32_t bloom_blur_hash = Shader::Hash_StrToNum("E9016EBC");
       if (is_final_composite)
          game_device_data.skipping_game_bloom = false;
@@ -1210,10 +1195,7 @@ public:
             PrepareXeGTAO(native_device, native_device_context, device_data);
          return DrawOrDispatchOverrideType::None;
       }
-      if (game_device_data.ao_taken_over
-         && (original_shader_hashes.Contains(ao_depth_mips_hash, reshade::api::shader_stage::pixel)
-            || original_shader_hashes.Contains(ao_generate_hash, reshade::api::shader_stage::pixel)
-            || original_shader_hashes.Contains(ao_blur_hash, reshade::api::shader_stage::pixel)))
+      if (game_device_data.ao_taken_over && (original_shader_hashes.Contains(ao_depth_mips_hash, reshade::api::shader_stage::pixel) || original_shader_hashes.Contains(ao_generate_hash, reshade::api::shader_stage::pixel) || original_shader_hashes.Contains(ao_blur_hash, reshade::api::shader_stage::pixel)))
       {
          return DrawOrDispatchOverrideType::Skip;
       }
@@ -1252,7 +1234,8 @@ public:
       // Release the lightmap entries of atlases not drawn for ~5 seconds (levels change atlases, and each entry keeps its atlas alive)
       {
          const std::lock_guard lock(game_device_data.resources_mutex);
-         std::erase_if(game_device_data.lightmap_clipped_distances, [&](const auto& item) { return game_device_data.frame - item.second.last_used_frame > 300; });
+         std::erase_if(game_device_data.lightmap_clipped_distances, [&](const auto& item)
+            { return game_device_data.frame - item.second.last_used_frame > 300; });
       }
       game_device_data.frame++;
       game_device_data.srv_luma_bloom.reset();
@@ -1265,7 +1248,7 @@ public:
       {
          ComPtr<ID3D11DeviceContext> native_device_context;
          native_device->GetImmediateContext(native_device_context.put());
-         const FLOAT black[4] = { 0.f, 0.f, 0.f, 0.f };
+         const FLOAT black[4] = {0.f, 0.f, 0.f, 0.f};
          native_device_context->ClearRenderTargetView(game_device_data.hdr10_scene_rtv.get(), black);
       }
 
@@ -1355,8 +1338,8 @@ public:
       if (ImGui::Checkbox("Asset Highlight Boost##HighlightBoosts", &g_highlight_boosts))
          bool_setting_changed(g_highlight_boosts, "HighlightBoosts");
       tooltip("Lets lamps, screens, shiny reflections and the brightest patches of light on walls shine brighter than a white wall, as light sources do in HDR.\n"
-         "The original game's textures and lighting couldn't go brighter than white, so its lights looked no brighter than paper.\n"
-         "Off shows them as in the original game.",
+              "The original game's textures and lighting couldn't go brighter than white, so its lights looked no brighter than paper.\n"
+              "Off shows them as in the original game.",
          "The game's assets stop at SDR white: 8-bit emissive textures, 8-bit (or BC7) cube map reflections and a lightmap baked clipped.\n"
          "This extends each one above paper white where it clipped, hue preserving and in linear light: the lightmap from the shape of its clipped discs,\n"
          "the reflections at the top of their range, and emissives by texel brightness and by how deep the texel sits in the texture's bright area.\n"
@@ -1366,7 +1349,7 @@ public:
          if (ImGui::Checkbox("Auto Boost##AutoHighlightBoosts", &g_auto_highlight_boosts))
             bool_setting_changed(g_auto_highlight_boosts, "AutoHighlightBoosts");
          tooltip("Uses tuned amounts and adapts them to your display's peak brightness, so highlights look equally strong on dimmer and brighter HDR displays.\n"
-            "Turn it off to set each boost yourself.",
+                 "Turn it off to set each boost yourself.",
             "Uses the tuned defaults (lamp highlights 4x, reflections and light pools 0.5) and carries them over to your peak and paper white:\n"
             "each boost's brightest highlight keeps the perceptual (PQ) position between paper white and peak it has on the reference display\n"
             "(1060 nits peak, 203 nits paper white), found through the inverse of the highlight rolloff. Manual values are carried over the same way.\n"
@@ -1378,7 +1361,8 @@ public:
          CB::LumaGameSettings applied = settings;
          UpdateAppliedHighlightBoosts(user_settings, applied, cb_luma_global_settings.ScenePeakWhite, cb_luma_global_settings.ScenePaperWhite, ScaleHighlightBoostsToDisplay());
          const double paper_white_nits = cb_luma_global_settings.ScenePaperWhite;
-         auto displayed_nits = [&](double scale) { return HighlightRolloff(scale, cb_luma_global_settings.ScenePeakWhite / paper_white_nits) * paper_white_nits; };
+         auto displayed_nits = [&](double scale)
+         { return HighlightRolloff(scale, cb_luma_global_settings.ScenePeakWhite / paper_white_nits) * paper_white_nits; };
          {
             // Readout: a white wall at the deepest clipped discs ("DeepestLightPoolScale()", in the scene's gamma space)
             std::string format = "Off";
@@ -1387,8 +1371,8 @@ public:
             if (ImGui::SliderFloat("Light Pools##HDRLighting", &user_settings.HDRLighting, 0.f, 1.f, format.c_str()))
                float_setting_changed(user_settings.HDRLighting, "HDRLighting");
             tooltip("The brightest patches of light that lamps cast on walls and floors were cut off flat in the original game's lighting.\n"
-               "This rebuilds them as smooth highlights that rise towards their center.\n"
-               "The number in brackets is how bright the largest ones get on a white wall. 0 turns it off.",
+                    "This rebuilds them as smooth highlights that rise towards their center.\n"
+                    "The number in brackets is how bright the largest ones get on a white wall. 0 turns it off.",
                "The lightmap atlas is 8-bit and was baked clipped: about 7% of the lit texels sit at 255, in flat discs at the centers of the light pools.\n"
                "A compute pass measures each texel's distance to the real falloff edge, and the lightmap is scaled by a dome that leaves the edge\n"
                "at the typical falloff slope and tends to 1 + 2x this value, all channels together. The distance is capped at 12 texels,\n"
@@ -1403,8 +1387,8 @@ public:
             if (ImGui::SliderFloat("Reflections##HDRReflections", &user_settings.HDRReflections, 0.f, 1.f, format.c_str()))
                float_setting_changed(user_settings.HDRReflections, "HDRReflections");
             tooltip("Shiny surfaces reflect a stored picture of their surroundings that can't go brighter than white.\n"
-               "This lets the brightest parts of those reflections, mostly reflected lamps, shine brighter, while the rest stays as it was.\n"
-               "The number in brackets is how bright they get. 0 turns it off.",
+                    "This lets the brightest parts of those reflections, mostly reflected lamps, shine brighter, while the rest stays as it was.\n"
+                    "The number in brackets is how bright they get. 0 turns it off.",
                "The cube maps are 8-bit (or BC7), so reflected lights stop at 1 times the surface lighting. Their top quarter (max channel above 0.75,\n"
                "gamma space) is expanded by a C1 quadratic that reaches 1 + 2x this value at white, hue preserving; the rest is unchanged.\n"
                "Capped at 2x on bright displays, as steeper curves turn the 8-bit steps of the cube maps into visible bands.");
@@ -1423,8 +1407,8 @@ public:
             if (ImGui::SliderFloat("Lamps & Screens Highlights##EmissiveHighlights", &user_settings.EmissiveHighlights, 1.f, 10.f, format.c_str()))
                float_setting_changed(user_settings.EmissiveHighlights, "EmissiveHighlights");
             tooltip("How bright the brightest parts of lamps and screens get (light panels, bulbs, screen text), while frames and darker areas stay as they are.\n"
-               "The centers of bright areas rise the most, so lamps get a natural hot spot with a hint of their color instead of a flat white shape.\n"
-               "The number in brackets is how bright the whitest parts get on your display. 1 matches the original game.",
+                    "The centers of bright areas rise the most, so lamps get a natural hot spot with a hint of their color instead of a flat white shape.\n"
+                    "The number in brackets is how bright the whitest parts get on your display. 1 matches the original game.",
                "Emissive boost weighted by the 4th power of the texel's linear brightness and by how deep it sits inside the texture's bright area,\n"
                "read from a ~8x8 mip (plateau edges keep 35%), since the art draws lamp cores as flat white. The excess above paper white takes on\n"
                "half of the chroma of its surroundings in the texture, and is carried over to the display by a remap with slope 1 at paper white,\n"
@@ -1438,8 +1422,8 @@ public:
       if (ImGui::SliderFloat("Hue Correction##HueCorrection", &settings.HueCorrection, 0.f, 1.f, settings.HueCorrection > 0.f ? "%.2f" : "Off"))
          float_setting_changed(settings.HueCorrection, "HueCorrection");
       tooltip("The original game shifted very bright colors towards other colors (an orange glow could turn yellow, for example).\n"
-         "HDR shows their true color, which can differ from what the artists saw. This brings back the original game's colors at HDR brightness.\n"
-         "0 shows the true HDR colors. Highlights boosted by this mod keep their own colors either way.",
+              "HDR shows their true color, which can differ from what the artists saw. This brings back the original game's colors at HDR brightness.\n"
+              "0 shows the true HDR colors. Highlights boosted by this mod keep their own colors either way.",
          "The game's 8-bit buffers clipped every channel at 1, often after each draw, which shifted the hue of anything brighter.\n"
          "This takes the hue (in MacLeod-Boynton cone space, whose hue lines follow the dominant wavelength) from a soft version of that clip\n"
          "(per channel Reinhard, identity up to SDR white, ceiling 5x), keeping the HDR brightness: far brighter colors keep turning towards\n"
@@ -1448,7 +1432,7 @@ public:
       if (ImGui::SliderFloat("Saturation Correction##ChrominanceCorrection", &settings.ChrominanceCorrection, 0.f, 1.f, settings.ChrominanceCorrection > 0.f ? "%.2f" : "Off"))
          float_setting_changed(settings.ChrominanceCorrection, "ChrominanceCorrection");
       tooltip("The same for how colorful very bright areas are: the original game showed them paler, often close to white\n"
-         "(a brightly lit green robot looked white, for example). This brings back that look. Lower values keep them more colorful.",
+              "(a brightly lit green robot looked white, for example). This brings back that look. Lower values keep them more colorful.",
          "Takes the MacLeod-Boynton purity of the soft clipped reference (see Hue Correction), at the HDR brightness.");
       reset_button(settings.ChrominanceCorrection, defaults.ChrominanceCorrection, "ChrominanceCorrection");
       ImGui::EndDisabled();
@@ -1461,8 +1445,8 @@ public:
          float_setting_changed(user_settings.AmbientOcclusion, "AmbientOcclusion");
       }
       tooltip("The soft shadowing in corners, creases and where objects meet.\n"
-         "On: a cleaner, more accurate version that follows the shape of the scene more closely. Off: the original effect.\n"
-         "In HDR, it doesn't darken lights or bright highlights.",
+              "On: a cleaner, more accurate version that follows the shape of the scene more closely. Off: the original effect.\n"
+              "In HDR, it doesn't darken lights or bright highlights.",
          "On: Intel's XeGTAO (ground truth AO) at full resolution, replacing the remaster's half resolution Intel ASSAO, with the game's own depth,\n"
          "normals and radius, and both denoise passes. Off: the game's ASSAO. Either way it's applied so that light above paper white isn't occluded.");
       reset_button(user_settings.AmbientOcclusion, default_user_settings.AmbientOcclusion, "AmbientOcclusion");
@@ -1503,7 +1487,7 @@ public:
          float_setting_changed(settings.VideoAutoHDR, "VideoAutoHDR");
       }
       tooltip("HDR only. Lets the brightest parts of the cutscenes (explosions, lights, bright skies) reach your display's peak brightness.\n"
-         "Off shows them as they were made, in SDR.",
+              "Off shows them as they were made, in SDR.",
          "PumboAutoHDR: expands the top of the SDR range towards the peak white, leaving shadows and midtones at their SDR level.\n"
          "Independently of it, the videos are always debanded and their chroma (stored at a quarter of the resolution) is upscaled bicubically,\n"
          "and they're decoded as BT.709 above 576 lines and BT.601 below.");
@@ -1522,8 +1506,8 @@ public:
             float_setting_changed(settings.SDRTonemap, "SDRTonemap");
          }
          tooltip("The original game cut everything brighter than white off flat, so bright lights and glows lost their detail.\n"
-            "This fades them gently into white instead, keeping some of that detail. Whites look slightly softer.\n"
-            "Off shows the original game's look.",
+                 "This fades them gently into white instead, keeping some of that detail. Whites look slightly softer.\n"
+                 "Off shows the original game's look.",
             "Per channel C-infinity rolloff to SDR white: identity up to 0.8, white lands at about 0.93, as in the Thief: The Dark Project\n"
             "Remastered Luma mod. Per channel like the original clip, so bright colors turn and whiten the same way. With it on, the lighting\n"
             "shaders no longer clip each draw at white and the ambient occlusion leaves light above white alone, as in HDR.");
@@ -1551,19 +1535,24 @@ public:
 #if DEVELOPMENT
       ImGui::NewLine();
       ImGui::Text("Development A/B (not saved, applies immediately)");
-      struct DevBypass { const char* label; uint32_t bit; const char* tooltip; };
+      struct DevBypass
+      {
+         const char* label;
+         uint32_t bit;
+         const char* tooltip;
+      };
       static const DevBypass dev_bypasses[] = {
-         { "Bypass Highlight Rolloff", 1u << 1, "Turns the highlight rolloff to the peak brightness off: highlights above the peak clip on the display." },
-         { "Bypass Bloom Clamp", 1u << 2, "Lets the bloom see the scene above the SDR range again (the bloom gets stronger than vanilla)." },
-         { "Bypass SMAA HDR Handling", 1u << 4, "Runs the game's anti-aliasing on the raw HDR scene again: brightness above the SDR range is no longer compressed while it detects and blends edges." },
-         { "Show Boosted Surfaces", 1u << 5, "Paints the scene magenta by how much of each pixel the boosts above SDR white make up (HDR Lighting, HDR Reflections, emissives),\nwhich the hue and saturation correction and the Luma Bloom leave alone." },
-         { "Bypass Bloom Unboosted Source", dev_bypass_bloom_unboosted_source, "Luma Bloom sees the boosts above SDR white again: boosted lamps and light pools glow more than in the game." },
-         { "Fixed Highlight Boosts", dev_bypass_highlight_boosts_peak_scaling, "The highlight boosts use the sliders' values on every display again, instead of being scaled to the peak and paper white (the sliders are tuned for 1060 nits)." },
-         { "Bypass Lamp Core Shaping", 1u << 8, "Lamps and screens rise by each texel's own brightness only again: the flat white cores of the lamp textures stay flat (no brighter center)." },
-         { "Bypass Lamp Core Tint", 1u << 9, "Lamp highlights keep their own texel's color as they rise above SDR white, instead of taking on half of the color of their surroundings in the texture." },
-         { "Bypass MacLeod-Boynton Hue Correction", 1u << 11, "Hue and saturation correction in Oklab towards the hard clipped color again (instead of MacLeod-Boynton towards the soft clipped one)." },
-         { "Bypass HDR10 Dithering", 1u << 12, "No 10 bit dithering of the HDR10 output (only with the HDR10 output format)." },
-         { "Bypass Lamp Linear Add", 1u << 10, "Adds the boosted lamp light to the lit part of the lamp in gamma space again (as before): lit lamps overshoot the sliders and their readout." },
+         {"Bypass Highlight Rolloff", 1u << 1, "Turns the highlight rolloff to the peak brightness off: highlights above the peak clip on the display."},
+         {"Bypass Bloom Clamp", 1u << 2, "Lets the bloom see the scene above the SDR range again (the bloom gets stronger than vanilla)."},
+         {"Bypass SMAA HDR Handling", 1u << 4, "Runs the game's anti-aliasing on the raw HDR scene again: brightness above the SDR range is no longer compressed while it detects and blends edges."},
+         {"Show Boosted Surfaces", 1u << 5, "Paints the scene magenta by how much of each pixel the boosts above SDR white make up (HDR Lighting, HDR Reflections, emissives),\nwhich the hue and saturation correction and the Luma Bloom leave alone."},
+         {"Bypass Bloom Unboosted Source", dev_bypass_bloom_unboosted_source, "Luma Bloom sees the boosts above SDR white again: boosted lamps and light pools glow more than in the game."},
+         {"Fixed Highlight Boosts", dev_bypass_highlight_boosts_peak_scaling, "The highlight boosts use the sliders' values on every display again, instead of being scaled to the peak and paper white (the sliders are tuned for 1060 nits)."},
+         {"Bypass Lamp Core Shaping", 1u << 8, "Lamps and screens rise by each texel's own brightness only again: the flat white cores of the lamp textures stay flat (no brighter center)."},
+         {"Bypass Lamp Core Tint", 1u << 9, "Lamp highlights keep their own texel's color as they rise above SDR white, instead of taking on half of the color of their surroundings in the texture."},
+         {"Bypass MacLeod-Boynton Hue Correction", 1u << 11, "Hue and saturation correction in Oklab towards the hard clipped color again (instead of MacLeod-Boynton towards the soft clipped one)."},
+         {"Bypass HDR10 Dithering", 1u << 12, "No 10 bit dithering of the HDR10 output (only with the HDR10 output format)."},
+         {"Bypass Lamp Linear Add", 1u << 10, "Adds the boosted lamp light to the lit part of the lamp in gamma space again (as before): lit lamps overshoot the sliders and their readout."},
       };
       {
          // Always on in release builds (no setting)
@@ -1651,22 +1640,22 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       texture_format_upgrades_type = TextureFormatUpgradesType::AllowedEnabled;
       // Texture upgrades (8 bit unorm and 11 bit float etc to 16 bit float)
       texture_upgrade_formats = {
-            reshade::api::format::r8g8b8a8_unorm,
-            reshade::api::format::r8g8b8a8_unorm_srgb,
-            reshade::api::format::r8g8b8a8_typeless,
-            reshade::api::format::r8g8b8x8_unorm,
-            reshade::api::format::r8g8b8x8_unorm_srgb,
-            reshade::api::format::b8g8r8a8_unorm,
-            reshade::api::format::b8g8r8a8_unorm_srgb,
-            reshade::api::format::b8g8r8a8_typeless,
-            reshade::api::format::b8g8r8x8_unorm,
-            reshade::api::format::b8g8r8x8_unorm_srgb,
-            reshade::api::format::b8g8r8x8_typeless,
+         reshade::api::format::r8g8b8a8_unorm,
+         reshade::api::format::r8g8b8a8_unorm_srgb,
+         reshade::api::format::r8g8b8a8_typeless,
+         reshade::api::format::r8g8b8x8_unorm,
+         reshade::api::format::r8g8b8x8_unorm_srgb,
+         reshade::api::format::b8g8r8a8_unorm,
+         reshade::api::format::b8g8r8a8_unorm_srgb,
+         reshade::api::format::b8g8r8a8_typeless,
+         reshade::api::format::b8g8r8x8_unorm,
+         reshade::api::format::b8g8r8x8_unorm_srgb,
+         reshade::api::format::b8g8r8x8_typeless,
 
-            reshade::api::format::r10g10b10a2_unorm,
-            reshade::api::format::r10g10b10a2_typeless,
+         reshade::api::format::r10g10b10a2_unorm,
+         reshade::api::format::r10g10b10a2_typeless,
 
-            reshade::api::format::r11g11b10_float,
+         reshade::api::format::r11g11b10_float,
       };
       texture_format_upgrades_2d_size_filters = 0 | (uint32_t)TextureFormatUpgrades2DSizeFilters::SwapchainResolution | (uint32_t)TextureFormatUpgrades2DSizeFilters::SwapchainAspectRatio | (uint32_t)TextureFormatUpgrades2DSizeFilters::No1Px;
 
