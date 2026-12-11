@@ -139,6 +139,8 @@ struct __declspec(uuid("90d9d05b-fdf5-44ee-8650-3bfd0810667a")) CommandListData
    // Determined by "dispatch_callbacks_by_shader_hashes" when binding shaders
    DrawOrDispatchCallback dispatch_callback = nullptr;
 
+   // Set to true if you know from a moment onwards all draws will be UI, on this command list
+   bool is_drawing_ui = false;
    // Pre-cached state to know if a target UI shader is bound, only relevant for the UI separation feature.
    bool is_known_ui_shader_bound = false;
 

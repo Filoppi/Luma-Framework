@@ -234,16 +234,17 @@ float3 CorrectNegativeLuminance(float3 Color, float3 LuminanceVec)
 // "PositivesSmoothingRatio" should be from 0 to 1, mapping the smoothing start from "0" to "MaxRange"; usually a something like "0.2" would be a good start.
 // It's there to prevent a step in gradients, when highlights start having out of range values.
 // It starts smoothing in the darkening and desaturation earlier, so the results appear more natural (smooth).
-float3 CorrectOutOfRangeColor(float3 Color, bool FixNegatives = true, bool FixPositives = true, float PositivesDesaturationVsDarkeningRatio = 1.0, float MaxRange = 1.0, float PositivesSmoothingRatio = 0.0, uint ColorSpace = CS_DEFAULT)
+// "LuminanceVec" are the luminance weights of the color's color space, for color spaces that don't have a "CS_*" define.
+float3 CorrectOutOfRangeColor(float3 Color, float3 LuminanceVec, bool FixNegatives = true, bool FixPositives = true, float PositivesDesaturationVsDarkeningRatio = 1.0, float MaxRange = 1.0, float PositivesSmoothingRatio = 0.0)
 {
   if (FixNegatives && any(Color < 0.0)) // Optional "optimization" branch
   {
-    float colorLuminance = GetLuminance(Color, ColorSpace);
+    float colorLuminance = dot(Color, LuminanceVec);
 
     float3 positiveColor = max(Color, 0.0);
 	float3 negativeColor = min(Color, 0.0);
-	float positiveLuminance = GetLuminance(positiveColor, ColorSpace);
-	float negativeLuminance = GetLuminance(negativeColor, ColorSpace);
+	float positiveLuminance = dot(positiveColor, LuminanceVec);
+	float negativeLuminance = dot(negativeColor, LuminanceVec);
 	// Desaturate until we are not out of gamut anymore
 	if (colorLuminance > FLT_MIN)
 	{
@@ -275,7 +276,7 @@ float3 CorrectOutOfRangeColor(float3 Color, bool FixNegatives = true, bool FixPo
   if (FixPositives && colorPeak > startRange) // Optional "optimization" branch
   {	
 	// Find out the required darkening and desaturation amounts to contain the color within the max range value.
-  	float colorLuminance = GetLuminance(Color, ColorSpace); // Expected to be > 0 if we got here, otherwise run "FixNegatives".
+  	float colorLuminance = dot(Color, LuminanceVec); // Expected to be > 0 if we got here, otherwise run "FixNegatives".
   	float targetLuminance = min(colorLuminance, smoothedRange);
     float colorLuminanceInExcess = targetLuminance - smoothedRange; // This would be ~0 if we previously tonemapped by luminance to the same peak, otherwise it might be negative...
     float maxColorInExcess = colorPeak - smoothedRange; // This is guaranteed to be >= "colorLuminanceInExcess"
@@ -318,6 +319,12 @@ float3 CorrectOutOfRangeColor(float3 Color, bool FixNegatives = true, bool FixPo
   }
 
   return Color;
+}
+
+float3 CorrectOutOfRangeColor(float3 Color, bool FixNegatives = true, bool FixPositives = true, float PositivesDesaturationVsDarkeningRatio = 1.0, float MaxRange = 1.0, float PositivesSmoothingRatio = 0.0, uint ColorSpace = CS_DEFAULT)
+{
+  const float3 luminanceVec = ColorSpace == CS_BT2020 ? Rec2020_Luminance : (ColorSpace == CS_AP1 ? AP1_Luminance : Rec709_Luminance);
+  return CorrectOutOfRangeColor(Color, luminanceVec, FixNegatives, FixPositives, PositivesDesaturationVsDarkeningRatio, MaxRange, PositivesSmoothingRatio);
 }
 
 float3 linear_to_gamma(float3 Color, int ClampType = GCT_DEFAULT, float Gamma = DefaultGamma)
@@ -935,24 +942,99 @@ float3 EmulateShadowOffset(float3 Color, float3 Offset, bool LinearInOut = true,
 	return Color;
 }
 
-// If our color has any negative values (e.g. scRGB) and we want to multiply it by a factor,
+// If our color has any negative values (e.g. scRGB) and we want to multiply it by a factor (a tint),
 // we should flip the scaling direction when the source color is below 0.
 // For example, if the red multiplier was 1.5, meaning the final color would end up being more red,
 // if we start from a negative red value (which would expand the gamut on blue/green),
 // we don't want to further push the negative red value out (lower it),
 // but increase it (bring it closer to 0) by dividing it, which will do its job of making the color more red.
-// With the "Advanced" flag, we split the tint in scale and rgb ratio (chrominance) so that uniform/greyscale tints would still apply as normal multiplications, without flipping on negative color channels.
-float3 MultiplyExtendedGamutColor(float3 Color, float3 Scale, bool Enabled = true, bool Advanced = false)
+// With the "Advanced" flag, we split the tint in scale (luminance) and rgb ratio (chroma+hue) so that uniform/greyscale tints would still apply as normal multiplications, without flipping on negative color channels.
+float3 MultiplyExtendedGamutColor(float3 Color, float3 Scale, bool Enabled = true, bool Advanced = false, float3 RGBWeights = 1.0 / 3.0)
 {
 	if (!Enabled)
 		return Color * Scale;
-	if (!Advanced || any(Scale < 0.0)) // A "Scale" with negative components (very unlikely) could make its average 0, invalidating the formulate below 
-		return float3((Color.x >= 0.0 || Scale.x == 0.0) ? (Color.x * Scale.x) : (Color.x / Scale.x), (Color.y >= 0.0 || Scale.y == 0.0) ? (Color.y * Scale.y) : (Color.y / Scale.y), (Color.z >= 0.0 || Scale.z == 0.0) ? (Color.z * Scale.z) : (Color.z / Scale.z));
-	float neutralScale = dot(Scale, 1.0 / 3.0);
-	float3 chromaScale = neutralScale != 0.0 ? (Scale / neutralScale) : 1.0;
-	Color = float3((Color.x >= 0.0 || Scale.x == 0.0) ? (Color.x * chromaScale.x) : (Color.x / chromaScale.x), (Color.y >= 0.0 || Scale.y == 0.0) ? (Color.y * chromaScale.y) : (Color.y / chromaScale.y), (Color.z >= 0.0 || Scale.z == 0.0) ? (Color.z * chromaScale.z) : (Color.z / chromaScale.z));
-	Color *= neutralScale;
-	return Color;
+
+#if 0 // Clamp externally if needed, the funcs below work anyway
+	Scale = max(Scale, 0.0); // A scale with negative components makes little sense
+#endif
+
+	float3 negativeScale;
+	if (!Advanced)
+	{
+		// Negative channels peak at a gain of one and smoothly converge to zero for both lower and higher gains (a gain and its reciprocal have the same effect). This never expands gamut on negative colors.
+		negativeScale = 2.0 * Scale / (1.0 + sqr(Scale));
+	}
+	else
+	{
+		// Only does anything if the scale isn't normalized to a neutral (weighted) scale of 1 (e.g. it includes an exposure/brightness change), otherwise it's identical to the non advanced branch
+		float neutralScale = max(dot(Scale, RGBWeights), 0.0); // Can be the luminance weights. All expected to be > 0. A negative neutral scale (only possible with mixed sign scales) makes no sense.
+		negativeScale = 2.0 * Scale * sqr(neutralScale) / max(sqr(neutralScale) + sqr(Scale), FLT_MIN);
+	}
+	return Color * select(Color >= 0.0, Scale, negativeScale);
+}
+
+// Reduces the additive offset near black and restores the full offset above the shadow range.
+// Remapping offsets as contrast better preserves the original feel while also improving visibility.
+// The output can go beyond the source gamut and even produce colors with invalid luminances, fix it up after.
+// This is all per channel and maintans the target hue.
+// The default "OffsetMatchingPoint" matches very deep shadow for good visibility.
+float3 RemapColorOffsetAsContrast(float3 Color, float3 Offset, float3 RemapAmount = 1.0, float ContrastPivot = MidGray, bool RemapNegativeOffsets = true, bool RemapPositiveOffsets = true, float OffsetMatchingPoint = 1.0 / 100.0)
+{
+#if 1
+	const float3 AbsOffset = abs(Offset);
+	// Negative offsets need a range of at least twice the offset, or the result wouldn't keep the order of values near black
+	const float3 PositiveOffsetRange = min(AbsOffset, OffsetMatchingPoint);
+	const float3 NegativeOffsetRange = max(min(AbsOffset * 10.0, ContrastPivot), AbsOffset * 2.0);
+	const float3 OffsetRange = max(select(Offset < 0.0, NegativeOffsetRange, PositiveOffsetRange), 1e-6);
+
+	float3 OffsetReduction = saturate(RemapAmount) * sqr(1.0 - saturate(Color / OffsetRange));
+	if (!RemapPositiveOffsets)
+		OffsetReduction = select(Offset > 0.0, 0.0, OffsetReduction);
+	if (!RemapNegativeOffsets)
+		OffsetReduction = select(Offset < 0.0, 0.0, OffsetReduction);
+
+	return Color + (Offset * (1.0 - OffsetReduction));
+#else
+	// Don't ramp values too much beyond the offset range, otherwise the contrast adjustments would be extreme there
+	float3 RemapFalloff = 1.0 - sqr(saturate(Color / max(abs(Offset * select(Offset < 0.0, 10.0, 1.0)), 1e-6)));
+	RemapAmount *= RemapFalloff;
+
+	float3 ScaledOffset = Offset * RemapAmount;
+	if (!RemapPositiveOffsets)
+		ScaledOffset = min(ScaledOffset, 0.0);
+	if (!RemapNegativeOffsets)
+		ScaledOffset = max(ScaledOffset, 0.0);
+
+	float3 ColorContrastOffsetScale = 1.0;
+#if 1
+	// Match an anchored point dynamically.
+
+	// Clamp the offset so that the math below is guaranteed to produce mathematically valid results.
+	// In other words, it's a workaround to prevent too strong offsets from flipping color due to the contrast matching not having a valid solution (no meeting point),
+	// so we reconstruct the remap amount after limiting it to a safe range.
+	static const float Threshold = 0.5; // Can go up to ~0.999 but results can then be too extreme
+	ScaledOffset = clamp(ScaledOffset, -ContrastPivot * 0.5 * Threshold, (ContrastPivot - OffsetMatchingPoint) * Threshold);
+
+	// Shift the matching point with "ScaledOffset" if it's negative to make sure there is a solution to the equation
+	const float3 FinalOffsetMatchingPoint = max(OffsetMatchingPoint, max(-ScaledOffset, 0.0) * 2.0);
+	ColorContrastOffsetScale -= log(1.0 + (ScaledOffset / FinalOffsetMatchingPoint)) / log(ContrastPivot / FinalOffsetMatchingPoint);
+#else
+	// The multiplier value was found with mathematical tests and works for most params combinations. Cheap.
+	ColorContrastOffsetScale -= ScaledOffset * 15.0;
+
+	// Safety (note that this makes "RemainingOffset" not fully accurate).
+	ColorContrastOffsetScale = clamp(ColorContrastOffsetScale, 0.05, 4.0);
+#endif
+
+	float3 RemainingOffset = Offset - ScaledOffset;
+
+	float3 RemappedColor = pow(abs(Color) * (1.0 / ContrastPivot), ColorContrastOffsetScale) * ContrastPivot * Sign_Fast(Color);
+
+	// The contrast matching partially applied some offset already, so apply the remaning.
+	float3 OffsettedColor = RemappedColor + RemainingOffset;
+
+	return OffsettedColor;
+#endif
 }
 
 #endif // SRC_COLOR_HLSL
