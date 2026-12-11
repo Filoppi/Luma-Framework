@@ -3,7 +3,6 @@
 // TONEMAP_TYPE == 0 is the exact vanilla dump.
 // TONEMAP_TYPE != 0 samples the mips with a bicubic B-spline (4 bilinear fetches, same kernel as Bloom.hlsl's bicubic upsample).
 // The filter runs on the encoded texels before the rgb * 2 * a decode, the same order as vanilla's bilinear sampling.
-// BloomType 1 ignores the game's mips and adds Luma's bloom (bound to t8) scaled by LumaBloomIntensity.
 
 #include "Includes/Common.hlsl"
 
@@ -24,11 +23,8 @@ Texture2D<float4> t3 : register(t3);
 Texture2D<float4> t4 : register(t4);
 
 #if TONEMAP_TYPE != 0
-// Luma's bloom texture (bound by the C++ side when BloomType == 1).
-Texture2D<float4> t8 : register(t8);
-
 // Cubic B-spline filter in 4 bilinear fetches. Same weights and fetch layout as the bicubic upsample in Shaders/Includes/Bloom.hlsl,
-// but takes the texture and sampler as arguments and reads the texel size from the texture (the game's mips do not use the Luma bloom cbuffer).
+// but takes the texture and sampler as arguments and reads the texel size from the texture.
 float4 sample_bspline4(Texture2D<float4> tex, SamplerState smp, float2 uv)
 {
   float2 src_size;
@@ -88,22 +84,14 @@ void main(
   o0.xyz = acc * cb0[7].y;
   o0.w = 1.0;
 #else
-  float3 bloom;
-  if (LumaSettings.GameSettings.BloomType == 1)
-  {
-    bloom = t8.Sample(s0, v0.xy).rgb * LumaSettings.GameSettings.LumaBloomIntensity;
-  }
-  else
-  {
-    float4 m2 = sample_bspline4(t2, s2, v0.xy);
-    float4 m1 = sample_bspline4(t1, s1, v0.xy);
-    float4 m3 = sample_bspline4(t3, s3, v0.xy);
-    float4 m4 = sample_bspline4(t4, s4, v0.xy);
-    bloom = m2.rgb * (m2.w + m2.w)
-          + m1.rgb * (m1.w + m1.w)
-          + m3.rgb * (m3.w + m3.w)
-          + m4.rgb * (m4.w + m4.w);
-  }
+  float4 m2 = sample_bspline4(t2, s2, v0.xy);
+  float4 m1 = sample_bspline4(t1, s1, v0.xy);
+  float4 m3 = sample_bspline4(t3, s3, v0.xy);
+  float4 m4 = sample_bspline4(t4, s4, v0.xy);
+  float3 bloom = m2.rgb * (m2.w + m2.w)
+               + m1.rgb * (m1.w + m1.w)
+               + m3.rgb * (m3.w + m3.w)
+               + m4.rgb * (m4.w + m4.w);
 
   float3 scene = t0.Sample(s0, v0.xy).xyz;
   float3 acc = bloom + scene * cb0[7].z;

@@ -14,9 +14,13 @@ namespace CB
 	{
 		float HighlightsRolloffStrength;
 		uint HighlightsRolloffMode;
-		uint BloomType; // 0 = game bloom, 1 = Luma bloom
 		uint BloomMatchVanilla; // 1 = clamp the bloom source like vanilla's 8 bit buffers did
-		float LumaBloomIntensity;
+		// Render size / output size (1 when render scale is off)
+		float RenderScaleX;
+		float RenderScaleY;
+		// Max UV of the render rect: (render size - 0.5) / output size (1 when off)
+		float RenderUVMaxX;
+		float RenderUVMaxY;
 	};
 	
 	// Define the game specific cbuffer (instance/pass) data here

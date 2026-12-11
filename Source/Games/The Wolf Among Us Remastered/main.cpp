@@ -35,8 +35,7 @@
 // To compile in different modes (e.g. "DEVELOPMENT", "TEST" etc see "global_defines.h").
 // Gives "OnDrawOrDispatch()" the original draw in all builds (by default only DEVELOPMENT ones get it): the HDR10 output redirects the game's swapchain draws through it
 #define ENABLE_POST_DRAW_DISPATCH_CALLBACK 1
-// Luma bloom (see "DrawBloom()", which needs "Luma_Bloom_impl.hlsl" in the mod's shaders folder) and AMD RCAS sharpening
-#define ENABLE_BLOOM 1
+// AMD RCAS sharpening
 #define ENABLE_RCAS 1
 
 #include "..\..\Core\core.hpp"
@@ -67,6 +66,28 @@ struct TemplateGameDeviceData final : public GameDeviceData
    unsigned int dlss_output_width = 0;
    unsigned int dlss_output_height = 0;
    SR::Type dlss_sr_type = SR::Type::None;
+   // The render size DLSS last drew at (a change resets its history)
+   unsigned int dlss_render_width = 0;
+   unsigned int dlss_render_height = 0;
+
+   // DLSS render scale: the motion vectors after the fix-up pass (output size), and the scene's linear depth (R32G32) and depth (R32G8X24) that the
+   // 0x641C591E draw writes, remembered for the depth upscale (see "DrawDepthUpscale()")
+   ComPtr<ID3D11Texture2D> mvs_fixed_texture;
+   ComPtr<ID3D11RenderTargetView> mvs_fixed_rtv;
+   ComPtr<ID3D11ShaderResourceView> mvs_fixed_srv;
+   ComPtr<ID3D11Resource> scene_linear_depth_resource;
+   ComPtr<ID3D11Resource> scene_depth_resource;
+   // SRV-bindable copies of the above (made each upscale, recreated on a size change)
+   ComPtr<ID3D11Texture2D> depth_upscale_linear_texture;
+   ComPtr<ID3D11ShaderResourceView> depth_upscale_linear_srv;
+   ComPtr<ID3D11Texture2D> depth_upscale_depth_texture;
+   ComPtr<ID3D11ShaderResourceView> depth_upscale_depth_srv;
+   // Views on the scene's real resources, cached on the resource they were made from
+   ComPtr<ID3D11Resource> depth_upscale_rtv_source;
+   ComPtr<ID3D11RenderTargetView> depth_upscale_rtv;
+   ComPtr<ID3D11Resource> depth_upscale_dsv_source;
+   ComPtr<ID3D11DepthStencilView> depth_upscale_dsv;
+   ComPtr<ID3D11DepthStencilState> depth_upscale_dss;
 };
 
 // HDR10 output: the float scene, read by the display composition (its HLSL hardcodes t64, see "Luma_TWAU_DisplayComposition.hlsl").
@@ -90,9 +111,16 @@ bool g_dlss_mv_flip_y = false;
 // DLSS draws of this frame, and of the last finished frame (exposed to the MCP as a counter)
 uint32_t g_dlss_draws_frame = 0;
 uint32_t g_dlss_draws_last_frame = 0;
-// Luma bloom's mip chain (see "DrawBloom()")
-constexpr int g_bloom_nmips = 4;
-constexpr float g_bloom_sigmas[g_bloom_nmips] = { 2.f, 2.f, 2.f, 2.f };
+// DLSS render scale (the "Render Scale (%)" setting, 100 = off): while SR (DLSS/FSR) draws, the scene renders in the top left g_render_width x g_render_height
+// of the output size textures, which the upscaler takes to the output size. Set for the frame in "OnPresent()".
+constexpr int min_render_scale_percent = 50;
+constexpr int default_render_scale_percent = 100;
+int g_render_scale_percent = default_render_scale_percent;
+bool g_render_scale_active = false;
+// True between the linear depth pass (0x641C591E) and the AA resolve: draws testing against the scene depth then (e.g. the glow mask 0xAC6F9501) are scene draws too
+bool g_scene_depth_phase = false;
+UINT g_render_width = 0;
+UINT g_render_height = 0;
 
 // Whether one of the adapter's displays is in HDR (Windows HDR on). Multi monitor: any display of the game's GPU counts.
 bool IsAdapterOutputInHDR(ID3D11Device* native_device)
@@ -151,6 +179,9 @@ public:
       // Customize the cbuffers indexes here. They should be between 0 and 13 ("D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - 1"),
       // set them to invalid values (e.g. -1) to not set them (they won't be uploaded to the GPU, and thus not usable in shaders). All their values need to be different if they are valid.
       // These will be automatically sent to the GPU for every shader pass the mod overrides.
+      // Lets the render scale mip bias reach the game's (anisotropic) material samplers (see "OnPresent()"); shadow comparisons keep theirs
+      enable_samplers_upgrade = true;
+      upgrade_comparison_samplers = false;
       luma_settings_cbuffer_index = 13;
       luma_data_cbuffer_index = 12; // Needed for debugging textures and having custom per pass data (including handling the final pass properly).
       luma_ui_cbuffer_index = -1; // Optional, see "UI_DRAW_TYPE" (this is for type 1)
@@ -169,9 +200,11 @@ public:
       // Set "device_data.cb_luma_global_settings_dirty" to true if you changed values and need a re-upload to the GPU before OnPresent() (i.e. during OnDrawOrDispatch()).
       default_luma_global_game_settings.HighlightsRolloffStrength = cb_luma_global_settings.GameSettings.HighlightsRolloffStrength = 1.f;
       default_luma_global_game_settings.HighlightsRolloffMode = cb_luma_global_settings.GameSettings.HighlightsRolloffMode = 0;
-      default_luma_global_game_settings.BloomType = cb_luma_global_settings.GameSettings.BloomType = 0;
       default_luma_global_game_settings.BloomMatchVanilla = cb_luma_global_settings.GameSettings.BloomMatchVanilla = 1;
-      default_luma_global_game_settings.LumaBloomIntensity = cb_luma_global_settings.GameSettings.LumaBloomIntensity = 1.f;
+      default_luma_global_game_settings.RenderScaleX = cb_luma_global_settings.GameSettings.RenderScaleX = 1.f;
+      default_luma_global_game_settings.RenderScaleY = cb_luma_global_settings.GameSettings.RenderScaleY = 1.f;
+      default_luma_global_game_settings.RenderUVMaxX = cb_luma_global_settings.GameSettings.RenderUVMaxX = 1.f;
+      default_luma_global_game_settings.RenderUVMaxY = cb_luma_global_settings.GameSettings.RenderUVMaxY = 1.f;
 
       // The display composition: Luma's (included unchanged) plus the HDR10 encoding ("Luma_TWAU_DisplayComposition.hlsl")
       // Its HDR10 variant (PQ, reading the mod's float scene) is swapped in once the swapchain is known to be HDR10 (see "OnDrawOrDispatch()"):
@@ -179,6 +212,144 @@ public:
       native_shaders_definitions.erase(CompileTimeStringHash("Display Composition"));
       native_shaders_definitions.emplace(CompileTimeStringHash("Display Composition"), ShaderDefinition{"Luma_TWAU_DisplayComposition", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, nullptr, {{"TWAU_HDR10_OUTPUT", "0"}}});
       native_shaders_definitions.emplace(CompileTimeStringHash("TWAU Display Composition HDR10"), ShaderDefinition{"Luma_TWAU_DisplayComposition", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, nullptr, {{"TWAU_HDR10_OUTPUT", "1"}}});
+      // DLSS render scale: the motion vectors fix-up and the depth upscale (see "TryDrawDLSS()")
+      native_shaders_definitions.emplace(CompileTimeStringHash("TWAU MV Fixup"), ShaderDefinition{"Luma_TWAU_MVFixup", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, nullptr, {}});
+      native_shaders_definitions.emplace(CompileTimeStringHash("TWAU Depth Upscale"), ShaderDefinition{"Luma_TWAU_DepthUpscale", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, nullptr, {}});
+   }
+
+   // A cached SRV-bindable copy of "source" (same size and format, recreated when those change), for the depth upscale. "srv_format" is the copy's SRV format.
+   static bool EnsureSRVCopy(ID3D11Device* native_device, ID3D11Texture2D* source, DXGI_FORMAT srv_format, ComPtr<ID3D11Texture2D>& copy, ComPtr<ID3D11ShaderResourceView>& copy_srv)
+   {
+      D3D11_TEXTURE2D_DESC source_desc = {};
+      source->GetDesc(&source_desc);
+      if (copy && copy_srv)
+      {
+         D3D11_TEXTURE2D_DESC copy_desc = {};
+         copy->GetDesc(&copy_desc);
+         if (copy_desc.Width == source_desc.Width && copy_desc.Height == source_desc.Height && copy_desc.Format == source_desc.Format && copy_desc.MipLevels == source_desc.MipLevels && copy_desc.ArraySize == source_desc.ArraySize)
+            return true;
+      }
+      copy_srv.reset();
+      copy.reset();
+      D3D11_TEXTURE2D_DESC desc = source_desc;
+      desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+      desc.MiscFlags = 0;
+      desc.CPUAccessFlags = 0;
+      desc.Usage = D3D11_USAGE_DEFAULT;
+      D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
+      srv_desc.Format = srv_format;
+      srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+      srv_desc.Texture2D.MostDetailedMip = 0;
+      srv_desc.Texture2D.MipLevels = 1;
+      if (FAILED(native_device->CreateTexture2D(&desc, nullptr, copy.put())) || FAILED(native_device->CreateShaderResourceView(copy.get(), &srv_desc, copy_srv.put())))
+      {
+         copy_srv.reset();
+         copy.reset();
+         return false;
+      }
+      return true;
+   }
+
+   // DLSS render scale: the scene's linear depth and depth, upscaled from the render size to the output size. The render size's depth is copied to
+   // SRV-bindable temp copies, then a full screen pass writes the output size depth (linear depth RTV0, scene depth DSV) with the depth comparison "always".
+   // Only with the render scale active. Returns without drawing if the scene's depth wasn't remembered (see "OnDrawOrDispatchTWAU()").
+   void DrawDepthUpscale(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, TemplateGameDeviceData& game_device_data, UINT width, UINT height)
+   {
+      ID3D11Resource* const linear_resource = game_device_data.scene_linear_depth_resource.get();
+      ID3D11Resource* const depth_resource = game_device_data.scene_depth_resource.get();
+      if (!linear_resource || !depth_resource)
+         return;
+      ComPtr<ID3D11Texture2D> linear_texture;
+      ComPtr<ID3D11Texture2D> depth_texture;
+      linear_resource->QueryInterface(IID_PPV_ARGS(linear_texture.put()));
+      depth_resource->QueryInterface(IID_PPV_ARGS(depth_texture.put()));
+      if (!linear_texture || !depth_texture)
+         return;
+      D3D11_TEXTURE2D_DESC linear_desc = {};
+      D3D11_TEXTURE2D_DESC depth_desc = {};
+      linear_texture->GetDesc(&linear_desc);
+      depth_texture->GetDesc(&depth_desc);
+      if (linear_desc.SampleDesc.Count != 1 || depth_desc.SampleDesc.Count != 1 || linear_desc.Width != width || linear_desc.Height != height || depth_desc.Width != width || depth_desc.Height != height)
+         return;
+
+      ID3D11VertexShader* const copy_vs = device_data.native_vertex_shaders[CompileTimeStringHash("Copy VS")].get();
+      ID3D11PixelShader* const upscale_ps = device_data.native_pixel_shaders[CompileTimeStringHash("TWAU Depth Upscale")].get();
+      if (!copy_vs || !upscale_ps)
+         return;
+
+      // The temp copies of the render size's depth (the scene's real depth is also a depth buffer, so it can't be read while drawn on)
+      if (!EnsureSRVCopy(native_device, linear_texture.get(), DXGI_FORMAT_R32G32_FLOAT, game_device_data.depth_upscale_linear_texture, game_device_data.depth_upscale_linear_srv) ||
+          !EnsureSRVCopy(native_device, depth_texture.get(), DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, game_device_data.depth_upscale_depth_texture, game_device_data.depth_upscale_depth_srv))
+         return;
+      native_device_context->CopyResource(game_device_data.depth_upscale_linear_texture.get(), linear_resource);
+      native_device_context->CopyResource(game_device_data.depth_upscale_depth_texture.get(), depth_resource);
+
+      // The scene's real resources' views (cached on the resources they were made from)
+      if (!game_device_data.depth_upscale_rtv || game_device_data.depth_upscale_rtv_source.get() != linear_resource)
+      {
+         game_device_data.depth_upscale_rtv.reset();
+         game_device_data.depth_upscale_rtv_source = game_device_data.scene_linear_depth_resource;
+         if (FAILED(native_device->CreateRenderTargetView(linear_resource, nullptr, game_device_data.depth_upscale_rtv.put())))
+         {
+            game_device_data.depth_upscale_rtv.reset();
+            return;
+         }
+      }
+      if (!game_device_data.depth_upscale_dsv || game_device_data.depth_upscale_dsv_source.get() != depth_resource)
+      {
+         game_device_data.depth_upscale_dsv.reset();
+         game_device_data.depth_upscale_dsv_source = game_device_data.scene_depth_resource;
+         D3D11_DEPTH_STENCIL_VIEW_DESC dsv_desc = {};
+         dsv_desc.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+         dsv_desc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+         if (FAILED(native_device->CreateDepthStencilView(depth_resource, &dsv_desc, game_device_data.depth_upscale_dsv.put())))
+         {
+            game_device_data.depth_upscale_dsv.reset();
+            return;
+         }
+      }
+      if (!game_device_data.depth_upscale_dss)
+      {
+         D3D11_DEPTH_STENCIL_DESC dss_desc = {};
+         dss_desc.DepthEnable = TRUE;
+         dss_desc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+         dss_desc.DepthFunc = D3D11_COMPARISON_ALWAYS;
+         dss_desc.StencilEnable = FALSE;
+         if (FAILED(native_device->CreateDepthStencilState(&dss_desc, game_device_data.depth_upscale_dss.put())))
+         {
+            game_device_data.depth_upscale_dss.reset();
+            return;
+         }
+      }
+
+      DrawStateStack<DrawStateStackType::FullGraphics> draw_state_stack;
+      draw_state_stack.Cache(native_device_context, device_data.uav_max_count);
+      SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, reshade::api::shader_stage::pixel, LumaConstantBufferType::LumaSettings);
+
+      D3D11_VIEWPORT viewport = {};
+      viewport.TopLeftX = 0.f;
+      viewport.TopLeftY = 0.f;
+      viewport.Width = float(width);
+      viewport.Height = float(height);
+      viewport.MinDepth = 0.f;
+      viewport.MaxDepth = 1.f;
+      native_device_context->RSSetViewports(1, &viewport);
+      native_device_context->RSSetScissorRects(0, nullptr);
+      native_device_context->RSSetState(nullptr);
+      native_device_context->IASetInputLayout(nullptr);
+      native_device_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+      const FLOAT blend_factor[4] = {1.f, 1.f, 1.f, 1.f};
+      native_device_context->OMSetBlendState(device_data.default_blend_state.get(), blend_factor, 0xFFFFFFFF);
+      ID3D11ShaderResourceView* const srvs[2] = {game_device_data.depth_upscale_linear_srv.get(), game_device_data.depth_upscale_depth_srv.get()};
+      native_device_context->PSSetShaderResources(0, 2, srvs);
+      native_device_context->OMSetDepthStencilState(game_device_data.depth_upscale_dss.get(), 0);
+      ID3D11RenderTargetView* const rtv = game_device_data.depth_upscale_rtv.get();
+      native_device_context->OMSetRenderTargets(1, &rtv, game_device_data.depth_upscale_dsv.get());
+      native_device_context->VSSetShader(copy_vs, nullptr, 0);
+      native_device_context->PSSetShader(upscale_ps, nullptr, 0);
+      native_device_context->Draw(4, 0);
+
+      draw_state_stack.Restore(native_device_context, device_data.uav_max_count);
    }
 
    // This needs to be overridden with your own "GameDeviceData" sub-class (destruction is automatically handled)
@@ -326,7 +497,7 @@ public:
    // DLSS in place of the game's anti-aliasing resolve (0x32DF26B3): the MSAA scene (t0) is resolved, then DLSS takes it with the motion vectors (t1),
    // the linear depth (t2) and this frame's jitter, and writes the output (RTV0). Render size = output size. Returns false, with the game's resolve left
    // to run, if SR isn't on, isn't ready, or didn't draw.
-   static bool TryDrawDLSS(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data, TemplateGameDeviceData& game_device_data)
+   bool TryDrawDLSS(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, TemplateGameDeviceData& game_device_data)
    {
       if (device_data.sr_type == SR::Type::None || device_data.sr_suppressed)
          return false;
@@ -423,20 +594,25 @@ public:
             return fail();
       }
 
-      const bool reset = game_device_data.dlss_reset || game_device_data.dlss_output_width != output_desc.Width || game_device_data.dlss_output_height != output_desc.Height || game_device_data.dlss_sr_type != device_data.sr_type;
+      // The scene's size: the render size while the render scale is active (see "OnPresent()"), else the output size
+      const bool render_scale_active = g_render_scale_active;
+      const UINT render_width = render_scale_active ? g_render_width : output_desc.Width;
+      const UINT render_height = render_scale_active ? g_render_height : output_desc.Height;
+
+      const bool reset = game_device_data.dlss_reset || game_device_data.dlss_output_width != output_desc.Width || game_device_data.dlss_output_height != output_desc.Height || game_device_data.dlss_sr_type != device_data.sr_type || game_device_data.dlss_render_width != render_width || game_device_data.dlss_render_height != render_height;
 
       SR::SettingsData settings_data;
       settings_data.output_width = output_desc.Width;
       settings_data.output_height = output_desc.Height;
-      settings_data.render_width = output_desc.Width;
-      settings_data.render_height = output_desc.Height;
+      settings_data.render_width = render_width;
+      settings_data.render_height = render_height;
       settings_data.hdr = true;
       settings_data.inverted_depth = false;
       settings_data.mvs_jittered = false;
       settings_data.auto_exposure = device_data.sr_type == SR::Type::DLSS; // FSR's auto exposure dimmed its output by ~13% (measured); the game has no exposure, so FSR uses exposure 1
       // MVs in UV space, so they are scaled to pixels (negative like Just Cause 3, unless the dev toggles flip them)
-      settings_data.mvs_x_scale = g_dlss_mv_flip_x ? float(output_desc.Width) : -float(output_desc.Width);
-      settings_data.mvs_y_scale = g_dlss_mv_flip_y ? float(output_desc.Height) : -float(output_desc.Height);
+      settings_data.mvs_x_scale = g_dlss_mv_flip_x ? float(render_width) : -float(render_width);
+      settings_data.mvs_y_scale = g_dlss_mv_flip_y ? float(render_height) : -float(render_height);
       settings_data.render_preset = dlss_render_preset;
       sr_implementation->UpdateSettings(sr_instance_data, native_device_context, settings_data);
 
@@ -449,10 +625,50 @@ public:
 
       native_device_context->ResolveSubresource(game_device_data.dlss_resolved_texture.get(), 0, scene_texture.get(), 0, DXGI_FORMAT_R16G16B16A16_FLOAT);
 
+      // DLSS render scale: the motion vectors are fixed up to the render size (into a cached output size temp, see "TWAU MV Fixup")
+      ID3D11Resource* dlss_motion_vectors = motion_vectors;
+      ID3D11VertexShader* const copy_vs = device_data.native_vertex_shaders[CompileTimeStringHash("Copy VS")].get();
+      ID3D11PixelShader* const mvs_fixup_ps = device_data.native_pixel_shaders[CompileTimeStringHash("TWAU MV Fixup")].get();
+      if (render_scale_active && copy_vs && mvs_fixup_ps)
+      {
+         D3D11_TEXTURE2D_DESC mvs_desc = {};
+         if (game_device_data.mvs_fixed_texture)
+            game_device_data.mvs_fixed_texture->GetDesc(&mvs_desc);
+         if (!game_device_data.mvs_fixed_texture || !game_device_data.mvs_fixed_rtv || !game_device_data.mvs_fixed_srv || mvs_desc.Width != output_desc.Width || mvs_desc.Height != output_desc.Height)
+         {
+            game_device_data.mvs_fixed_srv.reset();
+            game_device_data.mvs_fixed_rtv.reset();
+            game_device_data.mvs_fixed_texture.reset();
+            D3D11_TEXTURE2D_DESC fixed_desc = {};
+            fixed_desc.Width = output_desc.Width;
+            fixed_desc.Height = output_desc.Height;
+            fixed_desc.MipLevels = 1;
+            fixed_desc.ArraySize = 1;
+            fixed_desc.Format = DXGI_FORMAT_R16G16_FLOAT;
+            fixed_desc.SampleDesc.Count = 1;
+            fixed_desc.Usage = D3D11_USAGE_DEFAULT;
+            fixed_desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+            if (FAILED(native_device->CreateTexture2D(&fixed_desc, nullptr, game_device_data.mvs_fixed_texture.put())) || FAILED(native_device->CreateRenderTargetView(game_device_data.mvs_fixed_texture.get(), nullptr, game_device_data.mvs_fixed_rtv.put())) || FAILED(native_device->CreateShaderResourceView(game_device_data.mvs_fixed_texture.get(), nullptr, game_device_data.mvs_fixed_srv.put())))
+            {
+               // Falls back to the raw motion vectors below
+               game_device_data.mvs_fixed_srv.reset();
+               game_device_data.mvs_fixed_rtv.reset();
+               game_device_data.mvs_fixed_texture.reset();
+            }
+         }
+         if (game_device_data.mvs_fixed_rtv)
+         {
+            // Inside the state cache, so the game's state is restored after
+            SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, reshade::api::shader_stage::pixel, LumaConstantBufferType::LumaSettings);
+            DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), nullptr, copy_vs, mvs_fixup_ps, srv_mvs.get(), game_device_data.mvs_fixed_rtv.get(), output_desc.Width, output_desc.Height, false, "TWAU MV Fixup");
+            dlss_motion_vectors = game_device_data.mvs_fixed_texture.get();
+         }
+      }
+
       SR::SuperResolutionImpl::DrawData draw_data;
       draw_data.source_color = game_device_data.dlss_resolved_texture.get();
       draw_data.output_color = game_device_data.dlss_output_texture.get();
-      draw_data.motion_vectors = motion_vectors;
+      draw_data.motion_vectors = dlss_motion_vectors;
       draw_data.depth_buffer = depth_resource.get();
       draw_data.pre_exposure = 0.f;
       draw_data.jitter_x = g_dlss_jitter_x;
@@ -474,9 +690,15 @@ public:
 
       native_device_context->CopyResource(output_texture.get(), game_device_data.dlss_output_texture.get());
 
+      // The scene's depth at the output size, from the render size (only with the render scale; the game's depth isn't upscaled otherwise)
+      if (render_scale_active)
+         DrawDepthUpscale(native_device, native_device_context, cmd_list_data, device_data, game_device_data, output_desc.Width, output_desc.Height);
+
       game_device_data.dlss_reset = false;
       game_device_data.dlss_output_width = output_desc.Width;
       game_device_data.dlss_output_height = output_desc.Height;
+      game_device_data.dlss_render_width = render_width;
+      game_device_data.dlss_render_height = render_height;
       game_device_data.dlss_sr_type = device_data.sr_type;
       device_data.has_drawn_sr = true;
       g_dlss_draws_frame++;
@@ -498,8 +720,29 @@ public:
          device_data.has_drawn_main_post_processing = true;
       }
 
-      // DLSS jitter: the scene draws (the ones with the MSAA depth of the output size) are shifted by this frame's sub-pixel jitter (see "OnPresent()")
-      if (original_draw_dispatch_func && (g_dlss_jitter_x != 0.f || g_dlss_jitter_y != 0.f))
+      // The linear depth pass: its RTV0 is the scene's linear depth and its DSV the scene's depth, remembered for the DLSS depth upscale (see "DrawDepthUpscale()")
+      static uint32_t pixel_shader_hash_linear_depth = Shader::Hash_StrToNum("641C591E");
+      static uint32_t pixel_shader_hashes_render_scale[] = { Shader::Hash_StrToNum("641C591E"), Shader::Hash_StrToNum("2AB852C9"), Shader::Hash_StrToNum("5ED4EA0B"), Shader::Hash_StrToNum("D3A79CD1") };
+      const bool is_linear_depth_pass = original_draw_dispatch_func && original_shader_hashes.Contains(pixel_shader_hash_linear_depth, reshade::api::shader_stage::pixel);
+      if (is_linear_depth_pass)
+      {
+         ComPtr<ID3D11RenderTargetView> rtv;
+         ComPtr<ID3D11DepthStencilView> dsv;
+         native_device_context->OMGetRenderTargets(1, rtv.put(), dsv.put());
+         game_device_data.scene_linear_depth_resource.reset();
+         game_device_data.scene_depth_resource.reset();
+         if (rtv)
+            rtv->GetResource(game_device_data.scene_linear_depth_resource.put());
+         if (dsv)
+            dsv->GetResource(game_device_data.scene_depth_resource.put());
+         g_scene_depth_phase = true;
+      }
+
+      // DLSS jitter (the scene draws, the ones with the MSAA depth of the output size, are shifted by this frame's sub-pixel jitter, see "OnPresent()")
+      // and DLSS render scale (the scene draws and the passes below render in the top left render size, see "OnPresent()")
+      const bool jitter_active = g_dlss_jitter_x != 0.f || g_dlss_jitter_y != 0.f;
+      const bool render_scale_active = g_render_scale_active;
+      if (original_draw_dispatch_func && (jitter_active || render_scale_active))
       {
          ComPtr<ID3D11DepthStencilView> dsv;
          native_device_context->OMGetRenderTargets(0, nullptr, dsv.put());
@@ -512,46 +755,50 @@ public:
          D3D11_TEXTURE2D_DESC dsv_desc = {};
          if (dsv_texture)
             dsv_texture->GetDesc(&dsv_desc);
-         const bool scene_draw = dsv_texture && dsv_desc.SampleDesc.Count > 1 && dsv_desc.Width == (UINT)(device_data.output_resolution.x + 0.5f) && dsv_desc.Height == (UINT)(device_data.output_resolution.y + 0.5f);
-         if (scene_draw)
+         const bool scene_msaa_draw = dsv_texture && dsv_desc.SampleDesc.Count > 1 && dsv_desc.Width == (UINT)(device_data.output_resolution.x + 0.5f) && dsv_desc.Height == (UINT)(device_data.output_resolution.y + 0.5f);
+         const bool scene_depth_draw = g_scene_depth_phase && !is_linear_depth_pass && dsv_resource && dsv_resource.get() == game_device_data.scene_depth_resource.get();
+         const bool scene_draw = scene_msaa_draw || scene_depth_draw;
+         const bool apply_jitter = jitter_active && scene_draw;
+         bool apply_render_scale = false;
+         if (render_scale_active)
+         {
+            apply_render_scale = scene_draw;
+            for (const uint32_t hash : pixel_shader_hashes_render_scale)
+            {
+               if (apply_render_scale)
+                  break;
+               apply_render_scale = original_shader_hashes.Contains(hash, reshade::api::shader_stage::pixel);
+            }
+         }
+         if (apply_jitter || apply_render_scale)
          {
             D3D11_VIEWPORT viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
             UINT viewport_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
             native_device_context->RSGetViewports(&viewport_count, viewports);
             if (viewport_count > 0)
             {
-               D3D11_VIEWPORT jittered_viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+               D3D11_VIEWPORT modified_viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
                for (UINT i = 0; i < viewport_count; i++)
                {
-                  jittered_viewports[i] = viewports[i];
-                  jittered_viewports[i].TopLeftX += g_dlss_jitter_x;
-                  jittered_viewports[i].TopLeftY += g_dlss_jitter_y;
+                  modified_viewports[i] = viewports[i];
+                  if (apply_render_scale)
+                  {
+                     modified_viewports[i].TopLeftX = 0.f;
+                     modified_viewports[i].TopLeftY = 0.f;
+                     modified_viewports[i].Width = float(g_render_width);
+                     modified_viewports[i].Height = float(g_render_height);
+                  }
+                  if (apply_jitter)
+                  {
+                     modified_viewports[i].TopLeftX += g_dlss_jitter_x;
+                     modified_viewports[i].TopLeftY += g_dlss_jitter_y;
+                  }
                }
-               native_device_context->RSSetViewports(viewport_count, jittered_viewports);
+               native_device_context->RSSetViewports(viewport_count, modified_viewports);
                (*original_draw_dispatch_func)();
                native_device_context->RSSetViewports(viewport_count, viewports);
                return DrawOrDispatchOverrideType::Replaced;
             }
-         }
-      }
-
-      // Luma bloom: the game's bloom pass is drawn here with the Luma bloom of its scene (see "DrawBloom()"), bound at t8 only for that draw
-      static uint32_t pixel_shader_hash_bloom = Shader::Hash_StrToNum("377DA97D");
-      if (cb_luma_global_settings.GameSettings.BloomType == 1 && original_draw_dispatch_func && original_shader_hashes.Contains(pixel_shader_hash_bloom, reshade::api::shader_stage::pixel))
-      {
-         ComPtr<ID3D11ShaderResourceView> srv_scene;
-         native_device_context->PSGetShaderResources(0, 1, srv_scene.put());
-         if (srv_scene)
-         {
-            ComPtr<ID3D11ShaderResourceView> srv_bloom;
-            DrawBloom(native_device, native_device_context, device_data, srv_scene.get(), g_bloom_nmips, g_bloom_sigmas, srv_bloom.put());
-
-            ID3D11ShaderResourceView* const bloom_srv = srv_bloom.get();
-            native_device_context->PSSetShaderResources(8, 1, &bloom_srv);
-            (*original_draw_dispatch_func)();
-            ID3D11ShaderResourceView* const null_srv = nullptr;
-            native_device_context->PSSetShaderResources(8, 1, &null_srv);
-            return DrawOrDispatchOverrideType::Replaced;
          }
       }
 
@@ -560,8 +807,10 @@ public:
       const bool is_aa_resolve = original_draw_dispatch_func && original_shader_hashes.Contains(pixel_shader_hash_aa_resolve, reshade::api::shader_stage::pixel);
       // DLSS replaces the resolve when it can (see "TryDrawDLSS()"); RCAS then sharpens RTV0 without drawing the resolve again
       if (is_aa_resolve)
+         g_scene_depth_phase = false;
+      if (is_aa_resolve)
          device_data.taa_detected = true; // The overlay's SR tick: the game's AA resolve that DLSS replaces runs
-      const bool dlss_drawn = is_aa_resolve && TryDrawDLSS(native_device, native_device_context, device_data, game_device_data);
+      const bool dlss_drawn = is_aa_resolve && TryDrawDLSS(native_device, native_device_context, cmd_list_data, device_data, game_device_data);
       DrawOrDispatchOverrideType result = dlss_drawn ? DrawOrDispatchOverrideType::Replaced : DrawOrDispatchOverrideType::None;
       if (g_rcas_sharpness > 0.f && is_aa_resolve && PrepareRCAS(native_device, device_data))
       {
@@ -636,6 +885,7 @@ public:
    void OnPresent(ID3D11Device* native_device, DeviceData& device_data) override
    {
       auto& game_device_data = GetGameDeviceData(device_data);
+      g_scene_depth_phase = false;
 
       game_device_data.has_drawn_tonemap = false;
 
@@ -655,6 +905,46 @@ public:
             g_dlss_jitter_y = SR::HaltonSequence(phase, 3);
          }
       }
+      // DLSS render scale (for the next frame's draws, like the jitter): the scene renders in the top left render size, upscaled by DLSS/FSR
+      const float output_width = device_data.output_resolution.x;
+      const float output_height = device_data.output_resolution.y;
+      const bool render_scale_active = sr_drawn && (sr_type == SR::Type::DLSS || sr_type == SR::Type::FSR) && g_render_scale_percent < 100 && output_width >= 1.f && output_height >= 1.f;
+      UINT render_width = output_width >= 1.f ? UINT(output_width + 0.5f) : 1u;
+      UINT render_height = output_height >= 1.f ? UINT(output_height + 0.5f) : 1u;
+      if (render_scale_active)
+      {
+         const float scale = float(g_render_scale_percent) / 100.f;
+         render_width = (std::max)(1u, UINT(std::round(output_width * scale)));
+         render_height = (std::max)(1u, UINT(std::round(output_height * scale)));
+      }
+      g_render_scale_active = render_scale_active;
+      g_render_width = render_width;
+      g_render_height = render_height;
+      device_data.render_resolution.x = float(render_width);
+      device_data.render_resolution.y = float(render_height);
+
+      const float render_scale_x = render_scale_active ? float(render_width) / output_width : 1.f;
+      const float render_scale_y = render_scale_active ? float(render_height) / output_height : 1.f;
+      const float render_uv_max_x = render_scale_active ? (float(render_width) - 0.5f) / output_width : 1.f;
+      const float render_uv_max_y = render_scale_active ? (float(render_height) - 0.5f) / output_height : 1.f;
+      auto& game_settings = cb_luma_global_settings.GameSettings;
+      if (game_settings.RenderScaleX != render_scale_x || game_settings.RenderScaleY != render_scale_y || game_settings.RenderUVMaxX != render_uv_max_x || game_settings.RenderUVMaxY != render_uv_max_y)
+      {
+         game_settings.RenderScaleX = render_scale_x;
+         game_settings.RenderScaleY = render_scale_y;
+         game_settings.RenderUVMaxX = render_uv_max_x;
+         game_settings.RenderUVMaxY = render_uv_max_y;
+         device_data.cb_luma_global_settings_dirty = true;
+      }
+
+      // Mip bias for the lower render resolution, picked up by the samplers as the game binds them (like Mass Effect Andromeda)
+      const float mip_lod_bias = render_scale_active ? SR::GetMipLODBias(sr_type, float(render_height), output_height) : 0.f;
+      if (device_data.texture_mip_lod_bias_offset != mip_lod_bias)
+      {
+         const std::unique_lock lock(s_mutex_samplers);
+         device_data.texture_mip_lod_bias_offset = mip_lod_bias;
+      }
+
       // Lets the shaders know SR engaged this frame (like Just Cause 3)
       cb_luma_global_settings.SRType = sr_drawn ? static_cast<uint32_t>(sr_type) + 1 : 0;
       device_data.cb_luma_global_settings_dirty = true;
@@ -682,11 +972,10 @@ public:
       reshade::get_config_value(runtime, NAME, "HighlightsRolloffStrength", cb_luma_global_settings.GameSettings.HighlightsRolloffStrength);
       reshade::get_config_value(runtime, NAME, "HighlightsRolloffMode", cb_luma_global_settings.GameSettings.HighlightsRolloffMode);
       if (cb_luma_global_settings.GameSettings.HighlightsRolloffMode > 1) cb_luma_global_settings.GameSettings.HighlightsRolloffMode = 1;
-      reshade::get_config_value(runtime, NAME, "BloomType", cb_luma_global_settings.GameSettings.BloomType);
-      if (cb_luma_global_settings.GameSettings.BloomType > 1) cb_luma_global_settings.GameSettings.BloomType = 1;
       reshade::get_config_value(runtime, NAME, "BloomMatchVanilla", cb_luma_global_settings.GameSettings.BloomMatchVanilla);
-      reshade::get_config_value(runtime, NAME, "LumaBloomIntensity", cb_luma_global_settings.GameSettings.LumaBloomIntensity);
       reshade::get_config_value(runtime, NAME, "RCASSharpness", g_rcas_sharpness);
+      reshade::get_config_value(runtime, NAME, "RenderScale", g_render_scale_percent);
+      g_render_scale_percent = std::clamp(g_render_scale_percent, min_render_scale_percent, default_render_scale_percent);
    }
 
    void DrawImGuiSettings(DeviceData& device_data) override
@@ -712,15 +1001,6 @@ public:
       DrawResetButton(cb_luma_global_settings.GameSettings.HighlightsRolloffMode, default_luma_global_game_settings.HighlightsRolloffMode, "HighlightsRolloffMode", runtime);
 
 
-      const char* bloom_type_items[] = { "Game", "Luma" };
-      int bloom_type = static_cast<int>(cb_luma_global_settings.GameSettings.BloomType);
-      if (ImGui::Combo("Bloom", &bloom_type, bloom_type_items, IM_ARRAYSIZE(bloom_type_items)))
-      {
-         cb_luma_global_settings.GameSettings.BloomType = static_cast<uint32_t>(bloom_type);
-         reshade::set_config_value(runtime, NAME, "BloomType", cb_luma_global_settings.GameSettings.BloomType);
-      }
-      DrawResetButton(cb_luma_global_settings.GameSettings.BloomType, default_luma_global_game_settings.BloomType, "BloomType", runtime);
-
       bool bloom_match_vanilla = cb_luma_global_settings.GameSettings.BloomMatchVanilla != 0;
       if (ImGui::Checkbox("Bloom: Match Vanilla Intensity", &bloom_match_vanilla))
       {
@@ -731,18 +1011,21 @@ public:
          ImGui::SetTooltip("Limits bloom to what the original 8-bit game produced. Off lets bright HDR highlights bloom more.");
       DrawResetButton(cb_luma_global_settings.GameSettings.BloomMatchVanilla, default_luma_global_game_settings.BloomMatchVanilla, "BloomMatchVanilla", runtime);
 
-      if (cb_luma_global_settings.GameSettings.BloomType == 1)
-      {
-         if (ImGui::SliderFloat("Luma Bloom Intensity", &cb_luma_global_settings.GameSettings.LumaBloomIntensity, 0.f, 2.f, "%.2f"))
-            reshade::set_config_value(runtime, NAME, "LumaBloomIntensity", cb_luma_global_settings.GameSettings.LumaBloomIntensity);
-         DrawResetButton(cb_luma_global_settings.GameSettings.LumaBloomIntensity, default_luma_global_game_settings.LumaBloomIntensity, "LumaBloomIntensity", runtime);
-      }
-
       if (ImGui::SliderFloat("Sharpening (RCAS)", &g_rcas_sharpness, 0.f, 1.f, "%.2f"))
          reshade::set_config_value(runtime, NAME, "RCASSharpness", g_rcas_sharpness);
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
          ImGui::SetTooltip("AMD RCAS sharpening after the game's anti-aliasing. 0 = off.");
       DrawResetButton(g_rcas_sharpness, default_rcas_sharpness, "RCASSharpness", runtime);
+
+      // DLSS/FSR only: the scene renders at this percentage of the output size, the upscaler takes it to the output size
+      if (device_data.sr_type == SR::Type::DLSS || device_data.sr_type == SR::Type::FSR)
+      {
+         if (ImGui::SliderInt("Render Scale (%)", &g_render_scale_percent, min_render_scale_percent, default_render_scale_percent, "%d%%", ImGuiSliderFlags_AlwaysClamp))
+            reshade::set_config_value(runtime, NAME, "RenderScale", g_render_scale_percent);
+         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("Scene resolution before DLSS/FSR upscaling. Post-processing stays at full resolution.");
+         DrawResetButton(g_render_scale_percent, default_render_scale_percent, "RenderScale", runtime);
+      }
    }
 
    void PrintImGuiAbout() override
