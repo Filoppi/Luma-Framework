@@ -45,7 +45,9 @@ void main(
   }
   scene *= cb0[7].z;
 
-  float mask = t1.Sample(s1, v0.xy).x * cb0[7].z;
+  // The glow mask is drawn with the scene, in the top left render rect when render scale is on (1,1 otherwise)
+  float2 maskUV = min(v0.xy * float2(LumaSettings.GameSettings.RenderScaleX, LumaSettings.GameSettings.RenderScaleY), float2(LumaSettings.GameSettings.RenderUVMaxX, LumaSettings.GameSettings.RenderUVMaxY));
+  float mask = t1.Sample(s1, maskUV).x * cb0[7].z;
   float avg = dot(scene, float3(0.333333, 0.333333, 0.333333));
   float w = max(mask, saturate(avg - cb1[9].z) * cb1[9].w);
   float3 bloom = scene * w;
