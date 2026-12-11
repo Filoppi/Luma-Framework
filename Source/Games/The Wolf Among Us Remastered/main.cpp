@@ -207,6 +207,8 @@ public:
       default_luma_global_game_settings.HighlightsRolloffStrength = cb_luma_global_settings.GameSettings.HighlightsRolloffStrength = 1.f;
       default_luma_global_game_settings.HighlightsRolloffMode = cb_luma_global_settings.GameSettings.HighlightsRolloffMode = 0;
       default_luma_global_game_settings.BloomMatchVanilla = cb_luma_global_settings.GameSettings.BloomMatchVanilla = 0;
+      default_luma_global_game_settings.SDRTonemap = cb_luma_global_settings.GameSettings.SDRTonemap = 0.f;
+      default_luma_global_game_settings.Dithering = cb_luma_global_settings.GameSettings.Dithering = 1.f;
       default_luma_global_game_settings.RenderScaleX = cb_luma_global_settings.GameSettings.RenderScaleX = 1.f;
       default_luma_global_game_settings.RenderScaleY = cb_luma_global_settings.GameSettings.RenderScaleY = 1.f;
       default_luma_global_game_settings.RenderUVMaxX = cb_luma_global_settings.GameSettings.RenderUVMaxX = 1.f;
@@ -1000,6 +1002,8 @@ public:
       reshade::get_config_value(runtime, NAME, "HighlightsRolloffMode", cb_luma_global_settings.GameSettings.HighlightsRolloffMode);
       if (cb_luma_global_settings.GameSettings.HighlightsRolloffMode > 1) cb_luma_global_settings.GameSettings.HighlightsRolloffMode = 1;
       reshade::get_config_value(runtime, NAME, "BloomMatchVanilla", cb_luma_global_settings.GameSettings.BloomMatchVanilla);
+      reshade::get_config_value(runtime, NAME, "SDRTonemap", cb_luma_global_settings.GameSettings.SDRTonemap);
+      reshade::get_config_value(runtime, NAME, "Dithering", cb_luma_global_settings.GameSettings.Dithering);
       reshade::get_config_value(runtime, NAME, "RCASSharpness", g_rcas_sharpness);
       reshade::get_config_value(runtime, NAME, "RenderScale", g_render_scale_percent);
       g_render_scale_percent = std::clamp(g_render_scale_percent, min_render_scale_percent, default_render_scale_percent);
@@ -1058,8 +1062,39 @@ public:
          device_data.cb_luma_global_settings_dirty = true;
       ImGui::EndDisabled();
 
+      // SDR: only applies when Windows HDR is off
+      begin_section("SDR", !hdr, "Off: only applies in SDR (Windows HDR off).");
+      bool sdr_tonemap = cb_luma_global_settings.GameSettings.SDRTonemap > 0.f;
+      if (ImGui::Checkbox("SDR Tonemap##SDRTonemap", &sdr_tonemap))
+      {
+         cb_luma_global_settings.GameSettings.SDRTonemap = sdr_tonemap ? 1.f : 0.f;
+         reshade::set_config_value(runtime, NAME, "SDRTonemap", cb_luma_global_settings.GameSettings.SDRTonemap);
+         device_data.cb_luma_global_settings_dirty = true;
+      }
+      tooltip("Fades bright lights gently into white instead of cutting them off flat, keeping some of their detail. Off shows them clipped like the original game.",
+         "A per channel C-infinity rolloff to SDR white (identity up to 0.8, white lands at ~0.93) on the scene, before the UI, instead of the original's hard clip at 1. As in the System Shock 2 and Thief Luma mods.");
+      if (DrawResetButton(cb_luma_global_settings.GameSettings.SDRTonemap, default_luma_global_game_settings.SDRTonemap, "SDRTonemap", runtime))
+         device_data.cb_luma_global_settings_dirty = true;
+
+      bool dithering = cb_luma_global_settings.GameSettings.Dithering > 0.f;
+      if (ImGui::Checkbox("Dithering##Dithering", &dithering))
+      {
+         cb_luma_global_settings.GameSettings.Dithering = dithering ? 1.f : 0.f;
+         reshade::set_config_value(runtime, NAME, "Dithering", cb_luma_global_settings.GameSettings.Dithering);
+         device_data.cb_luma_global_settings_dirty = true;
+      }
+      tooltip("Hides color banding in dark gradients.",
+         "Triangular noise of one 8 bit sRGB step on the final output, which the OS stores at 8 bits in SDR, varying every frame. The mod renders at 16 bits internally, so this removes the banding added by the last quantization.");
+      if (DrawResetButton(cb_luma_global_settings.GameSettings.Dithering, default_luma_global_game_settings.Dithering, "Dithering", runtime))
+         device_data.cb_luma_global_settings_dirty = true;
+      ImGui::EndDisabled();
+
       // Bloom
       ImGui::SeparatorText("Bloom");
+      // SDR always matches the vanilla bloom range, so this only applies in HDR
+      if (!hdr)
+         ImGui::TextDisabled("%s", "Off: SDR always uses the original bloom range.");
+      ImGui::BeginDisabled(!hdr);
       bool bloom_match_vanilla = cb_luma_global_settings.GameSettings.BloomMatchVanilla != 0;
       if (ImGui::Checkbox("Match Vanilla Intensity##BloomMatchVanilla", &bloom_match_vanilla))
       {
@@ -1071,6 +1106,7 @@ public:
          "Limits the bloom source to the range the original 8 bit game produced. Off feeds unclamped HDR highlights into bloom.");
       if (DrawResetButton(cb_luma_global_settings.GameSettings.BloomMatchVanilla, default_luma_global_game_settings.BloomMatchVanilla, "BloomMatchVanilla", runtime))
          device_data.cb_luma_global_settings_dirty = true;
+      ImGui::EndDisabled();
 
       // Upscaling & Sharpening
       ImGui::SeparatorText("Upscaling & Sharpening");

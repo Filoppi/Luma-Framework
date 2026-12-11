@@ -1,7 +1,8 @@
 // Replacement for The Wolf Among Us Remastered final pass 0x60C4D3EE.
 // The vanilla post chain is gamma space (UNORM swapchain, final pow exponent 1).
-// In HDR (TONEMAP_TYPE 1) this pass only applies the vanilla grade without clamping and outputs gamma space values (above 1 kept);
+// In HDR (TONEMAP_TYPE 1, DisplayMode 1) this pass only applies the vanilla grade without clamping and outputs gamma space values (above 1 kept);
 // Luma's display composition (Luma_TWAU_DisplayComposition.hlsl) then linearizes, adds the highlights rolloff and encodes PQ.
+// In SDR (TONEMAP_TYPE 1, DisplayMode != 1) it uses exactly the vanilla math of TONEMAP_TYPE 0, the in-game brightness slider included, as the original.
 // TONEMAP_TYPE 0 keeps the exact vanilla math.
 
 #include "Includes/Common.hlsl"
@@ -24,9 +25,16 @@ void main(
   o0.rgb = exp2(log2(c) * cb0[23].w);
   o0.a = 1.0;
 #else
-  // The in-game brightness slider (cb0[23].yzw: scale, offset, gamma) is ignored: Luma's paper white replaces it, and its gamma pow would also bend the HDR range.
-  // No saturate here, HDR values above 1 must survive.
-  o0.rgb = t0.Sample(s0, v1.xy).rgb;
+  if (LumaSettings.DisplayMode != 1) // SDR: the vanilla math (the in-game brightness slider applies, as in the original)
+  {
+    float3 c = saturate(t0.Sample(s0, v1.xy).rgb * cb0[23].y + cb0[23].z);
+    o0.rgb = exp2(log2(c) * cb0[23].w);
+  }
+  else // HDR: the in-game brightness slider (cb0[23].yzw: scale, offset, gamma) is ignored: Luma's paper white replaces it, and its gamma pow would also bend the HDR range.
+  {
+    // No saturate here, HDR values above 1 must survive.
+    o0.rgb = t0.Sample(s0, v1.xy).rgb;
+  }
   o0.a = 1.0;
 #endif
 }

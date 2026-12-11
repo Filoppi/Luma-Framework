@@ -1,8 +1,12 @@
 // Replacement for The Wolf Among Us Remastered tonemap 0x588F0A7D.
 // The vanilla curve is ratio preserving, so no hue restore is needed here.
 // The per channel highlights rolloff in the final pass reproduces the vanilla clip look.
+// TONEMAP_TYPE != 0, SDR (DisplayMode != 1): the original's 8 bit target clipped every channel at SDR white. By default this is kept (saturate),
+// with the optional "SDRTonemap" setting the clip is replaced by a soft per channel rolloff to SDR white (the SS2 SDRTonemap curve, identity up to 0.8).
+// The rolloff runs in linear with the same transfer as the UI pre-scale below.
 
 #include "Includes/Common.hlsl"
+#include "../Includes/CInfinityRolloff.hlsl"
 
 cbuffer cb0 : register(b0)
 {
@@ -27,6 +31,25 @@ void main(
 #else
   // Vanilla's 8-bit target clamped blacks. Values above 1 are HDR, keep them.
   o0.rgb = max(r, 0.0);
+  if (LumaSettings.DisplayMode != 1) // SDR
+  {
+    if (LumaSettings.GameSettings.SDRTonemap > 0.0)
+    {
+#if GAMMA_CORRECTION_TYPE == 0
+      float3 linearColor = gamma_sRGB_to_linear(o0.rgb, GCT_MIRROR);
+      linearColor = Tonemap::CInfinityRollOff::Apply(linearColor, (float3)1.0, (float3)0.8, 1.0);
+      o0.rgb = linear_to_sRGB_gamma(linearColor, GCT_MIRROR);
+#else
+      float3 linearColor = gamma_to_linear(o0.rgb, GCT_MIRROR);
+      linearColor = Tonemap::CInfinityRollOff::Apply(linearColor, (float3)1.0, (float3)0.8, 1.0);
+      o0.rgb = linear_to_gamma(linearColor, GCT_MIRROR);
+#endif
+    }
+    else
+    {
+      o0.rgb = saturate(o0.rgb); // The original's 8 bit clip
+    }
+  }
 #if UI_DRAW_TYPE == 2
   // The UI is drawn raw on top of this output, so 1.0 here must be UI paper white.
   // Pre-scale the scene by Game/UI paper white in linear (same transfer the final pass linearizes with),

@@ -21,6 +21,8 @@ namespace CB
 		// Max UV of the render rect: (render size - 0.5) / output size (1 when off)
 		float RenderUVMaxX;
 		float RenderUVMaxY;
+		float SDRTonemap; // 0/1 (SDR only): soft per channel rolloff to SDR white instead of the original's hard clip
+		float Dithering; // 0/1 (SDR only): 8 bit output dithering
 	};
 	
 	// Define the game specific cbuffer (instance/pass) data here
