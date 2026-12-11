@@ -101,6 +101,10 @@ bool g_output_hdr10_active = false; // What the swapchain was created with
 float g_rcas_sharpness = 0.f;
 constexpr float default_rcas_sharpness = 0.f;
 
+// Settings menu: show technical tooltips instead of the short ones
+bool g_enthusiast_tooltips = false;
+constexpr uint32_t tonemap_type_hash = char_ptr_crc32("TONEMAP_TYPE");
+
 // DLSS (Super Resolution "DLSS" in Luma's settings) replaces the game's anti-aliasing resolve, see "TryDrawDLSS()".
 // The scene draws are shifted by this frame's sub-pixel jitter (in pixels, picked once per frame in "OnPresent()", only if DLSS drew last frame).
 float g_dlss_jitter_x = 0.f;
@@ -976,62 +980,134 @@ public:
       reshade::get_config_value(runtime, NAME, "RCASSharpness", g_rcas_sharpness);
       reshade::get_config_value(runtime, NAME, "RenderScale", g_render_scale_percent);
       g_render_scale_percent = std::clamp(g_render_scale_percent, min_render_scale_percent, default_render_scale_percent);
+      reshade::get_config_value(runtime, NAME, "EnthusiastTooltips", g_enthusiast_tooltips);
    }
 
    void DrawImGuiSettings(DeviceData& device_data) override
    {
       reshade::api::effect_runtime* runtime = nullptr;
       
-      // Draw whatever ImGui to let users modify settings.
-      if (ImGui::SliderFloat("Highlights Rolloff Strength", &cb_luma_global_settings.GameSettings.HighlightsRolloffStrength, 0.6f, 4.f, "%.2f"))
+      const bool luma_tonemap = GetShaderDefineCompiledNumericalValue(tonemap_type_hash) >= 1;
+      const bool hdr = cb_luma_global_settings.DisplayMode == DisplayModeType::HDR;
+
+      // A titled section, greyed out (with the reason) when its settings can't apply. Close it with "ImGui::EndDisabled()".
+      auto begin_section = [](const char* title, bool available, const char* unavailable_reason)
+      {
+         ImGui::SeparatorText(title);
+         if (!available)
+            ImGui::TextDisabled("%s", unavailable_reason);
+         ImGui::BeginDisabled(!available);
+      };
+      const char* const needs_luma_tonemap = "Off: needs the Luma HDR (Vanilla+) tonemap type (Advanced Settings).";
+      const char* const needs_hdr = luma_tonemap ? "Off: needs HDR output." : needs_luma_tonemap;
+      // The plain tooltip, or the technical one with "Enthusiast Tooltips" on
+      auto tooltip = [](const char* text, const char* enthusiast_text)
+      {
+         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("%s", g_enthusiast_tooltips ? enthusiast_text : text);
+      };
+
+      ImGui::TextDisabled("Hover over a setting to see what it does. Changes apply immediately.");
+
+      // HDR Highlights: the boosts above SDR white
+      begin_section("HDR Highlights", luma_tonemap && hdr, needs_hdr);
+      if (ImGui::SliderFloat("Rolloff Strength##HighlightsRolloffStrength", &cb_luma_global_settings.GameSettings.HighlightsRolloffStrength, 0.6f, 4.f, "%.2f"))
+      {
          reshade::set_config_value(runtime, NAME, "HighlightsRolloffStrength", cb_luma_global_settings.GameSettings.HighlightsRolloffStrength);
-      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-         ImGui::SetTooltip("How strongly highlights above SDR white are compressed toward your peak brightness. Higher = softer, earlier rolloff.");
-      DrawResetButton(cb_luma_global_settings.GameSettings.HighlightsRolloffStrength, default_luma_global_game_settings.HighlightsRolloffStrength, "HighlightsRolloffStrength", runtime);
+         device_data.cb_luma_global_settings_dirty = true;
+      }
+      tooltip("How gently highlights above your display's peak brightness are compressed. Lower keeps more contrast near the peak but can overshoot it below about 0.65. Higher compresses them earlier.",
+         "C-infinity rolloff of highlights above the display peak. Default 1. Lower keeps more contrast near the peak but can overshoot it below about 0.65, higher compresses earlier.");
+      if (DrawResetButton(cb_luma_global_settings.GameSettings.HighlightsRolloffStrength, default_luma_global_game_settings.HighlightsRolloffStrength, "HighlightsRolloffStrength", runtime))
+         device_data.cb_luma_global_settings_dirty = true;
 
       const char* highlights_rolloff_mode_items[] = { "Max Channel (keeps hue)", "Per Channel (vanilla-like)" };
       int highlights_rolloff_mode = static_cast<int>(cb_luma_global_settings.GameSettings.HighlightsRolloffMode);
-      if (ImGui::Combo("Highlights Rolloff Mode", &highlights_rolloff_mode, highlights_rolloff_mode_items, IM_ARRAYSIZE(highlights_rolloff_mode_items)))
+      if (ImGui::Combo("Rolloff Mode##HighlightsRolloffMode", &highlights_rolloff_mode, highlights_rolloff_mode_items, IM_ARRAYSIZE(highlights_rolloff_mode_items)))
       {
          cb_luma_global_settings.GameSettings.HighlightsRolloffMode = static_cast<uint32_t>(highlights_rolloff_mode);
          reshade::set_config_value(runtime, NAME, "HighlightsRolloffMode", cb_luma_global_settings.GameSettings.HighlightsRolloffMode);
+         device_data.cb_luma_global_settings_dirty = true;
       }
-      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-         ImGui::SetTooltip("Max Channel keeps colors' hue and saturation. Per Channel lets very bright colors shift toward yellow/white like the original game's clipping.");
-      DrawResetButton(cb_luma_global_settings.GameSettings.HighlightsRolloffMode, default_luma_global_game_settings.HighlightsRolloffMode, "HighlightsRolloffMode", runtime);
+      tooltip("Max Channel keeps the hue and saturation of bright colors. Per Channel desaturates very bright colors toward white, like film.",
+         "Max Channel rolls off the largest RGB channel, keeping hue and saturation. Per Channel rolls off each channel on its own, desaturating very bright colors toward white like film.");
+      if (DrawResetButton(cb_luma_global_settings.GameSettings.HighlightsRolloffMode, default_luma_global_game_settings.HighlightsRolloffMode, "HighlightsRolloffMode", runtime))
+         device_data.cb_luma_global_settings_dirty = true;
+      ImGui::EndDisabled();
 
-
+      // Bloom
+      ImGui::SeparatorText("Bloom");
       bool bloom_match_vanilla = cb_luma_global_settings.GameSettings.BloomMatchVanilla != 0;
-      if (ImGui::Checkbox("Bloom: Match Vanilla Intensity", &bloom_match_vanilla))
+      if (ImGui::Checkbox("Match Vanilla Intensity##BloomMatchVanilla", &bloom_match_vanilla))
       {
          cb_luma_global_settings.GameSettings.BloomMatchVanilla = bloom_match_vanilla ? 1u : 0u;
          reshade::set_config_value(runtime, NAME, "BloomMatchVanilla", cb_luma_global_settings.GameSettings.BloomMatchVanilla);
+         device_data.cb_luma_global_settings_dirty = true;
       }
-      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-         ImGui::SetTooltip("Limits bloom to what the original 8-bit game produced. Off lets bright HDR highlights bloom more.");
-      DrawResetButton(cb_luma_global_settings.GameSettings.BloomMatchVanilla, default_luma_global_game_settings.BloomMatchVanilla, "BloomMatchVanilla", runtime);
+      tooltip("Limits bloom to what the original 8-bit game produced. Off lets bright HDR highlights bloom more.",
+         "Limits the bloom source to the range the original 8 bit game produced. Off feeds unclamped HDR highlights into bloom.");
+      if (DrawResetButton(cb_luma_global_settings.GameSettings.BloomMatchVanilla, default_luma_global_game_settings.BloomMatchVanilla, "BloomMatchVanilla", runtime))
+         device_data.cb_luma_global_settings_dirty = true;
+
+      // Upscaling & Sharpening
+      ImGui::SeparatorText("Upscaling & Sharpening");
+      // Render scale only applies with DLSS/FSR: the scene renders at this percentage of the output size, the upscaler takes it to the output size
+      const bool sr_available = device_data.sr_type == SR::Type::DLSS || device_data.sr_type == SR::Type::FSR;
+      if (!sr_available)
+         ImGui::TextDisabled("%s", "Off: select DLSS or FSR in Super Resolution (above).");
+      ImGui::BeginDisabled(!sr_available);
+      if (ImGui::SliderInt("Render Scale (%)", &g_render_scale_percent, min_render_scale_percent, default_render_scale_percent, "%d%%", ImGuiSliderFlags_AlwaysClamp))
+         reshade::set_config_value(runtime, NAME, "RenderScale", g_render_scale_percent);
+      tooltip("Renders the 3D scene at this percentage of your resolution, then DLSS or FSR upscales it. Post-processing, bloom and UI stay at full resolution. 100% is native (DLAA / FSR native AA), 67% is about Quality, 50% is about Performance.",
+         "Renders the scene at this percentage of the output size before DLSS/FSR upscaling. Post-processing, bloom and UI stay at full resolution. 100% is native (DLAA / FSR native AA), 67% about Quality, 50% about Performance. Below 100% adds a negative texture mip bias.");
+      DrawResetButton(g_render_scale_percent, default_render_scale_percent, "RenderScale", runtime);
+      ImGui::EndDisabled();
 
       if (ImGui::SliderFloat("Sharpening (RCAS)", &g_rcas_sharpness, 0.f, 1.f, "%.2f"))
          reshade::set_config_value(runtime, NAME, "RCASSharpness", g_rcas_sharpness);
-      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-         ImGui::SetTooltip("AMD RCAS sharpening after the game's anti-aliasing. 0 = off.");
+      tooltip("AMD FidelityFX RCAS sharpening after anti-aliasing and upscaling. 0 is off.",
+         "AMD FidelityFX RCAS, applied after the anti-aliasing / upscaling. 0 = off.");
       DrawResetButton(g_rcas_sharpness, default_rcas_sharpness, "RCASSharpness", runtime);
 
-      // DLSS/FSR only: the scene renders at this percentage of the output size, the upscaler takes it to the output size
-      if (device_data.sr_type == SR::Type::DLSS || device_data.sr_type == SR::Type::FSR)
+      ImGui::NewLine();
+      ImGui::Separator();
+      if (ImGui::Checkbox("Enthusiast Tooltips##EnthusiastTooltips", &g_enthusiast_tooltips))
+         reshade::set_config_value(runtime, NAME, "EnthusiastTooltips", g_enthusiast_tooltips);
+      tooltip("Shows technical descriptions of how each option works instead of these short ones.",
+         "Technical descriptions of how each option works. Off shows short, plain ones.");
+
+      // Credits and links, at the bottom of the menu
+      ImGui::NewLine();
+      ImGui::Separator();
+      ImGui::TextUnformatted("Luma For The Wolf Among Us Remastered Made By Ostad");
+      ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(255, 94, 91, 255)); // Ko-fi red
+      ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(255, 116, 113, 255));
+      ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(255, 138, 135, 255));
+      ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 255, 255, 255));
+      if (ImGui::Button("Support me on Ko-fi"))
+         ShellExecuteA(nullptr, "open", "https://ko-fi.com/ostadgaming", nullptr, nullptr, SW_SHOWNORMAL);
+      ImGui::PopStyleColor(4);
+      ImGui::SameLine();
+      ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(88, 101, 242, 255)); // Discord blurple
+      ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(110, 121, 245, 255));
+      ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(132, 141, 247, 255));
+      ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 255, 255, 255));
+      if (ImGui::Button("Join the HDR Den Discord"))
       {
-         if (ImGui::SliderInt("Render Scale (%)", &g_render_scale_percent, min_render_scale_percent, default_render_scale_percent, "%d%%", ImGuiSliderFlags_AlwaysClamp))
-            reshade::set_config_value(runtime, NAME, "RenderScale", g_render_scale_percent);
-         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-            ImGui::SetTooltip("Scene resolution before DLSS/FSR upscaling. Post-processing stays at full resolution.");
-         DrawResetButton(g_render_scale_percent, default_render_scale_percent, "RenderScale", runtime);
+         // Unique link for Luma's HDR Den (tracks the origin of people joining); do not share for other purposes.
+         static const std::string discord_link = std::string("https://discord.gg/J9fM") + std::string("3EVuEZ");
+         ShellExecuteA(nullptr, "open", discord_link.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
       }
+      ImGui::PopStyleColor(4);
    }
 
    void PrintImGuiAbout() override
    {
       // Remember to credit Luma developers, the game mod creators, and all third party code that is used (plus, optionally, testers too)
-      ImGui::Text("The Wolf Among Us Remastered Luma mod - about and credits section", "");
+      ImGui::Text("The Wolf Among Us Remastered Luma mod");
+      ImGui::Text("Upscaling: NVIDIA DLSS and AMD FidelityFX Super Resolution 3.");
+      ImGui::Text("Sharpening: AMD FidelityFX RCAS.");
+      ImGui::Text("Built on the Luma framework by Pumbo (github.com/Filoppi/Luma-Framework).");
    }
 };
 
