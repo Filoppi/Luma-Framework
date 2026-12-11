@@ -40,7 +40,7 @@ float4 main(float4 pos : SV_Position) : SV_Target0
 	c /= whiteNits;
 	float peak = LumaSettings.PeakWhiteNits / whiteNits;
 	float anchor = min(1.0, 0.8 * peak);
-	float strength = max(LumaSettings.GameSettings.HighlightsRolloffStrength, 1.0);
+	float strength = max(LumaSettings.GameSettings.HighlightsRolloffStrength, 0.6); // Below ~0.65 the curve slightly overshoots the peak (0.6: +1%) and stops being monotonic; 0.5 overshoots by 5%
 	// 0 = max channel (keeps hue), 1 = per channel (vanilla-like hue shift/whitening).
 	if (LumaSettings.GameSettings.HighlightsRolloffMode == 1)
 		c = Tonemap::CInfinityRollOff::Apply(c, (float3)peak, (float3)anchor, strength);
