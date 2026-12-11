@@ -39,7 +39,8 @@ void main(
 #else
   float3 scene = t0.Sample(s0, v0.xy).xyz;
   // Vanilla's source was an 8-bit buffer, so values above 1 never existed there. Clamp them to match the vanilla look.
-  if (LumaSettings.GameSettings.BloomMatchVanilla != 0)
+  // SDR always uses the vanilla range (the original had no HDR range to keep).
+  if (LumaSettings.GameSettings.BloomMatchVanilla != 0 || LumaSettings.DisplayMode != 1)
   {
     scene = min(scene, 1.0);
   }
@@ -51,8 +52,8 @@ void main(
   float avg = dot(scene, float3(0.333333, 0.333333, 0.333333));
   float w = max(mask, saturate(avg - cb1[9].z) * cb1[9].w);
   float3 bloom = scene * w;
-  // Vanilla's RGBM encode maxed out at 2 (M <= 1 with color * 0.5), so the vanilla bloom never exceeded 2.
-  if (LumaSettings.GameSettings.BloomMatchVanilla != 0)
+  // Vanilla's RGBM encode maxed out at 2 (M <= 1 with color * 0.5), so the vanilla bloom never exceeded 2. SDR always uses the vanilla range.
+  if (LumaSettings.GameSettings.BloomMatchVanilla != 0 || LumaSettings.DisplayMode != 1)
   {
     bloom = min(bloom, 2.0);
   }

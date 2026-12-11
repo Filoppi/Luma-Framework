@@ -4,7 +4,7 @@
 // - HDR10 ("TWAU_HDR10_OUTPUT" 1, swapped in by main.cpp when the swapchain is HDR10): the rolloff (moved here from the final pass) compresses
 //   highlights to the display peak in BT.2020, then PQ (ST.2084), dithered at the 10 bit code it's stored with.
 //   The HDR10 variant reads the redirected float scene at t64 (the global composition's "sourceTexture" slot) instead of the swapchain copy.
-// - SDR (TWAU_HDR10_OUTPUT 0): returns the composition color unchanged.
+// - SDR (TWAU_HDR10_OUTPUT 0): returns the composition color, with 8 bit output dithering when "Dithering" is on (SDR only, as in Luma's SS2 mod).
 #ifndef TWAU_HDR10_OUTPUT
 #define TWAU_HDR10_OUTPUT 0
 #endif
@@ -52,6 +52,13 @@ float4 main(float4 pos : SV_Position) : SV_Target0
 	float3 pq = Linear_to_PQ(c / HDR10_MaxWhiteNits, GCT_SATURATE);
 	ApplyDithering(pq, uv, true, 1.0, 10u, LumaSettings.FrameIndex, true);
 	color.rgb = saturate(pq);
+#else // !TWAU_HDR10_OUTPUT
+	if (LumaSettings.DisplayMode != 1 && LumaSettings.GameSettings.Dithering > 0.0)
+	{
+		float3 encoded = linear_to_sRGB_gamma(saturate(color.rgb), GCT_NONE);
+		ApplyDithering(encoded, uv, true, 1.0, 8u, LumaSettings.FrameIndex, true);
+		color.rgb = gamma_sRGB_to_linear(saturate(encoded), GCT_NONE);
+	}
 #endif // TWAU_HDR10_OUTPUT
 	return color;
 }
