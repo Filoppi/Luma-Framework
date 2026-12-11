@@ -17,7 +17,6 @@ namespace CB
 		uint BloomType; // 0 = game bloom, 1 = Luma bloom
 		uint BloomMatchVanilla; // 1 = clamp the bloom source like vanilla's 8 bit buffers did
 		float LumaBloomIntensity;
-		float VideoHDRBoost; // 0 = SDR videos (vanilla), 1 = full PumboAutoHDR expansion of the Extras videos
 	};
 	
 	// Define the game specific cbuffer (instance/pass) data here
