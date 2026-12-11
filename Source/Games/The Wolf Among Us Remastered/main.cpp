@@ -58,6 +58,15 @@ struct TemplateGameDeviceData final : public GameDeviceData
    // RCAS's SRV-bindable copy of the scene (the AA output), recreated on a size or format change
    ComPtr<ID3D11Texture2D> rcas_source_texture;
    ComPtr<ID3D11ShaderResourceView> rcas_source_srv;
+
+   // DLSS: the resolved (non MSAA) scene, and the output copy DLSS writes to (the game's output is only a render target)
+   ComPtr<ID3D11Texture2D> dlss_resolved_texture;
+   ComPtr<ID3D11Texture2D> dlss_output_texture;
+   // The next DLSS draw resets its history: first use, output size or SR type change, or a failed draw
+   bool dlss_reset = true;
+   unsigned int dlss_output_width = 0;
+   unsigned int dlss_output_height = 0;
+   SR::Type dlss_sr_type = SR::Type::None;
 };
 
 // HDR10 output: the float scene, read by the display composition (its HLSL hardcodes t64, see "Luma_TWAU_DisplayComposition.hlsl").
@@ -70,6 +79,17 @@ bool g_output_hdr10_active = false; // What the swapchain was created with
 // RCAS sharpening strength applied after the game's anti-aliasing (0 = off), see "OnDrawOrDispatchTWAU()"
 float g_rcas_sharpness = 0.f;
 constexpr float default_rcas_sharpness = 0.f;
+
+// DLSS (Super Resolution "DLSS" in Luma's settings) replaces the game's anti-aliasing resolve, see "TryDrawDLSS()".
+// The scene draws are shifted by this frame's sub-pixel jitter (in pixels, picked once per frame in "OnPresent()", only if DLSS drew last frame).
+float g_dlss_jitter_x = 0.f;
+float g_dlss_jitter_y = 0.f;
+// Dev toggles flipping the sign of the motion vectors scale (off = negative, as in Just Cause 3)
+bool g_dlss_mv_flip_x = false;
+bool g_dlss_mv_flip_y = false;
+// DLSS draws of this frame, and of the last finished frame (exposed to the MCP as a counter)
+uint32_t g_dlss_draws_frame = 0;
+uint32_t g_dlss_draws_last_frame = 0;
 // Luma bloom's mip chain (see "DrawBloom()")
 constexpr int g_bloom_nmips = 4;
 constexpr float g_bloom_sigmas[g_bloom_nmips] = { 2.f, 2.f, 2.f, 2.f };
@@ -106,6 +126,12 @@ public:
    // You can define any data to initialize once here
    void OnInit(bool async) override
    {
+#if DEVELOPMENT
+      // For the MCP "luma_dev_values" tool
+      Mcp::RegisterToggles({{"DLSS MV Flip X", &g_dlss_mv_flip_x}, {"DLSS MV Flip Y", &g_dlss_mv_flip_y}});
+      Mcp::RegisterCounters({{"dlss.draws", &g_dlss_draws_last_frame}});
+#endif
+
       // You can add shader defines that will end up in the advanced settings for users to modify here.
       // These will be defined in the shaders, so they can be used to do static branches in them.
       // Ideally they should also be defined in the game's Settings.hlsl file.
@@ -146,6 +172,7 @@ public:
       default_luma_global_game_settings.BloomType = cb_luma_global_settings.GameSettings.BloomType = 0;
       default_luma_global_game_settings.BloomMatchVanilla = cb_luma_global_settings.GameSettings.BloomMatchVanilla = 1;
       default_luma_global_game_settings.LumaBloomIntensity = cb_luma_global_settings.GameSettings.LumaBloomIntensity = 1.f;
+      default_luma_global_game_settings.VideoHDRBoost = cb_luma_global_settings.GameSettings.VideoHDRBoost = 0.5f;
 
       // The display composition: Luma's (included unchanged) plus the HDR10 encoding ("Luma_TWAU_DisplayComposition.hlsl")
       // Its HDR10 variant (PQ, reading the mod's float scene) is swapped in once the swapchain is known to be HDR10 (see "OnDrawOrDispatch()"):
@@ -297,6 +324,164 @@ public:
       return game_device_data.hdr10_scene_rtv.get();
    }
 
+   // DLSS in place of the game's anti-aliasing resolve (0x32DF26B3): the MSAA scene (t0) is resolved, then DLSS takes it with the motion vectors (t1),
+   // the linear depth (t2) and this frame's jitter, and writes the output (RTV0). Render size = output size. Returns false, with the game's resolve left
+   // to run, if SR isn't on, isn't ready, or didn't draw.
+   static bool TryDrawDLSS(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data, TemplateGameDeviceData& game_device_data)
+   {
+      if (device_data.sr_type == SR::Type::None || device_data.sr_suppressed)
+         return false;
+      const auto sr_implementation_it = sr_implementations.find(device_data.sr_type);
+      if (sr_implementation_it == sr_implementations.end() || !sr_implementation_it->second)
+         return false;
+      SR::SuperResolutionImpl* sr_implementation = sr_implementation_it->second.get();
+      auto* sr_instance_data = device_data.GetSRInstanceData();
+      if (!sr_instance_data || !sr_implementation->IsReady(sr_instance_data))
+         return false;
+
+      // Inputs of the resolve: 0 = the MSAA scene, 1 = motion vectors, 2 = linear depth. Output = RTV0.
+      ComPtr<ID3D11ShaderResourceView> srv_scene;
+      ComPtr<ID3D11ShaderResourceView> srv_mvs;
+      ComPtr<ID3D11ShaderResourceView> srv_depth;
+      native_device_context->PSGetShaderResources(0, 1, srv_scene.put());
+      native_device_context->PSGetShaderResources(1, 1, srv_mvs.put());
+      native_device_context->PSGetShaderResources(2, 1, srv_depth.put());
+      ComPtr<ID3D11RenderTargetView> rtv_output;
+      native_device_context->OMGetRenderTargets(1, rtv_output.put(), nullptr);
+      if (!srv_scene || !srv_mvs || !srv_depth || !rtv_output)
+         return false;
+
+      ComPtr<ID3D11Resource> scene_resource;
+      ComPtr<ID3D11Resource> mvs_resource;
+      ComPtr<ID3D11Resource> depth_resource;
+      ComPtr<ID3D11Resource> output_resource;
+      srv_scene->GetResource(scene_resource.put());
+      srv_mvs->GetResource(mvs_resource.put());
+      srv_depth->GetResource(depth_resource.put());
+      rtv_output->GetResource(output_resource.put());
+      ComPtr<ID3D11Texture2D> scene_texture;
+      ComPtr<ID3D11Texture2D> output_texture;
+      if (scene_resource)
+         scene_resource->QueryInterface(IID_PPV_ARGS(scene_texture.put()));
+      if (output_resource)
+         output_resource->QueryInterface(IID_PPV_ARGS(output_texture.put()));
+      if (!scene_texture || !output_texture || !mvs_resource || !depth_resource)
+         return false;
+
+      D3D11_TEXTURE2D_DESC scene_desc = {};
+      scene_texture->GetDesc(&scene_desc);
+      D3D11_TEXTURE2D_DESC output_desc = {};
+      output_texture->GetDesc(&output_desc);
+      // The scene is 8x MSAA, the output of the resolve is single sampled
+      if (scene_desc.SampleDesc.Count <= 1 || output_desc.SampleDesc.Count != 1)
+         return false;
+      if (output_desc.Width < sr_instance_data->min_resolution || output_desc.Height < sr_instance_data->min_resolution)
+         return false;
+
+      // Failed draws reset the history of the next one
+      auto fail = [&game_device_data]() { game_device_data.dlss_reset = true; return false; };
+
+      // The resolved scene, same size as the output
+      if (game_device_data.dlss_resolved_texture)
+      {
+         D3D11_TEXTURE2D_DESC resolved_desc = {};
+         game_device_data.dlss_resolved_texture->GetDesc(&resolved_desc);
+         if (resolved_desc.Width != output_desc.Width || resolved_desc.Height != output_desc.Height)
+            game_device_data.dlss_resolved_texture.reset();
+      }
+      if (!game_device_data.dlss_resolved_texture)
+      {
+         D3D11_TEXTURE2D_DESC resolved_desc = {};
+         resolved_desc.Width = output_desc.Width;
+         resolved_desc.Height = output_desc.Height;
+         resolved_desc.MipLevels = 1;
+         resolved_desc.ArraySize = 1;
+         resolved_desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+         resolved_desc.SampleDesc.Count = 1;
+         resolved_desc.Usage = D3D11_USAGE_DEFAULT;
+         resolved_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+         if (FAILED(native_device->CreateTexture2D(&resolved_desc, nullptr, game_device_data.dlss_resolved_texture.put())))
+            return fail();
+      }
+
+      // DLSS writes to a copy with UAV support (the game's output is only a render target), copied back to RTV0 after
+      bool recreate_output = !game_device_data.dlss_output_texture;
+      if (!recreate_output)
+      {
+         D3D11_TEXTURE2D_DESC copy_desc = {};
+         game_device_data.dlss_output_texture->GetDesc(&copy_desc);
+         recreate_output = copy_desc.Width != output_desc.Width || copy_desc.Height != output_desc.Height || copy_desc.Format != output_desc.Format;
+      }
+      if (recreate_output)
+      {
+         game_device_data.dlss_output_texture.reset();
+         D3D11_TEXTURE2D_DESC copy_desc = output_desc;
+         copy_desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+         copy_desc.MiscFlags = 0;
+         copy_desc.CPUAccessFlags = 0;
+         copy_desc.Usage = D3D11_USAGE_DEFAULT;
+         if (FAILED(native_device->CreateTexture2D(&copy_desc, nullptr, game_device_data.dlss_output_texture.put())))
+            return fail();
+      }
+
+      const bool reset = game_device_data.dlss_reset || game_device_data.dlss_output_width != output_desc.Width || game_device_data.dlss_output_height != output_desc.Height || game_device_data.dlss_sr_type != device_data.sr_type;
+
+      SR::SettingsData settings_data;
+      settings_data.output_width = output_desc.Width;
+      settings_data.output_height = output_desc.Height;
+      settings_data.render_width = output_desc.Width;
+      settings_data.render_height = output_desc.Height;
+      settings_data.hdr = true;
+      settings_data.inverted_depth = false;
+      settings_data.mvs_jittered = false;
+      settings_data.auto_exposure = true;
+      // MVs in UV space, so they are scaled to pixels (negative like Just Cause 3, unless the dev toggles flip them)
+      settings_data.mvs_x_scale = g_dlss_mv_flip_x ? float(output_desc.Width) : -float(output_desc.Width);
+      settings_data.mvs_y_scale = g_dlss_mv_flip_y ? float(output_desc.Height) : -float(output_desc.Height);
+      settings_data.render_preset = dlss_render_preset;
+      sr_implementation->UpdateSettings(sr_instance_data, native_device_context, settings_data);
+
+      DrawStateStack<DrawStateStackType::FullGraphics> draw_state_stack;
+      DrawStateStack<DrawStateStackType::Compute> compute_state_stack;
+      draw_state_stack.Cache(native_device_context, device_data.uav_max_count);
+      compute_state_stack.Cache(native_device_context, device_data.uav_max_count);
+
+      native_device_context->ResolveSubresource(game_device_data.dlss_resolved_texture.get(), 0, scene_texture.get(), 0, DXGI_FORMAT_R16G16B16A16_FLOAT);
+
+      SR::SuperResolutionImpl::DrawData draw_data;
+      draw_data.source_color = game_device_data.dlss_resolved_texture.get();
+      draw_data.output_color = game_device_data.dlss_output_texture.get();
+      draw_data.motion_vectors = mvs_resource.get();
+      draw_data.depth_buffer = depth_resource.get();
+      draw_data.pre_exposure = 0.f;
+      draw_data.jitter_x = g_dlss_jitter_x;
+      draw_data.jitter_y = g_dlss_jitter_y;
+      draw_data.reset = reset;
+      draw_data.near_plane = 0.1; // Same as Just Cause 3 (not from the game's CPU projection)
+      draw_data.far_plane = 40000.0;
+      draw_data.vert_fov = 0.60894538;
+      draw_data.frame_index = cb_luma_global_settings.FrameIndex;
+      draw_data.time_delta = 1.0 / 60.0;
+
+      const bool dlss_succeeded = sr_implementation->Draw(sr_instance_data, native_device_context, draw_data);
+
+      draw_state_stack.Restore(native_device_context, device_data.uav_max_count);
+      compute_state_stack.Restore(native_device_context, device_data.uav_max_count);
+
+      if (!dlss_succeeded)
+         return fail();
+
+      native_device_context->CopyResource(output_texture.get(), game_device_data.dlss_output_texture.get());
+
+      game_device_data.dlss_reset = false;
+      game_device_data.dlss_output_width = output_desc.Width;
+      game_device_data.dlss_output_height = output_desc.Height;
+      game_device_data.dlss_sr_type = device_data.sr_type;
+      device_data.has_drawn_sr = true;
+      g_dlss_draws_frame++;
+      return true;
+   }
+
    DrawOrDispatchOverrideType OnDrawOrDispatchTWAU(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, reshade::api::shader_stage stages, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, bool is_custom_pass, bool& updated_cbuffers, std::function<void()>* original_draw_dispatch_func)
    {
       auto& game_device_data = GetGameDeviceData(device_data);
@@ -310,6 +495,43 @@ public:
          game_device_data.has_drawn_tonemap = true;
 
          device_data.has_drawn_main_post_processing = true;
+      }
+
+      // DLSS jitter: the scene draws (the ones with the MSAA depth of the output size) are shifted by this frame's sub-pixel jitter (see "OnPresent()")
+      if (original_draw_dispatch_func && (g_dlss_jitter_x != 0.f || g_dlss_jitter_y != 0.f))
+      {
+         ComPtr<ID3D11DepthStencilView> dsv;
+         native_device_context->OMGetRenderTargets(0, nullptr, dsv.put());
+         ComPtr<ID3D11Resource> dsv_resource;
+         if (dsv)
+            dsv->GetResource(dsv_resource.put());
+         ComPtr<ID3D11Texture2D> dsv_texture;
+         if (dsv_resource)
+            dsv_resource->QueryInterface(IID_PPV_ARGS(dsv_texture.put()));
+         D3D11_TEXTURE2D_DESC dsv_desc = {};
+         if (dsv_texture)
+            dsv_texture->GetDesc(&dsv_desc);
+         const bool scene_draw = dsv_texture && dsv_desc.SampleDesc.Count > 1 && dsv_desc.Width == (UINT)(device_data.output_resolution.x + 0.5f) && dsv_desc.Height == (UINT)(device_data.output_resolution.y + 0.5f);
+         if (scene_draw)
+         {
+            D3D11_VIEWPORT viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+            UINT viewport_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+            native_device_context->RSGetViewports(&viewport_count, viewports);
+            if (viewport_count > 0)
+            {
+               D3D11_VIEWPORT jittered_viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+               for (UINT i = 0; i < viewport_count; i++)
+               {
+                  jittered_viewports[i] = viewports[i];
+                  jittered_viewports[i].TopLeftX += g_dlss_jitter_x;
+                  jittered_viewports[i].TopLeftY += g_dlss_jitter_y;
+               }
+               native_device_context->RSSetViewports(viewport_count, jittered_viewports);
+               (*original_draw_dispatch_func)();
+               native_device_context->RSSetViewports(viewport_count, viewports);
+               return DrawOrDispatchOverrideType::Replaced;
+            }
+         }
       }
 
       // Luma bloom: the game's bloom pass is drawn here with the Luma bloom of its scene (see "DrawBloom()"), bound at t8 only for that draw
@@ -334,8 +556,13 @@ public:
 
       // RCAS after the game's AA resolve, which writes RTV0 (the scene) and RTV1 (history). Only RTV0 gets sharpened, from a copy of it.
       static uint32_t pixel_shader_hash_aa_resolve = Shader::Hash_StrToNum("32DF26B3");
-      DrawOrDispatchOverrideType result = DrawOrDispatchOverrideType::None;
-      if (g_rcas_sharpness > 0.f && original_draw_dispatch_func && original_shader_hashes.Contains(pixel_shader_hash_aa_resolve, reshade::api::shader_stage::pixel) && PrepareRCAS(native_device, device_data))
+      const bool is_aa_resolve = original_draw_dispatch_func && original_shader_hashes.Contains(pixel_shader_hash_aa_resolve, reshade::api::shader_stage::pixel);
+      // DLSS replaces the resolve when it can (see "TryDrawDLSS()"); RCAS then sharpens RTV0 without drawing the resolve again
+      if (is_aa_resolve)
+         device_data.taa_detected = true; // The overlay's SR tick: the game's AA resolve that DLSS replaces runs
+      const bool dlss_drawn = is_aa_resolve && TryDrawDLSS(native_device, native_device_context, device_data, game_device_data);
+      DrawOrDispatchOverrideType result = dlss_drawn ? DrawOrDispatchOverrideType::Replaced : DrawOrDispatchOverrideType::None;
+      if (g_rcas_sharpness > 0.f && is_aa_resolve && PrepareRCAS(native_device, device_data))
       {
          ID3D11RenderTargetView* rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
          ID3D11DepthStencilView* dsv = nullptr;
@@ -356,8 +583,11 @@ public:
          // Only single sampled scenes (the resolve's target is)
          if (scene_texture && scene_desc.SampleDesc.Count == 1)
          {
-            (*original_draw_dispatch_func)();
-            result = DrawOrDispatchOverrideType::Replaced;
+            if (!dlss_drawn)
+            {
+               (*original_draw_dispatch_func)();
+               result = DrawOrDispatchOverrideType::Replaced;
+            }
 
             bool recreate = !game_device_data.rcas_source_texture || !game_device_data.rcas_source_srv;
             if (!recreate)
@@ -408,6 +638,30 @@ public:
 
       game_device_data.has_drawn_tonemap = false;
 
+      // DLSS: this frame's sub-pixel jitter for the scene draws of the next frame (picked once per frame, only if DLSS drew this frame)
+      g_dlss_jitter_x = 0.f;
+      g_dlss_jitter_y = 0.f;
+      const SR::Type sr_type = device_data.sr_type;
+      const bool sr_drawn = device_data.has_drawn_sr && sr_type != SR::Type::None && !device_data.sr_suppressed;
+      if (sr_drawn)
+      {
+         const auto sr_implementation_it = sr_implementations.find(sr_type);
+         auto* sr_instance_data = device_data.GetSRInstanceData();
+         if (sr_implementation_it != sr_implementations.end() && sr_implementation_it->second && sr_instance_data)
+         {
+            const unsigned int phase = cb_luma_global_settings.FrameIndex % unsigned int((std::max)(sr_implementation_it->second->GetJitterPhases(sr_instance_data), 1));
+            g_dlss_jitter_x = SR::HaltonSequence(phase, 2);
+            g_dlss_jitter_y = SR::HaltonSequence(phase, 3);
+         }
+      }
+      // Lets the shaders know SR engaged this frame (like Just Cause 3)
+      cb_luma_global_settings.SRType = sr_drawn ? static_cast<uint32_t>(sr_type) + 1 : 0;
+      device_data.cb_luma_global_settings_dirty = true;
+
+      g_dlss_draws_last_frame = g_dlss_draws_frame;
+      g_dlss_draws_frame = 0;
+      device_data.has_drawn_sr = false;
+
       // HDR10 output: the float scene starts the next frame black, as the swapchain would have been cleared (see "OnDrawOrDispatch()")
       if (game_device_data.hdr10_scene_rtv)
       {
@@ -431,6 +685,7 @@ public:
       if (cb_luma_global_settings.GameSettings.BloomType > 1) cb_luma_global_settings.GameSettings.BloomType = 1;
       reshade::get_config_value(runtime, NAME, "BloomMatchVanilla", cb_luma_global_settings.GameSettings.BloomMatchVanilla);
       reshade::get_config_value(runtime, NAME, "LumaBloomIntensity", cb_luma_global_settings.GameSettings.LumaBloomIntensity);
+      reshade::get_config_value(runtime, NAME, "VideoHDRBoost", cb_luma_global_settings.GameSettings.VideoHDRBoost);
       reshade::get_config_value(runtime, NAME, "RCASSharpness", g_rcas_sharpness);
    }
 
@@ -455,6 +710,13 @@ public:
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
          ImGui::SetTooltip("Max Channel keeps colors' hue and saturation. Per Channel lets very bright colors shift toward yellow/white like the original game's clipping.");
       DrawResetButton(cb_luma_global_settings.GameSettings.HighlightsRolloffMode, default_luma_global_game_settings.HighlightsRolloffMode, "HighlightsRolloffMode", runtime);
+
+
+      if (ImGui::SliderFloat("Video HDR Boost", &cb_luma_global_settings.GameSettings.VideoHDRBoost, 0.f, 1.f, "%.2f"))
+         reshade::set_config_value(runtime, NAME, "VideoHDRBoost", cb_luma_global_settings.GameSettings.VideoHDRBoost);
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+         ImGui::SetTooltip("Expands the behind-the-scenes videos (Extras) to HDR. 0 = original SDR.");
+      DrawResetButton(cb_luma_global_settings.GameSettings.VideoHDRBoost, default_luma_global_game_settings.VideoHDRBoost, "VideoHDRBoost", runtime);
 
       const char* bloom_type_items[] = { "Game", "Luma" };
       int bloom_type = static_cast<int>(cb_luma_global_settings.GameSettings.BloomType);

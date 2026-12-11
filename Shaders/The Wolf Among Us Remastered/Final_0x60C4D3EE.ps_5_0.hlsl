@@ -24,11 +24,9 @@ void main(
   o0.rgb = exp2(log2(c) * cb0[23].w);
   o0.a = 1.0;
 #else
+  // The in-game brightness slider (cb0[23].yzw: scale, offset, gamma) is ignored: Luma's paper white replaces it, and its gamma pow would also bend the HDR range.
   // No saturate here, HDR values above 1 must survive.
-  float3 c = t0.Sample(s0, v1.xy).rgb * cb0[23].y + cb0[23].z;
-  // Sign-preserving pow, same as vanilla exp2(log2(c) * w) for c >= 0.
-  c = pow(abs(c), cb0[23].w) * sign(c);
-  o0.rgb = c;
+  o0.rgb = t0.Sample(s0, v1.xy).rgb;
   o0.a = 1.0;
 #endif
 }
