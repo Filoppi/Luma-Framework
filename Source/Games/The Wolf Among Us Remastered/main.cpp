@@ -19,7 +19,7 @@
 // Enable to stop "You can now attach the debugger" popup.
 #define DISABLE_AUTO_DEBUGGER 0
 
-// DLSS/FSR are toggled via the "Luma Properties" page in the project properties (UseLumaNGX/UseLumaFSR).
+// DLSS/FSR/XeSS are toggled via the "Luma Properties" page in the project properties (UseLumaNGX/UseLumaFSR/UseLumaXeSS/UseLumaFSR4).
 
 // Instead of "manually" including the "core" library, we simply include its main code file (which is a header).
 // The library in itself is standalone, as in, it compiles fine and could directly be used as a template addon etc if built as dll but,
@@ -35,6 +35,8 @@
 // To compile in different modes (e.g. "DEVELOPMENT", "TEST" etc see "global_defines.h").
 // Gives "OnDrawOrDispatch()" the original draw in all builds (by default only DEVELOPMENT ones get it): the HDR10 output redirects the game's swapchain draws through it
 #define ENABLE_POST_DRAW_DISPATCH_CALLBACK 1
+// XeSS (outside of Intel GPUs) can go through a DX11->DX12 interop device, which Core has to ignore
+#define CHECK_GRAPHICS_API_COMPATIBILITY 1
 // AMD RCAS sharpening
 #define ENABLE_RCAS 1
 
@@ -115,7 +117,7 @@ bool g_dlss_mv_flip_y = false;
 // DLSS draws of this frame, and of the last finished frame (exposed to the MCP as a counter)
 uint32_t g_dlss_draws_frame = 0;
 uint32_t g_dlss_draws_last_frame = 0;
-// DLSS render scale (the "Render Scale (%)" setting, 100 = off): while SR (DLSS/FSR) draws, the scene renders in the top left g_render_width x g_render_height
+// DLSS render scale (the "Render Scale (%)" setting, 100 = off): while SR (DLSS/FSR/XeSS) draws, the scene renders in the top left g_render_width x g_render_height
 // of the output size textures, which the upscaler takes to the output size. Set for the frame in "OnPresent()".
 constexpr int min_render_scale_percent = 50;
 constexpr int default_render_scale_percent = 100;
@@ -204,7 +206,7 @@ public:
       // Set "device_data.cb_luma_global_settings_dirty" to true if you changed values and need a re-upload to the GPU before OnPresent() (i.e. during OnDrawOrDispatch()).
       default_luma_global_game_settings.HighlightsRolloffStrength = cb_luma_global_settings.GameSettings.HighlightsRolloffStrength = 1.f;
       default_luma_global_game_settings.HighlightsRolloffMode = cb_luma_global_settings.GameSettings.HighlightsRolloffMode = 0;
-      default_luma_global_game_settings.BloomMatchVanilla = cb_luma_global_settings.GameSettings.BloomMatchVanilla = 1;
+      default_luma_global_game_settings.BloomMatchVanilla = cb_luma_global_settings.GameSettings.BloomMatchVanilla = 0;
       default_luma_global_game_settings.RenderScaleX = cb_luma_global_settings.GameSettings.RenderScaleX = 1.f;
       default_luma_global_game_settings.RenderScaleY = cb_luma_global_settings.GameSettings.RenderScaleY = 1.f;
       default_luma_global_game_settings.RenderUVMaxX = cb_luma_global_settings.GameSettings.RenderUVMaxX = 1.f;
@@ -630,10 +632,11 @@ public:
       native_device_context->ResolveSubresource(game_device_data.dlss_resolved_texture.get(), 0, scene_texture.get(), 0, DXGI_FORMAT_R16G16B16A16_FLOAT);
 
       // DLSS render scale: the motion vectors are fixed up to the render size (into a cached output size temp, see "TWAU MV Fixup")
+      // FSR 4's DX12 path can't read the game's R16G16_SNORM motion vectors (ffxDispatch error 6), so it always gets the R16G16_FLOAT copy (at 100% the shader adds 0)
       ID3D11Resource* dlss_motion_vectors = motion_vectors;
       ID3D11VertexShader* const copy_vs = device_data.native_vertex_shaders[CompileTimeStringHash("Copy VS")].get();
       ID3D11PixelShader* const mvs_fixup_ps = device_data.native_pixel_shaders[CompileTimeStringHash("TWAU MV Fixup")].get();
-      if (render_scale_active && copy_vs && mvs_fixup_ps)
+      if ((render_scale_active || device_data.sr_type == SR::Type::FSR_4) && copy_vs && mvs_fixup_ps)
       {
          D3D11_TEXTURE2D_DESC mvs_desc = {};
          if (game_device_data.mvs_fixed_texture)
@@ -683,6 +686,26 @@ public:
       draw_data.vert_fov = 0.60894538;
       draw_data.frame_index = cb_luma_global_settings.FrameIndex;
       draw_data.time_delta = 1.0 / 60.0;
+      // Without auto exposure, FSR 4 refuses a dispatch that has no exposure texture (FFX_API_RETURN_ERROR_PARAMETER)
+      if (device_data.sr_type == SR::Type::FSR_4)
+      {
+         if (!device_data.sr_exposure)
+         {
+            const D3D11_TEXTURE2D_DESC exposure_desc = {
+               .Width = 1,
+               .Height = 1,
+               .MipLevels = 1,
+               .ArraySize = 1,
+               .Format = DXGI_FORMAT_R32_FLOAT,
+               .SampleDesc = {.Count = 1},
+               .Usage = D3D11_USAGE_IMMUTABLE,
+               .BindFlags = D3D11_BIND_SHADER_RESOURCE,
+            };
+            const D3D11_SUBRESOURCE_DATA exposure_data = {.pSysMem = &device_data.sr_exposure_texture_value, .SysMemPitch = sizeof(float)};
+            native_device->CreateTexture2D(&exposure_desc, &exposure_data, &device_data.sr_exposure);
+         }
+         draw_data.exposure = device_data.sr_exposure.get();
+      }
 
       const bool dlss_succeeded = sr_implementation->Draw(sr_instance_data, native_device_context, draw_data);
 
@@ -909,10 +932,10 @@ public:
             g_dlss_jitter_y = SR::HaltonSequence(phase, 3);
          }
       }
-      // DLSS render scale (for the next frame's draws, like the jitter): the scene renders in the top left render size, upscaled by DLSS/FSR
+      // DLSS render scale (for the next frame's draws, like the jitter): the scene renders in the top left render size, upscaled by DLSS/FSR/XeSS
       const float output_width = device_data.output_resolution.x;
       const float output_height = device_data.output_resolution.y;
-      const bool render_scale_active = sr_drawn && (sr_type == SR::Type::DLSS || sr_type == SR::Type::FSR) && g_render_scale_percent < 100 && output_width >= 1.f && output_height >= 1.f;
+      const bool render_scale_active = sr_drawn && (sr_type == SR::Type::DLSS || sr_type == SR::Type::FSR || sr_type == SR::Type::FSR_4 || sr_type == SR::Type::XeSS) && g_render_scale_percent < 100 && output_width >= 1.f && output_height >= 1.f;
       UINT render_width = output_width >= 1.f ? UINT(output_width + 0.5f) : 1u;
       UINT render_height = output_height >= 1.f ? UINT(output_height + 0.5f) : 1u;
       if (render_scale_active)
@@ -1051,15 +1074,15 @@ public:
 
       // Upscaling & Sharpening
       ImGui::SeparatorText("Upscaling & Sharpening");
-      // Render scale only applies with DLSS/FSR: the scene renders at this percentage of the output size, the upscaler takes it to the output size
-      const bool sr_available = device_data.sr_type == SR::Type::DLSS || device_data.sr_type == SR::Type::FSR;
+      // Render scale only applies with DLSS/FSR/XeSS: the scene renders at this percentage of the output size, the upscaler takes it to the output size
+      const bool sr_available = device_data.sr_type == SR::Type::DLSS || device_data.sr_type == SR::Type::FSR || device_data.sr_type == SR::Type::FSR_4 || device_data.sr_type == SR::Type::XeSS;
       if (!sr_available)
-         ImGui::TextDisabled("%s", "Off: select DLSS or FSR in Super Resolution (above).");
+         ImGui::TextDisabled("%s", "Off: select DLSS, FSR or XeSS in Super Resolution (above).");
       ImGui::BeginDisabled(!sr_available);
       if (ImGui::SliderInt("Render Scale (%)", &g_render_scale_percent, min_render_scale_percent, default_render_scale_percent, "%d%%", ImGuiSliderFlags_AlwaysClamp))
          reshade::set_config_value(runtime, NAME, "RenderScale", g_render_scale_percent);
-      tooltip("Renders the 3D scene at this percentage of your resolution, then DLSS or FSR upscales it. Post-processing, bloom and UI stay at full resolution. 100% is native (DLAA / FSR native AA), 67% is about Quality, 50% is about Performance.",
-         "Renders the scene at this percentage of the output size before DLSS/FSR upscaling. Post-processing, bloom and UI stay at full resolution. 100% is native (DLAA / FSR native AA), 67% about Quality, 50% about Performance. Below 100% adds a negative texture mip bias.");
+      tooltip("Renders the 3D scene at this percentage of your resolution, then DLSS, FSR or XeSS upscales it. Post-processing, bloom and UI stay at full resolution. 100% is native (DLAA / native AA), 67% is about Quality, 50% is about Performance.",
+         "Renders the scene at this percentage of the output size before DLSS/FSR/XeSS upscaling. Post-processing, bloom and UI stay at full resolution. 100% is native (DLAA / native AA), 67% about Quality, 50% about Performance. Below 100% adds a negative texture mip bias.");
       DrawResetButton(g_render_scale_percent, default_render_scale_percent, "RenderScale", runtime);
       ImGui::EndDisabled();
 
