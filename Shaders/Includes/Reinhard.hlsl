@@ -1,3 +1,6 @@
+#ifndef SRC_REINHARD_HLSL
+#define SRC_REINHARD_HLSL
+
 #include "Color.hlsl"
 
 // Erik Reinhard, Michael Stark, Peter Shirley, and James Ferwerda.
@@ -44,7 +47,9 @@ namespace Reinhard
   // "PeakIn" is the input that maps to "PeakOut" (FLT_MAX for an asymptotic peak), expected to be > "ShoulderStart".
   float3 ReinhardAdvanced(float3 Color, float3 ShoulderStart = MidGray, float3 PeakIn = FLT_MAX, float3 PeakOut = 1.0, float ShoulderStrength = 1.0)
   {
-    float3 RangeIn = PeakIn - ShoulderStart;
+    // Same result as "PeakIn - ShoulderStart" (FLT_MAX minus the shoulder rounds back to FLT_MAX),
+    // but FXC warns about constant folding that subtraction (X4122).
+    float3 RangeIn = PeakIn - ShoulderStart * (PeakIn != FLT_MAX);
     float3 RangeOut = PeakOut - ShoulderStart;
 
     float3 ColorBelowShoulderStart = min(Color, ShoulderStart);
@@ -206,3 +211,5 @@ float3 ReinhardTonemap(float3 color, float peak_nits, float diffuse_nits, Reinha
       return color_output;
     };
 }
+
+#endif // SRC_REINHARD_HLSL

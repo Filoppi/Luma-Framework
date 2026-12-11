@@ -215,7 +215,7 @@ float3 SimpleGamutClip(float3 Color, bool BT2020, bool ClampToSDRRange = false)
 	// Clip to black as the hue of an all negative color is invalid
 	else if (allAreNegative)
 	{
-		return 0.f;
+		Color = 0.f;
 	}
 	else
 	{
@@ -564,7 +564,7 @@ float3 SampleLUT(LUT_TEXTURE_TYPE lut, SamplerState samplerState, float3 color, 
     
     float3 lookup = saturate(color) * scale + bias;
     
-    return lut.Sample(samplerState, lookup).rgb;
+    return lut.SampleLevel(samplerState, lookup, 0).rgb;
 #else // !LUT_3D
     const float3 scale = chartMax / chartDim;
     const float3 bias = float3(0.5, 0.5, 0.0) / chartDim;
@@ -579,9 +579,9 @@ float3 SampleLUT(LUT_TEXTURE_TYPE lut, SamplerState samplerState, float3 color, 
     lookup.x = (lookup.x + sliceIdx) / chartDim.y;
     
     // lookup adjacent slices
-    float3 col0 = lut.Sample(samplerState, lookup.xy).rgb;
     lookup.x += 1.0 / chartDim.y; // Horizontal unwrapping
-    float3 col1 = lut.Sample(samplerState, lookup.xy).rgb;
+    float3 col0 = lut.SampleLevel(samplerState, lookup.xy, 0).rgb;
+    float3 col1 = lut.SampleLevel(samplerState, lookup.xy, 0).rgb;
 
     // linearly blend between slices
     return lerp(col0, col1, sliceFrac); // LUMA FT: changed to be a lerp (easier to read)
@@ -1792,7 +1792,7 @@ float4 Sample1DLUTWithExtrapolation(Texture2D<float4> lut, SamplerState linearSa
     if (singleChannelInput) // We assume "lutRedY", "lutGreenY" and "lutBlueY" are all equal, as they should in this case
     {
       float4 tempClampedSample;
-      tempClampedSample = lut.Sample(linearSampler, (float2(clampedColor.r, v.r) * uvScale) + uvOffset);
+      tempClampedSample = lut.SampleLevel(linearSampler, (float2(clampedColor.r, v.r) * uvScale) + uvOffset, 0);
       clampedSample.r = tempClampedSample[lutRedChannel];
       clampedSample.g = tempClampedSample[lutGreenChannel];
       clampedSample.b = tempClampedSample[lutBlueChannel];
@@ -1805,9 +1805,9 @@ float4 Sample1DLUTWithExtrapolation(Texture2D<float4> lut, SamplerState linearSa
       // Other games sample the same stripe for all color channels, but read a different channel for each output.
       // Yet other games sample a different stripe for each channel, and potentially also a different chanel for each output.
       // This code supports all variations.
-      clampedSample.r = lut.Sample(linearSampler, (float2(clampedColor.r, v.r) * uvScale) + uvOffset)[lutRedChannel];
-      clampedSample.g = lut.Sample(linearSampler, (float2(clampedColor.g, v.g) * uvScale) + uvOffset)[lutGreenChannel];
-      clampedSample.b = lut.Sample(linearSampler, (float2(clampedColor.b, v.b) * uvScale) + uvOffset)[lutBlueChannel];
+      clampedSample.r = lut.SampleLevel(linearSampler, (float2(clampedColor.r, v.r) * uvScale) + uvOffset, 0)[lutRedChannel];
+      clampedSample.g = lut.SampleLevel(linearSampler, (float2(clampedColor.g, v.g) * uvScale) + uvOffset, 0)[lutGreenChannel];
+      clampedSample.b = lut.SampleLevel(linearSampler, (float2(clampedColor.b, v.b) * uvScale) + uvOffset, 0)[lutBlueChannel];
       clampedSample.a = 1.0; // Default alpha to 1 (a neutral value), it's likely the calling code won't read it, as it'd make no sense in this case
     }
   }
@@ -1830,7 +1830,7 @@ float4 Sample1DLUTWithExtrapolation(Texture2D<float4> lut, SamplerState linearSa
     if (singleChannelInput)
     {
       float4 tempCenteredSample;
-      tempCenteredSample = lut.Sample(linearSampler, (float2(centeredColor.r, v.r) * uvScale) + uvOffset);
+      tempCenteredSample = lut.SampleLevel(linearSampler, (float2(centeredColor.r, v.r) * uvScale) + uvOffset, 0);
       centeredSample.r = tempCenteredSample[lutRedChannel];
       centeredSample.g = tempCenteredSample[lutGreenChannel];
       centeredSample.b = tempCenteredSample[lutBlueChannel];
@@ -1838,9 +1838,9 @@ float4 Sample1DLUTWithExtrapolation(Texture2D<float4> lut, SamplerState linearSa
     }
     else
     {
-      centeredSample.r = lut.Sample(linearSampler, (float2(centeredColor.r, v.r) * uvScale) + uvOffset)[lutRedChannel];
-      centeredSample.g = lut.Sample(linearSampler, (float2(centeredColor.g, v.g) * uvScale) + uvOffset)[lutGreenChannel];
-      centeredSample.b = lut.Sample(linearSampler, (float2(centeredColor.b, v.b) * uvScale) + uvOffset)[lutBlueChannel];
+      centeredSample.r = lut.SampleLevel(linearSampler, (float2(centeredColor.r, v.r) * uvScale) + uvOffset, 0)[lutRedChannel];
+      centeredSample.g = lut.SampleLevel(linearSampler, (float2(centeredColor.g, v.g) * uvScale) + uvOffset, 0)[lutGreenChannel];
+      centeredSample.b = lut.SampleLevel(linearSampler, (float2(centeredColor.b, v.b) * uvScale) + uvOffset, 0)[lutBlueChannel];
       centeredSample.a = 1.0;
     }
     const float3 distanceFromClampedToCentered = abs(clampedColor - centeredColor);
