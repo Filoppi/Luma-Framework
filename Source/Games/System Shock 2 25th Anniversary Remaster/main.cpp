@@ -799,6 +799,7 @@ public:
       default_user_settings.HDRReflections = user_settings.HDRReflections = 0.5f;                                   // Cube map reflections up to 2x
       default_luma_global_game_settings.HueCorrection = cb_luma_global_settings.GameSettings.HueCorrection = 0.75f; // Luma's suggested hue restoration sweet spot
       default_luma_global_game_settings.ChrominanceCorrection = cb_luma_global_settings.GameSettings.ChrominanceCorrection = 0.75f;
+      default_luma_global_game_settings.ShoulderStrength = cb_luma_global_settings.GameSettings.ShoulderStrength = 1.f;
       default_user_settings.EmissiveBrightness = user_settings.EmissiveBrightness = 1.f; // Vanilla
       default_user_settings.EmissiveHighlights = user_settings.EmissiveHighlights = 4.f; // Measured with a shader test: corridor lamp panels ~690 nits median, ~1300 at the 90th percentile (203 nits paper white, no correction)
       // Set from the sliders every frame ("UpdateAppliedHighlightBoosts()"), these are their values on the reference display (1060 nits peak, 203 nits paper white)
@@ -1269,6 +1270,7 @@ public:
       reshade::get_config_value(runtime, NAME, "EmissiveHighlights", user_settings.EmissiveHighlights);
       reshade::get_config_value(runtime, NAME, "HueCorrection", cb_luma_global_settings.GameSettings.HueCorrection);
       reshade::get_config_value(runtime, NAME, "ChrominanceCorrection", cb_luma_global_settings.GameSettings.ChrominanceCorrection);
+      reshade::get_config_value(runtime, NAME, "ShoulderStrength", cb_luma_global_settings.GameSettings.ShoulderStrength);
 #if DEVELOPMENT // Always on in release builds (no setting)
       reshade::get_config_value(runtime, NAME, "VideoDeband", cb_luma_global_settings.GameSettings.VideoDeband);
       reshade::get_config_value(runtime, NAME, "VideoBicubicChroma", cb_luma_global_settings.GameSettings.VideoBicubicChroma);
@@ -1419,6 +1421,12 @@ public:
       ImGui::EndDisabled();
 
       begin_section("Color", luma_tonemap && hdr, needs_hdr);
+      if (ImGui::SliderFloat("Shoulder Strength##ShoulderStrength", &settings.ShoulderStrength, 0.5f, 3.f, "%.2f"))
+         float_setting_changed(settings.ShoulderStrength, "ShoulderStrength");
+      tooltip("How gradually highlights roll off toward your display's peak brightness.\n"
+              "Lower: highlights reach peak brightness more gradually, a softer look. Higher: they stay brighter longer and compress harder near the peak.",
+         "The compression strength of the C-infinity max-channel rolloff (BT.2020, anchored at paper white) in the final HDR display map. The Luma Bloom input uses the same value.");
+      reset_button(settings.ShoulderStrength, defaults.ShoulderStrength, "ShoulderStrength");
       if (ImGui::SliderFloat("Hue Correction##HueCorrection", &settings.HueCorrection, 0.f, 1.f, settings.HueCorrection > 0.f ? "%.2f" : "Off"))
          float_setting_changed(settings.HueCorrection, "HueCorrection");
       tooltip("The original game shifted very bright colors towards other colors (an orange glow could turn yellow, for example).\n"

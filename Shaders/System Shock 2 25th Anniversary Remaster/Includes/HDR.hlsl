@@ -110,7 +110,7 @@ float3 FinalSceneToHDR(float3 gammaColor, float boostedShare)
 	if (!IsBypassed(SS2_BYPASS_HIGHLIGHT_ROLLOFF))
 	{
 		const float peak = LumaSettings.PeakWhiteNits / LumaSettings.GamePaperWhiteNits;
-		colorBT2020 = Tonemap::CInfinityRollOff::MaxChannel(colorBT2020, max(peak, 1.001), 1.0, 1.5); // Anchored at paper white (needs peak > anchor: a peak below paper white is a user misconfiguration)
+		colorBT2020 = Tonemap::CInfinityRollOff::MaxChannel(colorBT2020, max(peak, 1.001), 1.0, max(LumaSettings.GameSettings.ShoulderStrength, 0.01)); // Anchored at paper white (needs peak > anchor: a peak below paper white is a user misconfiguration)
 	}
 	colorBT2020 = max(colorBT2020, 0.0); // Hard BT.2020 cap (scaling by a positive factor can't leave the gamut, this only guards against float error)
 	linearColor = BT2020_To_BT709(colorBT2020);

@@ -16,7 +16,7 @@ float3 SS2BloomInput(float3 color)
 	if (LumaSettings.DisplayMode != 1) // With the SDR Tonemap option, its per channel rolloff ("SDRTonemap()" in HDR.hlsl, mirrored)
 		return LumaSettings.GameSettings.SDRTonemap > 0.0 ? Tonemap::CInfinityRollOff::Apply(color, (float3)1.0, (float3)0.8, 1.0) : min(color, 1.0);
 	const float peak = max(LumaSettings.PeakWhiteNits / LumaSettings.GamePaperWhiteNits, 1.001);
-	return Tonemap::CInfinityRollOff::MaxChannel(color, peak, 1.0, 1.5);
+	return Tonemap::CInfinityRollOff::MaxChannel(color, peak, 1.0, max(LumaSettings.GameSettings.ShoulderStrength, 0.01));
 }
 
 #define LUMA_BLOOM_THRESHOLD_FUNCTION(color) luma_bloom_threshold(SS2BloomInput(color))
