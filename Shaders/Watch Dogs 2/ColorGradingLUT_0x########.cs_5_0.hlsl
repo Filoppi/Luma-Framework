@@ -204,7 +204,7 @@ float3 FindLUTInputForOutput(float targetValue /*= MidGray*/, out float3 slope, 
   float prevOutput = average(prevOutput3); // The best we can do is the average on the grey diagonal here (luminance isn't particularly relevant)
 
   [loop]
-  for (int i = (flipDirection ? (LUT_SIZE - 2) : 1); flipDirection ? (i >= 0) : (i < LUT_SIZE); flipDirection ? --i : ++i)
+  for (int i = (flipDirection ? (LUT_SIZE - 2) : 1); flipDirection ? (i >= 0) : (i < LUT_SIZE); i += (flipDirection ? -1 : 1))
   {
     // Normalized position for texel i
     float input = (float)i / (float)(LUT_SIZE - 1);
@@ -254,7 +254,7 @@ float3 FindLUTInputForOutput(float targetValue /*= MidGray*/, out float3 slope, 
   // Alternatively we could return black, or white, or directly the target value but that'd be random, or expose a fallback value in the func params.
   slope = 1.0;
   offset = 0.0;
-  return SampleLUT(0.5);
+  return DecodeLUTInput(0.5);
 }
 
 // Linear in and sRGB gamma space out (though this is later sampled as sRGB/linear, which isn't good for SDR gamma space encoded LUTs, given the input would be log space)
@@ -299,8 +299,14 @@ void main(uint3 vThreadID : SV_DispatchThreadID)
   if (LumaSettings.DisplayMode == 1)
   {
 #if HIGH_QUALITY_LUT // Better formula, contiguous gradients
-    rawColor = (rawColor * midGreySlope) + midGreyOffset;
+    rawColor = (rawColor * midGreySlope) + midGreyOffset; // Continue the LUT beyond mid grey, with its slope there
     float3 colorRatio = rawColor != 0.0 ? (color / rawColor) : 1.0;
+    // TODO: the line is anchored on the raw input of the texel, with a slope and offset found on the grey diagonal, so it only starts exactly at "midGrayOut" on grey.
+    // Texels away from the diagonal (where the LUT mixed channels, e.g. hue and saturation changes) reach "midGrayOut" at a different raw input, so they step when switching to the line
+    // (a kink between neighbouring texels, softened by the LUT interpolation, but still there).
+    // Fix (per channel): anchor the line on the output instead, by inverting the grey diagonal on each channel of "color"
+    // (find the diagonal input that maps to that value, like "FindLUTInputForOutput()" but interpolating between diagonal texels), and evaluating the line there.
+    // At "midGrayOut" that gives exactly "midGrayIn", so every channel starts the line at mid grey.
     color = color >= midGrayOut ? rawColor : color;
 
 #if 0 // Expand colors below mid grey
@@ -334,7 +340,9 @@ void main(uint3 vThreadID : SV_DispatchThreadID)
 #endif // !_AC50585B
 
   float3 shadowRaise = saturate(1.0 - color) * ColorCorrectLift.xyz; // Raise shadow // Luma: added saturate for HDR safety
-#if 1
+#if defined(_AC50585B) && _AC50585B
+  color += shadowRaise; // Without any LUT, the result is a flat color made by the lift alone, which the emulation below would leave black
+#elif 1
   color = EmulateShadowOffset(color, shadowRaise); // TODO: try
 #else
   color += shadowRaise;
@@ -344,7 +352,7 @@ void main(uint3 vThreadID : SV_DispatchThreadID)
 #if 0 // Luma: fixed negative values support (below too, given that now the pow is abs*sign)
   color = max(0.0, color);
 #endif
-  color = pow(abs(color), max(9.99999997e-007, ColorCorrectGamma.xyz)) * sign(color); // Usually neutral (1)
+  color = pow(abs(color), 1.0 / max(9.99999997e-007, ColorCorrectGamma.xyz)) * sign(color); // Usually neutral (1)
 #if 1 // TODO: test
   color = EmulateShadowOffset(color, ColorCorrectOffset.xyz);
 #else

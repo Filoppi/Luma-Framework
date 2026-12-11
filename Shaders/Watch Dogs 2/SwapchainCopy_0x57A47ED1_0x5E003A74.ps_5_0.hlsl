@@ -1,6 +1,6 @@
 #include "../Includes/Common.hlsl"
 #include "../Includes/ColorGradingLUT.hlsl"
-#include "../Includes/DICE.hlsl"
+#include "../Includes/Reinhard.hlsl"
 
 cbuffer PostFxSimple : register(b0)
 {
@@ -39,13 +39,12 @@ void main(
   //o0.rgb = LinearToSRGB(o0.rgb);
 #endif
 
-  // Luma: display mapping. Do it here because it's the "final" shader before UI, afte AA etc
+  // Luma: display mapping. Do it here because it's the "final" shader before UI, after AA etc.
+  // Per channel in BT.2020, from mid gray (the tonemapper and the color grading LUT leave the highlights untonemapped beyond it).
   if (LumaSettings.DisplayMode == 1)
   {
-    const float paperWhite = LumaSettings.GamePaperWhiteNits / sRGB_WhiteLevelNits;
-    const float peakWhite = LumaSettings.PeakWhiteNits / sRGB_WhiteLevelNits;
-    DICESettings settings = DefaultDICESettings(DICE_TYPE_BY_LUMINANCE_PQ_CORRECT_CHANNELS_BEYOND_PEAK_WHITE);
-    o0.rgb = DICETonemap(o0.rgb * paperWhite, peakWhite, settings) / paperWhite;
+    const float peakWhite = LumaSettings.PeakWhiteNits / LumaSettings.GamePaperWhiteNits;
+    o0.rgb = BT2020_To_BT709(Reinhard::ReinhardAdvanced(BT709_To_BT2020(o0.rgb), MidGray, FLT_MAX, peakWhite));
   }
 
 #if UI_DRAW_TYPE == 2
