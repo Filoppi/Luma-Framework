@@ -571,16 +571,16 @@ float3 SampleLUT(LUT_TEXTURE_TYPE lut, SamplerState samplerState, float3 color, 
 
     float3 lookup = saturate(color) * scale + bias;
     
-    // convert input color into 2d color chart lookup address
-    float slice = lookup.z * chartDim.y;
+    // Z counts the horizontal blue slices. Y is the strip height, which can differ from the slice count.
+    float slice = lookup.z * chartDim.z;
     float sliceFrac = frac(slice);	
     float sliceIdx = slice - sliceFrac;
     
-    lookup.x = (lookup.x + sliceIdx) / chartDim.y;
+    lookup.x = (lookup.x + sliceIdx) / chartDim.z;
     
     // lookup adjacent slices
-    lookup.x += 1.0 / chartDim.y; // Horizontal unwrapping
     float3 col0 = lut.SampleLevel(samplerState, lookup.xy, 0).rgb;
+    lookup.x += 1.0 / chartDim.z; // Horizontal unwrapping
     float3 col1 = lut.SampleLevel(samplerState, lookup.xy, 0).rgb;
 
     // linearly blend between slices
