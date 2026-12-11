@@ -51,6 +51,7 @@
     <!-- Packaging defaults to off; enable via Project Properties -> Luma Properties -> Package after build. -->
     <LumaPackage>false</LumaPackage>
     <UseLumaNGX>true</UseLumaNGX>
+    <UseLumaFSR>true</UseLumaFSR>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Development-Debug|x64'" Label="Configuration">
