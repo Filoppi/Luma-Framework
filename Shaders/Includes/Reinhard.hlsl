@@ -25,37 +25,6 @@ namespace Reinhard
     return (y * peak) / (peak - abs(y));
   }
   
-  // Compresses the range from "ShoulderStart" to "In_Peak", onto "ShoulderStart" to "Out_Peak".
-  // If "In_Peak" is <= 0, it will then start compressing from "infinite".
-  // 
-  // This is useful to compress back an HDR display mapped image to SDR, or any other color that needs to left intact below a certain threshold, and has a peak value different from ~infinite.
-  // 
-  // Don't pre-offset inputs by the shoulder start.
-  // TODO: this can actually cause the output color to be greater if the in peak was low, so maybe prevent that? The one belows fix it.
-  float3 ReinhardRange(float3 Color, float ShoulderStart = MidGray, float In_Peak = -1.0, float Out_Peak = 1.0, bool ClampOutput = false)
-  {
-    const float3 compressableColor = Color - ShoulderStart;
-    const float compressableRange = In_Peak - ShoulderStart;
-    const float compressedRange = Out_Peak - ShoulderStart;
-
-    const float3 compressedColor = ReinhardSimple(compressableColor, compressedRange); // This will be between 0 and "compressedRange"
-    float3 restoreRangeCompressedColor = compressedColor;
-    // Restore the "lost" range from the peak
-    if (In_Peak > 0.0)
-    {
-      const float restoreRangeScale = ReinhardSimple(FLT16_MAX - ShoulderStart, compressedRange) / ReinhardSimple(compressableRange, compressedRange); // Use "FLT16_MAX" instead of "FLT_MAX" as that one gives issue, the difference is ~0 anyway
-      restoreRangeCompressedColor *= restoreRangeScale;
-    }
-
-    float3 possibleOutValue = ShoulderStart + restoreRangeCompressedColor; // This will be between "ShoulderStart" and "Out_Peak" (possibly going beyond it)
-    if (ClampOutput) // Optionally clamp as it could be beyond "Out_Peak" if the input was beyond "In_Peak"
-    {
-      possibleOutValue = min(possibleOutValue, Out_Peak);
-      Color = max(Color, 0.0);
-    }
-    return (Color <= ShoulderStart) ? Color : possibleOutValue;
-  }
-
   // Reinhard highlight compression that is identity up to ShoulderStart, then smoothly compresses toward PeakOut (never exceeding it).
   // Continuous at ShoulderStart.
   // 

@@ -87,5 +87,5 @@ void main(
   o0.xyz = r0.www * r0.xyz;
   
   // Luma:
-  //o0.rgb = Reinhard::ReinhardRange(o0.rgb, 0.5, -1.0, 1.0, false);
+  //o0.rgb = Reinhard::ReinhardAdvanced(o0.rgb, 0.5, FLT_MAX, 1.0);
 }

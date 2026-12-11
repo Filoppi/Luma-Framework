@@ -117,7 +117,7 @@ void main(
   {
     // Don't tonemap below 0.5 in SDR (as opposed to "MidGray", even if 0.5 is meaningless in linear), to preserve an identical look on shadow as vanilla (saturated), and to avoid desaturation on highlights (the game was raw clippied)
     float shoulderStart = 0.5;
-    o0.rgb = Reinhard::ReinhardRange(o0.rgb, shoulderStart, -1.0, peakWhite / paperWhite, false);
+    o0.rgb = Reinhard::ReinhardAdvanced(o0.rgb, shoulderStart, FLT_MAX, peakWhite / paperWhite);
   }
 #endif
 

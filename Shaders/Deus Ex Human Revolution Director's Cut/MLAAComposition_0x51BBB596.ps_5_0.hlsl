@@ -312,11 +312,11 @@ float4 main(float4 gl_FragCoord : SV_Position) : SV_Target0
     {
       if (tonemapPerChannel)
       {
-        outColor.rgb = Reinhard::ReinhardRange(outColor.rgb, MidGray, -1.0, peakWhite / paperWhite, false);
+        outColor.rgb = Reinhard::ReinhardAdvanced(outColor.rgb, MidGray, FLT_MAX, peakWhite / paperWhite);
       }
       else
       {
-        outColor.rgb = RestoreLuminance(outColor.rgb, Reinhard::ReinhardRange(GetLuminance(outColor.rgb), MidGray, -1.0, peakWhite / paperWhite, false).x, true);
+        outColor.rgb = RestoreLuminance(outColor.rgb, Reinhard::ReinhardAdvanced(GetLuminance(outColor.rgb), MidGray, FLT_MAX, peakWhite / paperWhite).x, true);
         outColor.rgb = CorrectOutOfRangeColor(outColor.rgb, true, true, 0.5, peakWhite / paperWhite);
       }
     }

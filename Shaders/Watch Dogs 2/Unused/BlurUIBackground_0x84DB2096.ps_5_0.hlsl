@@ -42,7 +42,7 @@ void main(
     // We do it by luminance otherwise hues behind the UI would shift too much
     if (LumaSettings.DisplayMode == 1)
     {
-      sceneColor.rgb = RestoreLuminance(sceneColor.rgb, Reinhard::ReinhardRange(GetLuminance(sceneColor.rgb), MidGray, -1.0, 1.0, false).x, true);
+      sceneColor.rgb = RestoreLuminance(sceneColor.rgb, Reinhard::ReinhardAdvanced(GetLuminance(sceneColor.rgb), MidGray, FLT_MAX, 1.0).x, true);
     }
     blurredColor += sceneColor.rgba * coeffs[i].x;
     i++;

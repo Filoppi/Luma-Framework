@@ -28,7 +28,7 @@ void main(
     const float paperWhite = LumaSettings.UIPaperWhiteNits / sRGB_WhiteLevelNits;
     const float peakWhite = LumaSettings.PeakWhiteNits / sRGB_WhiteLevelNits;
     o0.xyz = gamma_to_linear(o0.xyz, GCT_MIRROR);
-    o0.xyz = Reinhard::ReinhardRange(o0.xyz, MidGray, -1.0, peakWhite / paperWhite, false);
+    o0.xyz = Reinhard::ReinhardAdvanced(o0.xyz, MidGray, FLT_MAX, peakWhite / paperWhite);
     o0.xyz = linear_to_gamma(o0.xyz, GCT_MIRROR);
 
     o0.xyz = lerp(prevOutColor, o0.xyz, sqrt(o0.a)); // We risk tonemapping the scene again if we don't do this

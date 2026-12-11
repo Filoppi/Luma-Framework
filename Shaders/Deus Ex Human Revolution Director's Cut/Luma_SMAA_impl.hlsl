@@ -148,11 +148,11 @@ float4 smaa_neighborhood_blending_ps(float4 position : SV_Position, float2 texco
         {
             if (tonemapPerChannel)
             {
-                color.rgb = Reinhard::ReinhardRange(color.rgb, MidGray, -1.0, peakWhite / paperWhite, false);
+                color.rgb = Reinhard::ReinhardAdvanced(color.rgb, MidGray, FLT_MAX, peakWhite / paperWhite);
             }
             else
             {
-                color.rgb = RestoreLuminance(color.rgb, Reinhard::ReinhardRange(GetLuminance(color.rgb), MidGray, -1.0, peakWhite / paperWhite, false).x, true);
+                color.rgb = RestoreLuminance(color.rgb, Reinhard::ReinhardAdvanced(GetLuminance(color.rgb), MidGray, FLT_MAX, peakWhite / paperWhite).x, true);
                 color.rgb = CorrectOutOfRangeColor(color.rgb, true, true, 0.5, 0.5, peakWhite / paperWhite);
             }
         }

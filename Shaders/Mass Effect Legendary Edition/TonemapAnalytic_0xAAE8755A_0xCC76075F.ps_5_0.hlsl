@@ -16,7 +16,7 @@
 // clang-format off
 #include "Includes/Common.hlsl"
 #include "../Includes/Color.hlsl"
-#include "../Includes/Reinhard.hlsl" // ReinhardRange for HDRBridge's grade proxy, which family 02 never calls.
+#include "../Includes/Reinhard.hlsl" // ReinhardAdvanced for HDRBridge's grade proxy, which family 02 never calls.
 #include "Includes/Tonemap_MELE_HDRConfig.hlsli"   // HDR reconstruction constants.
 #include "Includes/Tonemap_MELE_ExpExtended.hlsli" // Continued scene curve and its validated work input.
 #include "Includes/Tonemap_MELE_HDRBridge.hlsli"   // Native-colour projection; needs Reinhard above.

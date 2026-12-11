@@ -126,10 +126,10 @@ void main(
   else // Luma SDR
   {
 #if 1
-    o0.xyz = RestoreLuminance(o0.xyz, Reinhard::ReinhardRange(GetLuminance(o0.xyz), MidGray, -1.0, peakWhite / paperWhite, false).x, true);
+    o0.xyz = RestoreLuminance(o0.xyz, Reinhard::ReinhardAdvanced(GetLuminance(o0.xyz), MidGray, FLT_MAX, peakWhite / paperWhite).x, true);
     o0.xyz = CorrectOutOfRangeColor(o0.xyz, true, true, 0.5, peakWhite / paperWhite); // TM by luminance generates out of gamut colors, and they were also already in the scene from grading
 #else
-    o0.xyz = Reinhard::ReinhardRange(o0.xyz, MidGray, -1.0, peakWhite / paperWhite, false);
+    o0.xyz = Reinhard::ReinhardAdvanced(o0.xyz, MidGray, FLT_MAX, peakWhite / paperWhite);
 #endif
   }
 

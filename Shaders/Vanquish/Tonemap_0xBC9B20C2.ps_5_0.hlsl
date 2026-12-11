@@ -219,10 +219,10 @@ void main(
   else if (LumaSettings.DisplayMode == 1)
   {
 #if 0
-    postProcessedColor.rgb = RestoreLuminance(postProcessedColor.rgb, Reinhard::ReinhardRange(GetLuminance(postProcessedColor.rgb), MidGray, -1.0, peakWhite / paperWhite, false).x, true);
+    postProcessedColor.rgb = RestoreLuminance(postProcessedColor.rgb, Reinhard::ReinhardAdvanced(GetLuminance(postProcessedColor.rgb), MidGray, FLT_MAX, peakWhite / paperWhite).x, true);
     postProcessedColor.rgb = CorrectOutOfRangeColor(postProcessedColor.rgb, true, true, 0.5, peakWhite / paperWhite); // TM by luminance generates out of gamut colors, and some were already in the scene anyway
 #else
-    postProcessedColor.rgb = Reinhard::ReinhardRange(postProcessedColor.rgb, MidGray, -1.0, peakWhite / paperWhite, false);
+    postProcessedColor.rgb = Reinhard::ReinhardAdvanced(postProcessedColor.rgb, MidGray, FLT_MAX, peakWhite / paperWhite);
 #endif
   }
   

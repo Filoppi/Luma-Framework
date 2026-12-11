@@ -226,10 +226,10 @@ bool DrawDebugTexture(float3 pos, inout float4 outColor, float gamePaperWhite, f
 		{
     		const float peakWhite = LumaSettings.PeakWhiteNits / sRGB_WhiteLevelNits;
 #if 1 // No hue shifts, better analysis
-    		color.rgb = RestoreLuminance(color.rgb, Reinhard::ReinhardRange(GetLuminance(color.rgb), MidGray, -1.0, peakWhite / gamePaperWhite).x, true);
+    		color.rgb = RestoreLuminance(color.rgb, Reinhard::ReinhardAdvanced(GetLuminance(color.rgb), MidGray, FLT_MAX, peakWhite / gamePaperWhite).x, true);
     		color.rgb = CorrectOutOfRangeColor(color.rgb, true, true, 0.5, peakWhite / gamePaperWhite);
 #else
-  			color.rgb = Reinhard::ReinhardRange(color.rgb, MidGray, -1.0, peakWhite / gamePaperWhite);
+  			color.rgb = Reinhard::ReinhardAdvanced(color.rgb, MidGray, FLT_MAX, peakWhite / gamePaperWhite);
 #endif
 		}
 		if (validTexel || !backgroundPassthrough)
@@ -592,7 +592,7 @@ float4 main(float4 pos : SV_Position) : SV_Target0
 				color.rgb = saturate(color.rgb);
 #else // Tonemap instead of raw clipping if the game didn't natively implement our split view mode in the tonemapper
     			const float peakWhite = LumaSettings.PeakWhiteNits / sRGB_WhiteLevelNits;
-  				color.rgb = Reinhard::ReinhardRange(color.rgb, MidGray, peakWhite, 1.0, true); // Acknowledge the previous peak tonemapping to better compress from the HDR display to the SDR range
+  				color.rgb = Reinhard::ReinhardAdvanced(max(color.rgb, 0.0), MidGray, peakWhite, 1.0); // Acknowledge the previous peak tonemapping to better compress from the HDR display to the SDR range
 #endif
 				color.rgb = gamma_to_linear(round(linear_to_gamma(color.rgb) * 255.0) / 255.0); // Quantize to 8 bit
 			}

@@ -26,7 +26,7 @@
 // clang-format off
 #include "Includes/Common.hlsl"      // Defines game settings; keep first.
 #include "../Includes/Color.hlsl"    // Transfer and color helpers.
-#include "../Includes/Reinhard.hlsl" // ReinhardRange, used by the grade proxy.
+#include "../Includes/Reinhard.hlsl" // ReinhardAdvanced, used by the grade proxy.
 #include "Includes/Tonemap_MELE_HDRConfig.hlsli"   // HDR reconstruction constants.
 #include "Includes/Tonemap_MELE_HDRBridge.hlsli"   // Max-channel grade proxy; needs Reinhard above.
 #include "../Includes/CInfinityRolloff.hlsl" // Display-peak rolloff, for the shared output tail.

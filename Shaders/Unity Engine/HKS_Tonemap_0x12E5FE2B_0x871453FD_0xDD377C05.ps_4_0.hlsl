@@ -242,7 +242,7 @@ void main(
     
     // Boost saturation
     float highlightsSaturationIntensity = 0.25; // Anything more is deep fried.
-    float luminanceTonemap = saturate(Reinhard::ReinhardRange(GetLuminance(gradedSceneColorLinear), MidGray, -1.0, 1.0, false).x);
+    float luminanceTonemap = saturate(Reinhard::ReinhardAdvanced(GetLuminance(gradedSceneColorLinear), MidGray, FLT_MAX, 1.0).x);
     fakeHDRColor = Oklab::linear_srgb_to_oklab(fakeHDRColor);
     fakeHDRColor.yz *= lerp(1.0, max(pow(luminanceTonemap, 1.0 / DefaultGamma) + 0.5, 1.0), highlightsSaturationIntensity); // Arbitrary formula
 	  fakeHDRColor = Oklab::oklab_to_linear_srgb(fakeHDRColor);
@@ -276,8 +276,8 @@ void main(
   else
   {
     float shoulderStart = LumaData.CustomData1 ? 0.75 : MidGray; // On lava mid grey looks great, in other places 0.75 or so might do.
-    float3 gradedSceneColorLinearLuminanceTM = RestoreLuminance(gradedSceneColorLinear, Reinhard::ReinhardRange(GetLuminance(gradedSceneColorLinear), shoulderStart, -1.0, peakWhite / paperWhite, false).x, true);
-    float3 gradedSceneColorLinearChannelTM = Reinhard::ReinhardRange(gradedSceneColorLinear, shoulderStart, -1.0, peakWhite / paperWhite, false);
+    float3 gradedSceneColorLinearLuminanceTM = RestoreLuminance(gradedSceneColorLinear, Reinhard::ReinhardAdvanced(GetLuminance(gradedSceneColorLinear), shoulderStart, FLT_MAX, peakWhite / paperWhite).x, true);
+    float3 gradedSceneColorLinearChannelTM = Reinhard::ReinhardAdvanced(gradedSceneColorLinear, shoulderStart, FLT_MAX, peakWhite / paperWhite);
 #if 0 // Test: SDR clip
     gradedSceneColorLinear = saturate(gradedSceneColorLinear);
 #elif 1 // Most accurate to Vanilla, however also inherits some of its defects, but the art is made for it, at least when we are constraned to the SDR range

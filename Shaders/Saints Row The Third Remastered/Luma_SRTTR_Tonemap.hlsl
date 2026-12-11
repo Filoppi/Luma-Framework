@@ -151,7 +151,7 @@ bool SRTTR_TryBuildWorkingLuminance(float3 curveInput, float3 nativeCode, float3
    if (m > SRTTR_HDR_BRIDGE_SHOULDER)
    {
       // Identity below the shoulder, C1, asymptotic to 1
-      q = Reinhard::ReinhardRange(m.xxx, SRTTR_HDR_BRIDGE_SHOULDER).x / m;
+      q = Reinhard::ReinhardAdvanced(m.xxx, SRTTR_HDR_BRIDGE_SHOULDER).x / m;
    }
    const float3 proxyLinear = workLinear * q;
    if (q <= 0.0 || q > 1.0 || !all(proxyLinear <= 1.0 + SRTTR_HDR_PROXY_EPS))

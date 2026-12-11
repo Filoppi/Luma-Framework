@@ -223,11 +223,11 @@ void main(
     {
       if (tonemapPerChannel)
       {
-        o0.rgb = Reinhard::ReinhardRange(o0.rgb, MidGray, -1.0, peakWhite / paperWhite, false);
+        o0.rgb = Reinhard::ReinhardAdvanced(o0.rgb, MidGray, FLT_MAX, peakWhite / paperWhite);
       }
       else
       {
-        o0.rgb = RestoreLuminance(o0.rgb, Reinhard::ReinhardRange(GetLuminance(o0.rgb), MidGray, -1.0, peakWhite / paperWhite, false).x, true);
+        o0.rgb = RestoreLuminance(o0.rgb, Reinhard::ReinhardAdvanced(GetLuminance(o0.rgb), MidGray, FLT_MAX, peakWhite / paperWhite).x, true);
         o0.rgb = CorrectOutOfRangeColor(o0.rgb, true, true, 0.5, peakWhite / paperWhite); // TM by luminance generates out of gamut colors (beyond 1), so recompress them
       }
     }

@@ -692,11 +692,11 @@ void main(
       float shoulderStart = 0.667; // Set it higher than "MidGray", otherwise it compresses too much.
       if (tonemapPerChannel)
       {
-        composedColor = Reinhard::ReinhardRange(composedColor, shoulderStart, -1.0, peakWhite / paperWhite, false);
+        composedColor = Reinhard::ReinhardAdvanced(composedColor, shoulderStart, FLT_MAX, peakWhite / paperWhite);
       }
       else
       {
-        composedColor = RestoreLuminance(composedColor, Reinhard::ReinhardRange(GetLuminance(composedColor), shoulderStart, -1.0, peakWhite / paperWhite, false).x, true);
+        composedColor = RestoreLuminance(composedColor, Reinhard::ReinhardAdvanced(GetLuminance(composedColor), shoulderStart, FLT_MAX, peakWhite / paperWhite).x, true);
         composedColor = CorrectOutOfRangeColor(composedColor, true, true, 0.5, peakWhite / paperWhite);
       }
     }

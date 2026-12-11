@@ -99,7 +99,7 @@ void main(
 
 #if ENABLE_LUMA // Luma: pre-tonemap bloom and emissive outputs for consistency with SDR
   // Tonemap from ~2.0 to 1.0, starting from ~0.5. In gamma space because whatever. This should only really affect highlights.
-  o0.xyz = Reinhard::ReinhardRange(o0.xyz, 0.333, 2.0, 1.0);
+  o0.xyz = Reinhard::ReinhardAdvanced(o0.xyz, 0.333, 2.0, 1.0);
   // Emissive was usually small already, and looks ugly when too bright, so compress it more.
   o1.xyz = Reinhard::ReinhardSimple(o1.xyz, 0.75); // This cannot be beyond >=1 or it will break in the emissige generation dithering blue noise code
 #else // TODO: bloom seems stronger even if we set "ENABLE_LUMA" to false? Maybe we need to clamp it in more places?

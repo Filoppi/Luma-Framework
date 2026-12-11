@@ -71,7 +71,7 @@ float3 VanillaUncharted2WithBloom(float3 color, float3 bloom)
 float ComputeReinhardSmoothClampScale(float3 untonemapped, float rolloff_start = 0.375f, float output_max = 1.f, float white_clip = 100.f)
 {
    float peak = max(untonemapped.r, max(untonemapped.g, untonemapped.b));
-   float mapped_peak = Reinhard::ReinhardRange(peak, rolloff_start, white_clip, output_max, true).x;
+   float mapped_peak = Reinhard::ReinhardAdvanced(max(peak, 0.0), rolloff_start, white_clip, output_max).x;
    return safeDivision(mapped_peak, peak, 1);
 }
 

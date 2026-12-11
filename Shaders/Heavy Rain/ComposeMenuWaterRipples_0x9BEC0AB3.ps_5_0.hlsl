@@ -37,10 +37,10 @@ void main(
 #if 1 // Just darken the pause background, it looks much better in SDR or HDR, no need for tonemapping
   r2.xyz *= 0.5;
 #else
-  if (LumaSettings.DisplayMode == 1) // TODO: skip in SDR as it'd end up compress some range even when not needed, even if that's not intentional ("Reinhard::ReinhardRange()" needs fixing?)
+  if (LumaSettings.DisplayMode == 1) // Skip in SDR, where the peak matches the output range and this would only clip
   {
     r2.xyz = gamma_to_linear(r2.xyz, GCT_MIRROR);
-    r2.xyz = RestoreLuminance(r2.xyz, Reinhard::ReinhardRange(max(GetLuminance(r2.xyz), 0.0), MidGray, LumaSettings.PeakWhiteNits / sRGB_WhiteLevelNits, 1.0).x); // Tonemap by luminance to avoid ugly hue shifts
+    r2.xyz = RestoreLuminance(r2.xyz, Reinhard::ReinhardAdvanced(max(GetLuminance(r2.xyz), 0.0), MidGray, LumaSettings.PeakWhiteNits / sRGB_WhiteLevelNits, 1.0).x); // Tonemap by luminance to avoid ugly hue shifts
     r2.xyz = linear_to_gamma(r2.xyz, GCT_MIRROR);
   }
 #endif
