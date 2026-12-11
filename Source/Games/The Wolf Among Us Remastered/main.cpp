@@ -433,12 +433,14 @@ public:
       settings_data.hdr = true;
       settings_data.inverted_depth = false;
       settings_data.mvs_jittered = false;
-      settings_data.auto_exposure = true;
+      settings_data.auto_exposure = device_data.sr_type == SR::Type::DLSS; // FSR's auto exposure dimmed its output by ~13% (measured); the game has no exposure, so FSR uses exposure 1
       // MVs in UV space, so they are scaled to pixels (negative like Just Cause 3, unless the dev toggles flip them)
       settings_data.mvs_x_scale = g_dlss_mv_flip_x ? float(output_desc.Width) : -float(output_desc.Width);
       settings_data.mvs_y_scale = g_dlss_mv_flip_y ? float(output_desc.Height) : -float(output_desc.Height);
       settings_data.render_preset = dlss_render_preset;
       sr_implementation->UpdateSettings(sr_instance_data, native_device_context, settings_data);
+
+      ID3D11Resource* const motion_vectors = mvs_resource.get();
 
       DrawStateStack<DrawStateStackType::FullGraphics> draw_state_stack;
       DrawStateStack<DrawStateStackType::Compute> compute_state_stack;
@@ -450,7 +452,7 @@ public:
       SR::SuperResolutionImpl::DrawData draw_data;
       draw_data.source_color = game_device_data.dlss_resolved_texture.get();
       draw_data.output_color = game_device_data.dlss_output_texture.get();
-      draw_data.motion_vectors = mvs_resource.get();
+      draw_data.motion_vectors = motion_vectors;
       draw_data.depth_buffer = depth_resource.get();
       draw_data.pre_exposure = 0.f;
       draw_data.jitter_x = g_dlss_jitter_x;
