@@ -35,6 +35,9 @@
 // To compile in different modes (e.g. "DEVELOPMENT", "TEST" etc see "global_defines.h").
 // Gives "OnDrawOrDispatch()" the original draw in all builds (by default only DEVELOPMENT ones get it): the HDR10 output redirects the game's swapchain draws through it
 #define ENABLE_POST_DRAW_DISPATCH_CALLBACK 1
+// Luma bloom (see "DrawBloom()", which needs "Luma_Bloom_impl.hlsl" in the mod's shaders folder) and AMD RCAS sharpening
+#define ENABLE_BLOOM 1
+#define ENABLE_RCAS 1
 
 #include "..\..\Core\core.hpp"
 #include <mutex>
@@ -51,6 +54,10 @@ struct TemplateGameDeviceData final : public GameDeviceData
    ComPtr<ID3D11Texture2D> hdr10_scene_texture;
    ComPtr<ID3D11RenderTargetView> hdr10_scene_rtv;
    ComPtr<ID3D11ShaderResourceView> hdr10_scene_srv;
+
+   // RCAS's SRV-bindable copy of the scene (the AA output), recreated on a size or format change
+   ComPtr<ID3D11Texture2D> rcas_source_texture;
+   ComPtr<ID3D11ShaderResourceView> rcas_source_srv;
 };
 
 // HDR10 output: the float scene, read by the display composition (its HLSL hardcodes t64, see "Luma_TWAU_DisplayComposition.hlsl").
@@ -59,6 +66,13 @@ constexpr UINT hdr10_scene_slot = 64;
 // HDR output is always HDR10 (PQ BT.2020, 10 bit). The swapchain gets it when a display is in HDR at device creation ("OnInitDevice()"): with Windows
 // HDR off, a PQ swapchain would show a washed out picture, so SDR keeps a 16 bit float (scRGB) one, which Windows shows as SDR.
 bool g_output_hdr10_active = false; // What the swapchain was created with
+
+// RCAS sharpening strength applied after the game's anti-aliasing (0 = off), see "OnDrawOrDispatchTWAU()"
+float g_rcas_sharpness = 0.f;
+constexpr float default_rcas_sharpness = 0.f;
+// Luma bloom's mip chain (see "DrawBloom()")
+constexpr int g_bloom_nmips = 4;
+constexpr float g_bloom_sigmas[g_bloom_nmips] = { 2.f, 2.f, 2.f, 2.f };
 
 // Whether one of the adapter's displays is in HDR (Windows HDR on). Multi monitor: any display of the game's GPU counts.
 bool IsAdapterOutputInHDR(ID3D11Device* native_device)
@@ -129,6 +143,9 @@ public:
       // Set "device_data.cb_luma_global_settings_dirty" to true if you changed values and need a re-upload to the GPU before OnPresent() (i.e. during OnDrawOrDispatch()).
       default_luma_global_game_settings.HighlightsRolloffStrength = cb_luma_global_settings.GameSettings.HighlightsRolloffStrength = 1.5f;
       default_luma_global_game_settings.HighlightsRolloffMode = cb_luma_global_settings.GameSettings.HighlightsRolloffMode = 0;
+      default_luma_global_game_settings.BloomType = cb_luma_global_settings.GameSettings.BloomType = 0;
+      default_luma_global_game_settings.BloomMatchVanilla = cb_luma_global_settings.GameSettings.BloomMatchVanilla = 1;
+      default_luma_global_game_settings.LumaBloomIntensity = cb_luma_global_settings.GameSettings.LumaBloomIntensity = 1.f;
 
       // The display composition: Luma's (included unchanged) plus the HDR10 encoding ("Luma_TWAU_DisplayComposition.hlsl")
       // Its HDR10 variant (PQ, reading the mod's float scene) is swapped in once the swapchain is known to be HDR10 (see "OnDrawOrDispatch()"):
@@ -295,7 +312,95 @@ public:
          device_data.has_drawn_main_post_processing = true;
       }
 
-      return DrawOrDispatchOverrideType::None; // Don't cancel the original draw call
+      // Luma bloom: the game's bloom pass is drawn here with the Luma bloom of its scene (see "DrawBloom()"), bound at t8 only for that draw
+      static uint32_t pixel_shader_hash_bloom = Shader::Hash_StrToNum("377DA97D");
+      if (cb_luma_global_settings.GameSettings.BloomType == 1 && original_draw_dispatch_func && original_shader_hashes.Contains(pixel_shader_hash_bloom, reshade::api::shader_stage::pixel))
+      {
+         ComPtr<ID3D11ShaderResourceView> srv_scene;
+         native_device_context->PSGetShaderResources(0, 1, srv_scene.put());
+         if (srv_scene)
+         {
+            ComPtr<ID3D11ShaderResourceView> srv_bloom;
+            DrawBloom(native_device, native_device_context, device_data, srv_scene.get(), g_bloom_nmips, g_bloom_sigmas, srv_bloom.put());
+
+            ID3D11ShaderResourceView* const bloom_srv = srv_bloom.get();
+            native_device_context->PSSetShaderResources(8, 1, &bloom_srv);
+            (*original_draw_dispatch_func)();
+            ID3D11ShaderResourceView* const null_srv = nullptr;
+            native_device_context->PSSetShaderResources(8, 1, &null_srv);
+            return DrawOrDispatchOverrideType::Replaced;
+         }
+      }
+
+      // RCAS after the game's AA resolve, which writes RTV0 (the scene) and RTV1 (history). Only RTV0 gets sharpened, from a copy of it.
+      static uint32_t pixel_shader_hash_aa_resolve = Shader::Hash_StrToNum("32DF26B3");
+      DrawOrDispatchOverrideType result = DrawOrDispatchOverrideType::None;
+      if (g_rcas_sharpness > 0.f && original_draw_dispatch_func && original_shader_hashes.Contains(pixel_shader_hash_aa_resolve, reshade::api::shader_stage::pixel) && PrepareRCAS(native_device, device_data))
+      {
+         ID3D11RenderTargetView* rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+         ID3D11DepthStencilView* dsv = nullptr;
+         native_device_context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, &dsv);
+
+         ComPtr<ID3D11Texture2D> scene_texture;
+         if (rtvs[0])
+         {
+            ComPtr<ID3D11Resource> scene_resource;
+            rtvs[0]->GetResource(scene_resource.put());
+            if (scene_resource)
+               scene_resource->QueryInterface(IID_PPV_ARGS(scene_texture.put()));
+         }
+         D3D11_TEXTURE2D_DESC scene_desc = {};
+         if (scene_texture)
+            scene_texture->GetDesc(&scene_desc);
+
+         // Only single sampled scenes (the resolve's target is)
+         if (scene_texture && scene_desc.SampleDesc.Count == 1)
+         {
+            (*original_draw_dispatch_func)();
+            result = DrawOrDispatchOverrideType::Replaced;
+
+            bool recreate = !game_device_data.rcas_source_texture || !game_device_data.rcas_source_srv;
+            if (!recreate)
+            {
+               D3D11_TEXTURE2D_DESC copy_desc = {};
+               game_device_data.rcas_source_texture->GetDesc(&copy_desc);
+               recreate = copy_desc.Width != scene_desc.Width || copy_desc.Height != scene_desc.Height || copy_desc.Format != scene_desc.Format;
+            }
+            if (recreate)
+            {
+               game_device_data.rcas_source_srv.reset();
+               game_device_data.rcas_source_texture.reset();
+               D3D11_TEXTURE2D_DESC copy_desc = scene_desc;
+               copy_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+               copy_desc.MiscFlags = 0;
+               copy_desc.CPUAccessFlags = 0;
+               copy_desc.Usage = D3D11_USAGE_DEFAULT;
+               if (FAILED(native_device->CreateTexture2D(&copy_desc, nullptr, game_device_data.rcas_source_texture.put())) || FAILED(native_device->CreateShaderResourceView(game_device_data.rcas_source_texture.get(), nullptr, game_device_data.rcas_source_srv.put())))
+               {
+                  game_device_data.rcas_source_srv.reset();
+                  game_device_data.rcas_source_texture.reset();
+               }
+            }
+
+            if (game_device_data.rcas_source_srv)
+            {
+               native_device_context->CopyResource(game_device_data.rcas_source_texture.get(), scene_texture.get());
+               DrawRCAS(native_device_context, device_data, game_device_data.rcas_source_srv.get(), rtvs[0], g_rcas_sharpness);
+            }
+            // Back to the game's render targets (DrawRCAS restores its own state)
+            native_device_context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, dsv);
+         }
+
+         for (ID3D11RenderTargetView* rtv : rtvs)
+         {
+            if (rtv)
+               rtv->Release();
+         }
+         if (dsv)
+            dsv->Release();
+      }
+
+      return result; // Don't cancel the original draw call unless it was replaced above
    }
    void OnPresent(ID3D11Device* native_device, DeviceData& device_data) override
    {
@@ -322,6 +427,11 @@ public:
       reshade::get_config_value(runtime, NAME, "HighlightsRolloffStrength", cb_luma_global_settings.GameSettings.HighlightsRolloffStrength);
       reshade::get_config_value(runtime, NAME, "HighlightsRolloffMode", cb_luma_global_settings.GameSettings.HighlightsRolloffMode);
       if (cb_luma_global_settings.GameSettings.HighlightsRolloffMode > 1) cb_luma_global_settings.GameSettings.HighlightsRolloffMode = 1;
+      reshade::get_config_value(runtime, NAME, "BloomType", cb_luma_global_settings.GameSettings.BloomType);
+      if (cb_luma_global_settings.GameSettings.BloomType > 1) cb_luma_global_settings.GameSettings.BloomType = 1;
+      reshade::get_config_value(runtime, NAME, "BloomMatchVanilla", cb_luma_global_settings.GameSettings.BloomMatchVanilla);
+      reshade::get_config_value(runtime, NAME, "LumaBloomIntensity", cb_luma_global_settings.GameSettings.LumaBloomIntensity);
+      reshade::get_config_value(runtime, NAME, "RCASSharpness", g_rcas_sharpness);
    }
 
    void DrawImGuiSettings(DeviceData& device_data) override
@@ -345,6 +455,38 @@ public:
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
          ImGui::SetTooltip("Max Channel keeps colors' hue and saturation. Per Channel lets very bright colors shift toward yellow/white like the original game's clipping.");
       DrawResetButton(cb_luma_global_settings.GameSettings.HighlightsRolloffMode, default_luma_global_game_settings.HighlightsRolloffMode, "HighlightsRolloffMode", runtime);
+
+      const char* bloom_type_items[] = { "Game", "Luma" };
+      int bloom_type = static_cast<int>(cb_luma_global_settings.GameSettings.BloomType);
+      if (ImGui::Combo("Bloom", &bloom_type, bloom_type_items, IM_ARRAYSIZE(bloom_type_items)))
+      {
+         cb_luma_global_settings.GameSettings.BloomType = static_cast<uint32_t>(bloom_type);
+         reshade::set_config_value(runtime, NAME, "BloomType", cb_luma_global_settings.GameSettings.BloomType);
+      }
+      DrawResetButton(cb_luma_global_settings.GameSettings.BloomType, default_luma_global_game_settings.BloomType, "BloomType", runtime);
+
+      bool bloom_match_vanilla = cb_luma_global_settings.GameSettings.BloomMatchVanilla != 0;
+      if (ImGui::Checkbox("Bloom: Match Vanilla Intensity", &bloom_match_vanilla))
+      {
+         cb_luma_global_settings.GameSettings.BloomMatchVanilla = bloom_match_vanilla ? 1u : 0u;
+         reshade::set_config_value(runtime, NAME, "BloomMatchVanilla", cb_luma_global_settings.GameSettings.BloomMatchVanilla);
+      }
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+         ImGui::SetTooltip("Limits bloom to what the original 8-bit game produced. Off lets bright HDR highlights bloom more.");
+      DrawResetButton(cb_luma_global_settings.GameSettings.BloomMatchVanilla, default_luma_global_game_settings.BloomMatchVanilla, "BloomMatchVanilla", runtime);
+
+      if (cb_luma_global_settings.GameSettings.BloomType == 1)
+      {
+         if (ImGui::SliderFloat("Luma Bloom Intensity", &cb_luma_global_settings.GameSettings.LumaBloomIntensity, 0.f, 2.f, "%.2f"))
+            reshade::set_config_value(runtime, NAME, "LumaBloomIntensity", cb_luma_global_settings.GameSettings.LumaBloomIntensity);
+         DrawResetButton(cb_luma_global_settings.GameSettings.LumaBloomIntensity, default_luma_global_game_settings.LumaBloomIntensity, "LumaBloomIntensity", runtime);
+      }
+
+      if (ImGui::SliderFloat("Sharpening (RCAS)", &g_rcas_sharpness, 0.f, 1.f, "%.2f"))
+         reshade::set_config_value(runtime, NAME, "RCASSharpness", g_rcas_sharpness);
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+         ImGui::SetTooltip("AMD RCAS sharpening after the game's anti-aliasing. 0 = off.");
+      DrawResetButton(g_rcas_sharpness, default_rcas_sharpness, "RCASSharpness", runtime);
    }
 
    void PrintImGuiAbout() override
