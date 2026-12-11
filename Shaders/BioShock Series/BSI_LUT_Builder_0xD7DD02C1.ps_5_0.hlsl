@@ -1,8 +1,6 @@
 #define LUT_SIZE 16.0
-#define LUT_MAX (LUT_SIZE - 1.0)
 
 #include "Includes/Common.hlsl"
-#include "../Includes/ColorGradingLUT.hlsl"
 
 cbuffer _Globals : register(b0)
 {
@@ -21,6 +19,20 @@ void main(
   float2 v0 : TEXCOORD0,
   out float4 o0 : SV_Target0)
 {
+#if ENABLE_LUMA && TONEMAP_TYPE == 1
+  // Infinite's permutation builds the neutral atlas with no input textures.
+  const float2 grid = floor(v0 * float2(LUT_SIZE * LUT_SIZE, LUT_SIZE));
+  const float slice = floor(grid.x / LUT_SIZE);
+  const float3 neutral = float3(grid.x - slice * LUT_SIZE, grid.y, slice) / (LUT_SIZE - 1.0);
+  float3 color = saturate(neutral * Weights[0] - SceneShadowsAndDesaturation.xyz) * SceneInverseHighLights.xyz;
+  color = pow(abs(color), SceneMidTones.xyz) * Sign_Fast(color);
+  color = color * SceneShadowsAndDesaturation.w + dot(color, SceneScaledLuminanceWeights.xyz);
+  color *= GammaColorScaleAndInverse.xyz;
+  color = max(color + GammaOverlayColor.xyz, min(color, 0.0));
+  // Keep the user gamma adjustment and the grading range on the float target.
+  color = pow(abs(color), 2.2 * GammaColorScaleAndInverse.w) * Sign_Fast(color);
+  o0 = float4(color, GetLuminance(color));
+#else
   float4 r0,r1;
   r0.xz = float2(-0.001953125,-0.03125) + v0.xy;
   r1.x = LUT_SIZE * r0.x;
@@ -41,6 +53,11 @@ void main(
   r0.w = 2.2 * GammaColorScaleAndInverse.w; // User gamma (1/2.2 by default)
   r0.xyz = r0.www * r0.xyz;
   r0.xyz = exp2(r0.xyz);
-  o0.w = GetLuminance(r0.xyz); // Fixed BT.601 luminance
+#if !ENABLE_LUMA || TONEMAP_TYPE == 0
+  o0.w = dot(r0.xyz, float3(0.299, 0.587, 0.114)); // Vanilla FXAA luma
+#else
+  o0.w = GetLuminance(r0.xyz);
+#endif
   o0.xyz = r0.xyz;
+#endif
 }

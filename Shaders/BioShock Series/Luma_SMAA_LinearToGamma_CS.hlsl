@@ -13,6 +13,6 @@ void main(uint3 dtid : SV_DispatchThreadID)
 	
 	float4 color = tex0.Load(int3(dtid.xy, 0));
 	uav0[dtid.xy] = color;
-	color.rgb = linear_to_sRGB_gamma(color.rgb);
+	color.rgb = linear_to_gamma(color.rgb, GCT_MIRROR);
 	uav1[dtid.xy] = color;
 }

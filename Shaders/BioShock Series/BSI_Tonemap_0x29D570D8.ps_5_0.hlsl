@@ -5,6 +5,12 @@
 #include "Includes/Common.hlsl"
 #include "../Includes/DICE.hlsl"
 #include "../Includes/ColorGradingLUT.hlsl"
+#if ENABLE_LUMA && TONEMAP_TYPE == 1
+// The asymptotic shoulder intentionally rounds FLT_MAX minus mid gray to FLT_MAX.
+#pragma warning(disable : 4122)
+#include "../Includes/Reinhard.hlsl"
+#include "../Includes/Spectre.hlsl"
+#endif
 
 cbuffer _Globals : register(b0)
 {
@@ -56,7 +62,7 @@ Texture2D<float4> ColorGradingLUT : register(t5);
 #define ENABLE_POST_PROCESS 1
 #endif
 
-#if TONEMAP_IN_WIDER_GAMUT && TONEMAP_TYPE == 1
+#if ENABLE_LUMA && TONEMAP_IN_WIDER_GAMUT && TONEMAP_TYPE == 2
 #define COLOR_SPACE CS_BT2020
 #else
 #define COLOR_SPACE CS_BT709
@@ -81,6 +87,66 @@ float3 EncodeOutput(float3 output)
   return output;
 }
 
+static const float StockShoulderOffset = 0.187;
+static const float StockShoulderScale = 1.035;
+static const float GradingGamma = 2.2;
+
+#if ENABLE_LUMA && TONEMAP_TYPE == 1
+// Continue the stock shoulder along its linear-light tangent at mid gray, then roll off to the display peak.
+float3 ExtendShoulderHDR(float3 color, float3 encodedShoulder, float relativePeak)
+{
+  const float encodedMidGray = pow(MidGray, 1.0 / GradingGamma);
+  const float inputPivot = StockShoulderOffset * encodedMidGray / (StockShoulderScale - encodedMidGray);
+  const float slope = MidGray * GradingGamma * StockShoulderOffset / (inputPivot * (inputPivot + StockShoulderOffset));
+  const float3 tangent = MidGray + (color - inputPivot) * slope;
+  const float highlightsSoftening = 1.0;
+  const float3 hdr = Reinhard::ReinhardAdvanced(tangent, MidGray, FLT_MAX, relativePeak, rcp(1.0 + highlightsSoftening));
+  return lerp(encodedShoulder, linear_to_gamma(hdr, GCT_POSITIVE, GradingGamma), step(inputPivot, color));
+}
+
+float3 ApplyExtendedColorGrading(float3 encodedColor, float relativePeak)
+{
+#if ENABLE_LUT_EXTRAPOLATION
+  // Compress into the 16x LUT's domain and restore the brightness in linear light after sampling.
+  float3 lutInput = gamma_to_linear(encodedColor, GCT_MIRROR, GradingGamma);
+  const float inputMax = max(max3(lutInput), 1.0);
+  const float brightnessRatio = Reinhard::ReinhardAdvanced(inputMax, MidGray, relativePeak, 1.0, 2.0).x / inputMax;
+  lutInput = saturate(CorrectOutOfRangeColor(lutInput * brightnessRatio, true, true));
+  const float3 encodedInput = linear_to_gamma(lutInput, GCT_NONE, GradingGamma);
+  const float3 encodedOutput = SampleLUT(ColorGradingLUT, ColorGradingLUT_s, encodedInput, LUT_SIZE, true).rgb;
+
+  const float3 black = ColorGradingLUT.Load(int3(0, 0, 0)).rgb;
+  const float3 white = ColorGradingLUT.Load(int3(LUT_SIZE * LUT_SIZE - 1, LUT_SIZE - 1, 0)).rgb;
+  if (any(white <= black))
+    return encodedOutput;
+
+  // Suppress brightness restoration as a grading LUT fades toward black or white.
+  const float3 gray = SampleLUT(ColorGradingLUT, ColorGradingLUT_s, 0.5, LUT_SIZE, true).rgb;
+  const float3 flattened = saturate((abs(gray - 0.5) - 0.25) * 4.0);
+  float3 lutOutput = gamma_to_linear(encodedOutput, GCT_MIRROR, GradingGamma);
+  const float shadowWeight = 0.5 * sqr(1.0 - saturate(length(lutInput) / (sqrt(3.0) * MidGray)));
+  const float shadowLuminance = max(min(GetLuminance(lutInput), GetLuminance(lutOutput)), 0.0);
+  lutOutput = lerp(lutOutput, RestoreLuminance(lutOutput, shadowLuminance, false), shadowWeight);
+  return lerp(linear_to_gamma(lutOutput / brightnessRatio, GCT_MIRROR, GradingGamma), encodedOutput, flattened);
+#else
+  return SampleLUT(ColorGradingLUT, ColorGradingLUT_s, saturate(encodedColor), LUT_SIZE, true).rgb;
+#endif
+}
+#endif
+
+#if !ENABLE_LUMA || TONEMAP_TYPE == 0
+float4 SampleVanillaLUT(float3 color)
+{
+  // Match the original 16x atlas sampling, including its baked FXAA luma.
+  const float slice = floor(color.b * (LUT_SIZE - 1.0001));
+  const float2 atlasSize = float2(LUT_SIZE * LUT_SIZE, LUT_SIZE);
+  const float2 uv = (color.rg * (LUT_SIZE - 1.0) + float2(slice * LUT_SIZE, 0.0) + 0.5) / atlasSize;
+  const float4 lower = ColorGradingLUT.Sample(ColorGradingLUT_s, uv);
+  const float4 upper = ColorGradingLUT.Sample(ColorGradingLUT_s, uv + float2(1.0 / LUT_SIZE, 0.0));
+  return lerp(lower, upper, color.b * (LUT_SIZE - 1.0) - slice);
+}
+#endif
+
 void main(
   float4 v0 : TEXCOORD0,
   float2 v1 : TEXCOORD1,
@@ -93,13 +159,54 @@ void main(
   float4 lightShaftsColor = DecodeInput(LightShaftTexture.Sample(LightShaftTexture_s, v0.zw).xyzw);
 
   float3 mixedSceneColor = lerp(sceneColor, blurredSceneColor, blurStrength) + (bloomedSceneColor * LumaSettings.GameSettings.BloomIntensity); // TODO: expose Motion Blur multiplier? Also, does this game have MVs (DLSS)?
-  float logSceneLuminance = min(1.0, exp2(GetLuminance(mixedSceneColor, COLOR_SPACE) * -3.0)); // LUMA: fixed wrong ~BT.601 luminance (0.3,0.59,0.11)
-  mixedSceneColor = (mixedSceneColor * lightShaftsColor.w) + (0 * 4.0 * logSceneLuminance);
+#if !ENABLE_LUMA || TONEMAP_TYPE == 0
+  const float lightShaftWeight = min(1.0, exp2(dot(mixedSceneColor, float3(0.30, 0.59, 0.11)) * -3.0));
+  mixedSceneColor = mixedSceneColor * lightShaftsColor.w + lightShaftsColor.rgb * (4.0 * lightShaftWeight);
+#else
+  mixedSceneColor *= lightShaftsColor.w;
+#endif
 #if !ENABLE_POST_PROCESS
   mixedSceneColor = sceneColor;
 #endif
   mixedSceneColor *= ImageAdjustment.x; // Exposure (e.g. a possible/common value is 1.75)
 
+#if !ENABLE_LUMA || TONEMAP_TYPE == 0
+  const float3 encodedColor = saturate((mixedSceneColor / abs(mixedSceneColor + StockShoulderOffset)) * StockShoulderScale);
+#if ENABLE_COLOR_GRADING
+  outColor = SampleVanillaLUT(encodedColor);
+#else
+  outColor = float4(encodedColor, dot(encodedColor, float3(0.299, 0.587, 0.114)));
+#endif
+#if POST_PROCESS_SPACE_TYPE != 0
+  outColor.rgb = gamma_to_linear(outColor.rgb, GCT_NONE, GradingGamma);
+  outColor.a = gamma_to_linear1(outColor.a, GCT_NONE, GradingGamma);
+#endif
+
+#elif TONEMAP_TYPE == 1
+  const float3 color = max(mixedSceneColor, 0.0);
+  const float3 sdr = color / (color + StockShoulderOffset) * StockShoulderScale;
+  const float relativePeak = max(LumaSettings.PeakWhiteNits / LumaSettings.GamePaperWhiteNits, 1.0);
+  float3 encodedColor = ExtendShoulderHDR(color, sdr, relativePeak);
+  const float restoration = 1.0 - rcp(relativePeak);
+  if (restoration > 0.0 && any(encodedColor != sdr))
+  {
+    const float3 sdrLinear = gamma_to_linear(saturate(sdr), GCT_NONE, GradingGamma);
+    const float3 hdrLinear = gamma_to_linear(encodedColor, GCT_MIRROR, GradingGamma);
+    const float3 restored = Spectre::RestoreHueChromaLuminanceRGB(0, sdrLinear, hdrLinear, true, 0.4 * restoration, 0.2 * restoration, 0.0);
+    encodedColor = linear_to_gamma(restored, GCT_MIRROR, GradingGamma);
+  }
+#if ENABLE_COLOR_GRADING
+  encodedColor = ApplyExtendedColorGrading(encodedColor, relativePeak);
+#endif
+  const float3 linearColor = gamma_to_linear(encodedColor, GCT_MIRROR, GradingGamma);
+  const float luminance = GetLuminance(linearColor);
+#if POST_PROCESS_SPACE_TYPE == 0
+  outColor = float4(encodedColor, linear_to_gamma1(luminance, GCT_POSITIVE, GradingGamma));
+#else
+  outColor = float4(linearColor, luminance);
+#endif
+
+#else
   float3 tonemappedVanillaSDRColor = mixedSceneColor / abs(mixedSceneColor + 0.187); // Custom Reinhard, this is an approximation of basic Reinhard+gamma 2.2 at once (as such, unless we consider the output as gamma space (which it is), this massively elevates midtones)
   float3 tonemappedSDRColor = tonemappedVanillaSDRColor;
   bool tonemappedSDRColorLinear = false; // It's in gamma 2.2 space by default (theoretically, it should be interpreted as such)
@@ -108,8 +215,6 @@ void main(
   tonemappedSDRColorLinear = true; //TODO: restore some shadow crush
 #endif
   float3 tonemappedColor = tonemappedSDRColor;
-
-#if TONEMAP_TYPE >= 1
 
 #if ENABLE_FAKE_HDR // The game doesn't have many bright highlights, the dynamic range is relatively low, this helps alleviate that
   float normalizationPoint = 1.0; // Found empyrically
@@ -122,7 +227,7 @@ void main(
   float inMidGray = -(0.187 * outMidGray) / (outMidGray - 1.0);
   float3 tonemappedHDRColor = mixedSceneColor * (inMidGray / MidGray);
 
-#if TONEMAP_TYPE < 2
+#if TONEMAP_TYPE == 2
   bool tonemappedColorLinear = false;
 #if 1 // Blend near black with SDR in linear space
   tonemappedSDRColor = tonemappedSDRColorLinear ? tonemappedSDRColor : gamma_to_linear(tonemappedSDRColor);
@@ -216,9 +321,9 @@ void main(
   const float peakWhite = LumaSettings.PeakWhiteNits / sRGB_WhiteLevelNits;
 	DICESettings settings = DefaultDICESettings(DICE_TYPE_BY_LUMINANCE_GAMMA_CORRECT_CHANNELS_BEYOND_PEAK_WHITE);
   outColor.rgb = DICETonemap(outColor.rgb * paperWhite, peakWhite, settings) / paperWhite; //TODO: try by channel and by luminance!
-#else // TONEMAP_TYPE == 1
+#else // TONEMAP_TYPE == 3
   outColor.rgb = tonemappedHDRColor * gamma_to_linear1(1.035);
-#endif // TONEMAP_TYPE < 2
+#endif // TONEMAP_TYPE == 2
 
   outColor.a = GetLuminance(outColor.rgb); // Used later by FXAA
     
@@ -227,62 +332,7 @@ void main(
   outColor.a = linear_to_gamma1(outColor.a);
 #endif
 
-#else // TONEMAP_TYPE < 1
-
-  if (tonemappedSDRColorLinear)
-  {
-    tonemappedColor = linear_to_gamma(tonemappedColor);
-  }
-
-#if FIX_SDR_TONEMAPPER_TYPE >= 1 // Avoid clipping highlights
-  tonemappedColor *= lerp(1.035, 1.0, saturate(tonemappedColor));
-#else // Note that this didn't really make sense as was clipping more colors than needed
-  tonemappedColor *= 1.035;
-#endif
-
-#if ENABLE_COLOR_GRADING
-#if 1
-  const bool tetrahedralInterpolation = false; // It doesn't seem to help at all
-  outColor.rgb = SampleLUT(ColorGradingLUT, ColorGradingLUT_s, tonemappedColor, LUT_SIZE, tetrahedralInterpolation);
-  
-#if ENABLE_LUT_NORMALIZATION_TYPE == 1
-  outColor.rgb = RestoreLuminance(outColor.rgb, tonemappedColor);
-#elif ENABLE_LUT_NORMALIZATION_TYPE >= 2 // This doesn't seem to do anything on most LUTs //TODO: move to LUT file
-  float3 vOriginalGamma = outColor.rgb;
-  float3 vBlackGamma = SampleLUT(ColorGradingLUT, ColorGradingLUT_s, 0.0, LUT_SIZE, false);
-  float3 vMidGrayGamma = SampleLUT(ColorGradingLUT, ColorGradingLUT_s, 0.5, LUT_SIZE, false);
-  float3 vWhiteGamma = SampleLUT(ColorGradingLUT, ColorGradingLUT_s, 1.0, LUT_SIZE, false);
-  float3 vNeutralGamma = tonemappedColor;
-  outColor.rgb = NormalizeLUT(vOriginalGamma, vBlackGamma, vMidGrayGamma, vWhiteGamma, vNeutralGamma);
-#endif // ENABLE_LUT_NORMALIZATION_TYPE
-
-#if 0 // Awful in this game?
-  outColor.rgb = linear_to_gamma(PumboAutoHDR(gamma_to_linear(outColor.rgb), 400.0, LumaSettings.GamePaperWhiteNits, 6.667));
-#endif
-
-  outColor.a = linear_to_gamma1(GetLuminance(gamma_to_linear(outColor.rgb)));
-
-#else // The original LUT sampling was good, the math was perfect
-  float4 r0,r1,r2;
-  float3 lutCoords = saturate(tonemappedColor);
-  r1.xyw = float3(LUT_MAX, 1.0 - (1.0 / LUT_SIZE), (1.0 / LUT_SIZE) * (LUT_MAX / LUT_SIZE)) * lutCoords.bgr;
-  r0.x = floor(r1.x);
-  r1.x = r0.x * (1.0 / LUT_SIZE) + r1.w;
-  r1.xyzw = float4(0.5 / (LUT_SIZE * LUT_SIZE), 0.5 / LUT_SIZE, (0.5 / (LUT_SIZE * LUT_SIZE)) + (1.0 / LUT_SIZE), 0.5 / LUT_SIZE) + r1.xyxy;
-  r0.x = (1.0 / LUT_SIZE) * r0.x;
-  r0.x = lutCoords.b * (1.0 - (1.0 / LUT_SIZE)) + -r0.x;
-  r0.x = LUT_SIZE * r0.x;
-  // Note that the (wrongly calculated) luminance was pre-baked in the LUT's alpha channel
-  r2.xyzw = ColorGradingLUT.Sample(ColorGradingLUT_s, r1.zw).xyzw;
-  r1.xyzw = ColorGradingLUT.Sample(ColorGradingLUT_s, r1.xy).xyzw;
-  outColor.rgba = lerp(r1.xyzw, r2.xyzw, r0.x);
-#endif
-#else
-  outColor.rgb = tonemappedColor;
-  outColor.a = linear_to_gamma1(GetLuminance(gamma_to_linear(outColor.rgb)));
-#endif
-
-#endif // TONEMAP_TYPE >= 1
+#endif // TONEMAP_TYPE
 
 #if DEVELOPMENT && 0 // Test LUT gradients
   bool tetrahedralInterpolation2 = LumaSettings.DevSetting02 >= 0.5;

@@ -7,8 +7,6 @@
 
 #include "BS2_CrashFix\BS2_CrashFix.h"
 
-#include <MinHook.h>
-
 namespace
 {
    ShaderHashesList pixel_shader_hashes_Bloom;
@@ -37,7 +35,6 @@ namespace
    constexpr UINT XE_GTAO_NUMTHREADS_Y = 8;
    bool g_xegtao_enable = true;
 
-   bool g_smaa_enable = true;
    bool g_luma_bloom_enable = true; // BSI needs more testing, enable or disable by default?
    bool g_lens_flare_enable = true;
    int g_bloom_nmips;
@@ -60,12 +57,119 @@ namespace
    // New version from Ersh.
    const std::vector<uint8_t> bs2_weapon_fov_pattern = { 0xD9, 0x80, 0x88, 0x04, 0x00, 0x00, 0xD9, 0x5C, 0x24, 0x10 };
    std::vector<std::byte*> bs2_weapon_fov_matches;
+
+// 1: Detour the code that reads the weapon FoV, and convert whatever value the game is using to Hor+ (follows gameplay changes to it)
+// 0: Replace that code with a fixed value, converted to Hor+ from the default FoV of 75 (ignores gameplay changes to it)
+#ifndef BS2_WEAPON_FOV_HOOK
+#define BS2_WEAPON_FOV_HOOK 1
+#endif
+
+#if BS2_WEAPON_FOV_HOOK
+   std::atomic<float> bs2_weapon_fov_target_aspect_ratio = 16.f / 9.f;
+   DWORD bs2_weapon_fov_hook_return = 0;
+   bool bs2_weapon_fov_hook_attempted = false;
+   bool bs2_weapon_fov_hook_installed = false;
+
+   // Called by the detour with the weapon (first person model) FoV the game is about to use, returns the FoV to use instead.
+   // The game's weapon scaled Vert- instead of Hor+, and its FoV is often changed by gameplay (e.g. when aiming down sight),
+   // so it's converted every time it's read.
+   float __stdcall ScaleBS2WeaponFOV(float fov)
+   {
+      const float target_aspect_ratio = bs2_weapon_fov_target_aspect_ratio.load(std::memory_order_relaxed);
+      // Up to 16:9 the original Vert- scaling already looks correct. Also skip garbage values (NaN included).
+      if (!(target_aspect_ratio > (16.f / 9.f)) || !(fov > 0.f && fov < 180.f))
+      {
+         return fov;
+      }
+
+      float adjusted_fov = ScaleHorizontalFOV(fov, false, 16.f / 9.f, target_aspect_ratio);
+
+#if DEVELOPMENT // Just for test, no need to expose this to users unless they massively increased the scene fov
+      static float fov_scale = 1.f;
+#else
+      constexpr float fov_scale = 1.f;
+#endif
+      if (fov_scale != 1.f)
+         adjusted_fov = ScaleHorizontalFOV(adjusted_fov, false, 1.f, fov_scale);
+
+      return adjusted_fov;
+   }
+
+   // Replaces "fld dword ptr [eax+0x488]" + "fstp dword ptr [esp+0x10]", where eax is the object holding the weapon FoV.
+   // The game function also keeps values in SSE registers, so everything the C++ function could change is preserved.
+   __declspec(naked) void BS2WeaponFOVHook()
+   {
+      __asm
+      {
+         pushfd
+         pushad
+         sub esp, 0x80
+         movups xmmword ptr [esp + 0x00], xmm0
+         movups xmmword ptr [esp + 0x10], xmm1
+         movups xmmword ptr [esp + 0x20], xmm2
+         movups xmmword ptr [esp + 0x30], xmm3
+         movups xmmword ptr [esp + 0x40], xmm4
+         movups xmmword ptr [esp + 0x50], xmm5
+         movups xmmword ptr [esp + 0x60], xmm6
+         movups xmmword ptr [esp + 0x70], xmm7
+
+         push dword ptr [eax + 0x488]
+         call ScaleBS2WeaponFOV // "__stdcall": pops its argument and returns the value in st(0)
+         fstp dword ptr [esp + 0x80 + 0x20 + 0x04 + 0x10] // The original "[esp+0x10]", offset by the XMM registers, "pushad" and "pushfd"
+
+         movups xmm0, xmmword ptr [esp + 0x00]
+         movups xmm1, xmmword ptr [esp + 0x10]
+         movups xmm2, xmmword ptr [esp + 0x20]
+         movups xmm3, xmmword ptr [esp + 0x30]
+         movups xmm4, xmmword ptr [esp + 0x40]
+         movups xmm5, xmmword ptr [esp + 0x50]
+         movups xmm6, xmmword ptr [esp + 0x60]
+         movups xmm7, xmmword ptr [esp + 0x70]
+         add esp, 0x80
+         popad
+         popfd
+         jmp dword ptr [bs2_weapon_fov_hook_return]
+      }
+   }
+
+   // Called every frame, the detour is only written the first time
+   void PatchBS2Ultrawide(float target_aspect_ratio)
+   {
+      bs2_weapon_fov_target_aspect_ratio.store(target_aspect_ratio, std::memory_order_relaxed);
+
+      if (bs2_weapon_fov_hook_attempted || bs2_weapon_fov_matches.size() != 1)
+      {
+         return;
+      }
+      bs2_weapon_fov_hook_attempted = true;
+
+      std::byte* hook_address = bs2_weapon_fov_matches[0];
+      // Set before the jump is written, as the game could run it immediately
+      bs2_weapon_fov_hook_return = reinterpret_cast<DWORD>(hook_address + bs2_weapon_fov_pattern.size());
+
+      // Jump to the detour, and fill the rest of the replaced instructions (nothing branches into them)
+      uint8_t jump[] = { 0xE9, 0x00, 0x00, 0x00, 0x00, 0x90, 0x90, 0x90, 0x90, 0x90 };
+      ASSERT_ONCE(std::size(jump) == bs2_weapon_fov_pattern.size());
+      const int32_t jump_offset = static_cast<int32_t>(reinterpret_cast<intptr_t>(&BS2WeaponFOVHook) - reinterpret_cast<intptr_t>(hook_address + 5));
+      std::memcpy(&jump[1], &jump_offset, sizeof(jump_offset));
+
+      bs2_weapon_fov_hook_installed = System::PatchMemory(hook_address, jump, std::size(jump));
+      ASSERT_ONCE(bs2_weapon_fov_hook_installed);
+   }
+
+   // The detour jumps into this dll, so the original code needs to be restored before it's unloaded
+   void UnpatchBS2Ultrawide()
+   {
+      if (bs2_weapon_fov_hook_installed)
+      {
+         System::PatchMemory(bs2_weapon_fov_matches[0], bs2_weapon_fov_pattern.data(), bs2_weapon_fov_pattern.size());
+         bs2_weapon_fov_hook_installed = false;
+      }
+   }
+#else // !BS2_WEAPON_FOV_HOOK
    constexpr float bs2_default_fov = 75.f; // Common/default value...
    float bs2_last_written_fov = bs2_default_fov;
 
-   // TODO: do this with a trampoline that reads the original value and converts it on the fly in code,
-   // instead of reading the original value every frame and constantly changing the code to scale properly.
-   // Remove minhook if this isn't done.
    void PatchBS2Ultrawide(float target_aspect_ratio)
    {
       // The game's weapon (first person model) scaled Vert- instead of Hor+.
@@ -140,6 +244,7 @@ namespace
          ASSERT_ONCE(success);
       }
    }
+#endif // BS2_WEAPON_FOV_HOOK
 }
 
 struct GameDeviceDataBioshockSeries final : public GameDeviceData
@@ -165,9 +270,12 @@ public:
 
    void OnInit(bool async) override
    {
+      const bool is_infinite = bioshock_game == BioShockGame::BioShock_Infinite;
       std::vector<ShaderDefineData> game_shader_defines_data = {
-         {"TONEMAP_TYPE", '1', true, false, "0 - SDR: Vanilla\n1 - SDR/HDR: Vanilla+\n2 - HDR: Untonemapped"},
-         {"ALLOW_AA", '0', true, false, "Allows disabling the game's FXAA implementation", 1},
+         is_infinite
+            ? ShaderDefineData{"TONEMAP_TYPE", '1', true, false, "0 - Neutral Vanilla SDR\n1 - Extended HDR\n2 - SDR/HDR: Vanilla+\n3 - HDR: Untonemapped", 3}
+            : ShaderDefineData{"TONEMAP_TYPE", '1', true, false, "0 - SDR: Vanilla\n1 - SDR/HDR: Vanilla+\n2 - HDR: Untonemapped", 2},
+         {"ALLOW_FXAA", '0', true, false, "Allows disabling the game's FXAA implementation", 1},
          {"ENABLE_LUMA", '1', true, false, "Allow disabling the mod's improvements to the game's look", 1},
          {"ENABLE_IMPROVED_BLOOM", '1', true, false, "BS: Reduces blur over the entire scene.\nBS2: Reduces the excessive bloom's pixelation due to usage of nearest neighbor texture sampling in the original shaders", 1},
          {"ENABLE_LUT_EXTRAPOLATION", '1', true, false, "Use Luma's signature technique for expanding Color Grading LUTs from SDR to HDR", 1},
@@ -219,7 +327,7 @@ public:
       GetShaderDefineData(TEST_SDR_HDR_SPLIT_VIEW_MODE_NATIVE_IMPL_HASH).SetDefaultValue('1'); // The game just clipped, so HDR is an extension of SDR (except for some shaders that we adjust)
 
       // SMAA
-      native_shaders_definitions.emplace(CompileTimeStringHash("SMAA Linear To sRGB CS"), ShaderDefinition("Luma_SMAA_LinearTosRGB_CS", reshade::api::pipeline_subobject_type::compute_shader));
+      native_shaders_definitions.emplace(CompileTimeStringHash("SMAA Linear To Gamma CS"), ShaderDefinition("Luma_SMAA_LinearToGamma_CS", reshade::api::pipeline_subobject_type::compute_shader));
 
       if (bioshock_game == BioShockGame::BioShock_Infinite)
       {
@@ -296,7 +404,7 @@ public:
       reshade::api::effect_runtime* runtime = nullptr;
       reshade::get_config_value(runtime, NAME, "FogCorrectionIntensity", cb_luma_global_settings.GameSettings.FogCorrectionIntensity);
       reshade::get_config_value(runtime, NAME, "FogIntensity", cb_luma_global_settings.GameSettings.FogIntensity);
-      reshade::get_config_value(runtime, NAME, "SMAAEnable", g_smaa_enable);
+      reshade::get_config_value(runtime, NAME, "SMAAEnable", cb_luma_global_settings.GameSettings.SMAAEnabled);
       reshade::get_config_value(runtime, NAME, "BloomIntensity", cb_luma_global_settings.GameSettings.BloomIntensity);
       reshade::get_config_value(runtime, NAME, "BloomRadius", cb_luma_global_settings.GameSettings.BloomRadius);
       reshade::get_config_value(runtime, NAME, "LumaBloomEnable", g_luma_bloom_enable);
@@ -365,8 +473,8 @@ public:
            reshade::set_config_value(runtime, NAME, "LensFlareEnable", g_lens_flare_enable);
       }
 
-      if (ImGui::Checkbox("SMAA Enable", &g_smaa_enable))
-         reshade::set_config_value(runtime, NAME, "SMAAEnable", g_smaa_enable);
+      if (ImGui::Checkbox("SMAA Enable", &cb_luma_global_settings.GameSettings.SMAAEnabled))
+         reshade::set_config_value(runtime, NAME, "SMAAEnable", cb_luma_global_settings.GameSettings.SMAAEnabled);
 
       if (ImGui::Checkbox("Luma Bloom Enable", &g_luma_bloom_enable))
          reshade::set_config_value(runtime, NAME, "LumaBloomEnable", g_luma_bloom_enable);
@@ -383,7 +491,7 @@ public:
 		 ImGui::SliderFloat(name.c_str(), &g_bloom_sigmas[i], 0.0f, 15.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
 	  }
 #endif
-      
+
       if (ImGui::SliderFloat("Bloom Intensity", &cb_luma_global_settings.GameSettings.BloomIntensity, 0.f, 2.f))
          reshade::set_config_value(runtime, NAME, "BloomIntensity", cb_luma_global_settings.GameSettings.BloomIntensity);
       DrawResetButton(cb_luma_global_settings.GameSettings.BloomIntensity, default_luma_global_game_settings.BloomIntensity, "BloomIntensity", runtime);
@@ -731,13 +839,14 @@ public:
       if (is_custom_pass && !game_device_data.drew_tonemap && original_shader_hashes.Contains(pixel_shader_hashes_Bloom))
       {
          if (g_luma_bloom_enable)
-         {  
+         {
             // Bloom prefilter should always run first.
             if (!game_device_data.cb_bloom)
             {
                native_device_context->PSGetConstantBuffers(0, 1, game_device_data.cb_bloom.put());
             }
 
+            // Just skip all bloom passes, there's no use for them
             return DrawOrDispatchOverrideType::Skip;
          }
 
@@ -754,7 +863,7 @@ public:
       // Tonemapper
       if (!game_device_data.drew_tonemap && original_shader_hashes.Contains(pixel_shader_hashes_Tonemap))
       {
-         if (g_smaa_enable)
+         if (cb_luma_global_settings.GameSettings.SMAAEnabled)
          {
             // SRV0 should be the scene in linear color space.
             com_ptr<ID3D11ShaderResourceView> srv;
@@ -795,7 +904,7 @@ public:
             native_device_context->CSSetShaderResources(0, srvs.size(), srvs.data());
             const std::array cs_uavs_linear_to_gamma = { uav_copy.get(), uav_linear_to_gamma.get() };
             native_device_context->CSSetUnorderedAccessViews(0, cs_uavs_linear_to_gamma.size(), cs_uavs_linear_to_gamma.data(), nullptr);
-            native_device_context->CSSetShader(device_data.native_compute_shaders[CompileTimeStringHash("SMAA Linear To sRGB CS")].get(), nullptr, 0);
+            native_device_context->CSSetShader(device_data.native_compute_shaders[CompileTimeStringHash("SMAA Linear To Gamma CS")].get(), nullptr, 0);
 
             native_device_context->Dispatch((tex_desc.Width + 8 - 1) / 8, (tex_desc.Height + 8 - 1) / 8, 1);
 
@@ -828,22 +937,22 @@ public:
             ComPtr<ID3D11ShaderResourceView> srv_bloom;
             DrawBloom(native_device, native_device_context, device_data, srv_original.get(), g_bloom_nmips, g_bloom_sigmas.data(), srv_bloom.put());
 
+            // Restore the og state:
             native_device_context->PSSetConstantBuffers(0, 1, &cb_original);
-
             if (bioshock_game == BioShockGame::BioShock_Infinite)
             {
-                native_device_context->PSSetShaderResources(3, 1, &srv_bloom);
+               native_device_context->PSSetShaderResources(3, 1, &srv_bloom);
             }
             else
             {
-                native_device_context->PSSetShaderResources(1, 1, &srv_bloom);
+               native_device_context->PSSetShaderResources(1, 1, &srv_bloom);
             }
          }
 
          game_device_data.drew_tonemap = true;
       }
 
-      // FXAA (run at the end after DoF too, which is questionable, but whatever)
+      // FXAA (run at the end after DoF too, which is questionable, but whatever) (automatically skipped with SMAA)
       if (!game_device_data.drew_aa && original_shader_hashes.Contains(pixel_shader_hashes_AA))
       {
          game_device_data.drew_aa = true;
@@ -861,7 +970,7 @@ public:
       {
          sent_aa_assert = true;
          // NOTE: this crashes in FSE if we pass in the game window handle
-         MessageBoxA(NULL, "Luma detected that Anti-Aliasing (FXAA) is disabled in the game's settings, please re-enable it for tonemapping and UI brightness scaling to work properly.\nUse \"ALLOW_AA\" in Advanced Settings to force AA off.", NAME, MB_SETFOREGROUND);
+         MessageBoxA(NULL, "Luma detected that Anti-Aliasing (FXAA) is disabled in the game's settings, please re-enable it for tonemapping and UI brightness scaling to work properly.\nUse \"ALLOW_FXAA\" in Advanced Settings to force AA off.", NAME, MB_SETFOREGROUND);
       }
 
       game_device_data.drew_tonemap = false;
@@ -881,17 +990,20 @@ public:
       {
          crash_fix_applied = true; // Apply, or try to apply, once
 
-         // This only works on Steam (unless proven otherwise, the exe might be identical in the Epic store version)
-         if (bioshock_game == BioShockGame::BioShock_2_Remastered && GetModuleHandle(TEXT("steam_api.dll")) != NULL)
+         // The patched code is found by pattern, so this works on any store or game version whose code matches (patches that don't match are skipped and logged)
+         if (bioshock_game == BioShockGame::BioShock_2_Remastered)
          {
             bool skip_crash_fix = false;
             reshade::get_config_value(nullptr, NAME, "SkipCrashFix", skip_crash_fix);
-            // In case it ever caused issues, or the game was updated, allow skipping it
+            // In case it ever caused issues, allow skipping it
             if (!skip_crash_fix)
             {
                // We load this a bit late, in the first present, as that's guaranteed to happen after the DXGI dll was loaded and unloaded multiple times (or anyway, ReShade reloaded our Addon multiple times),
                // the main reason is that the patches can't be uninstalled and keep game functions pointing a memory that would then have been unloaded, so it'd crash if the game called any between an addon unload and load.
-               ApplyCrashFix();
+               ApplyCrashFix([](bool warning, const char* message)
+                  {
+                     reshade::log::message(warning ? reshade::log::level::warning : reshade::log::level::info, message);
+                  });
             }
          }
       }
@@ -999,6 +1111,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       {
          enable_indirect_texture_format_upgrades = true; // TODO: try
          enable_chain_indirect_texture_format_upgrades = ChainTextureFormatUpgradesType::DirectDependencies;
+         // The 256x16 grading atlas falls outside the swapchain-size filters.
+         auto_texture_format_upgrade_shader_hashes.try_emplace(0xD7DD02C1, std::vector<uint8_t>{0}, std::vector<uint8_t>{});
       }
       texture_format_upgrades_2d_size_filters = 0 | (uint32_t)TextureFormatUpgrades2DSizeFilters::SwapchainResolution | (uint32_t)TextureFormatUpgrades2DSizeFilters::SwapchainAspectRatio;
       enable_upgraded_texture_resource_copy_redirection = true; // TODO: investigate more if it happens (thus disabled in dev mode)
@@ -1023,8 +1137,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 
       if (bioshock_game == BioShockGame::BioShock_Remastered)
       {
-         pixel_shader_hashes_Bloom.pixel_shaders = { 0xD127814C, 0x621F29F9, 0xD6C6679E };
-         pixel_shader_hashes_Tonemap.pixel_shaders = { Shader::Hash_StrToNum("6457104F") };
+         pixel_shader_hashes_Bloom.pixel_shaders = { 0x7B7BEAFE, 0x79056D59, 0x7254CDB5, 0x36BF9602 };
+         pixel_shader_hashes_Tonemap.pixel_shaders = { 0xD374DAEE };
       }
       else if (bioshock_game == BioShockGame::BioShock_2_Remastered)
       {
@@ -1047,7 +1161,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       // Shared between games
       if (bioshock_game == BioShockGame::BioShock_Remastered || bioshock_game == BioShockGame::BioShock_2_Remastered)
       {
-         pixel_shader_hashes_AA.pixel_shaders = { Shader::Hash_StrToNum("EC834D82") };
+         pixel_shader_hashes_AA.pixel_shaders = { 0xC5EB9E5 };
       }
 
       game = new BioshockSeries();
@@ -1058,6 +1172,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       {
          CloseCrashFix();
       }
+
+#if BS2_WEAPON_FOV_HOOK
+      UnpatchBS2Ultrawide();
+#endif
 
       if (bioshock_game == BioShockGame::BioShock_Remastered || bioshock_game == BioShockGame::BioShock_2_Remastered)
       {

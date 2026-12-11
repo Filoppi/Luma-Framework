@@ -17,8 +17,9 @@ cbuffer _Globals : register(b0)
   float maxScale : packoffset(c12) = {0};
   float bloomAlpha : packoffset(c12.y) = {0};
   float sceneBias : packoffset(c12.z) = {1};
-  float exposure : packoffset(c12.w) = {0};
-  float deltaExposure : packoffset(c13) = {0};
+  float brightness : packoffset(c12.w) = {1};
+  float exposure : packoffset(c13) = {0};
+  float deltaExposure : packoffset(c13.y) = {0};
   float4 SampleOffsets[8] : packoffset(c14);
   float4 SampleWeights[16] : packoffset(c22);
   float4 PWLConstants : packoffset(c38);
@@ -29,11 +30,6 @@ cbuffer _Globals : register(b0)
 
 SamplerState s_buffer_s : register(s0);
 Texture2D<float4> s_buffer : register(t0);
-
-
-// 3Dmigoto declarations
-#define cmp -
-
 
 void main(
   float4 v0 : TEXCOORD0,
@@ -47,27 +43,26 @@ void main(
   out float4 o0 : SV_Target0)
 {
   float4 r0,r1,r2,r3;
-  uint4 bitmask, uiDest;
-  float4 fDest;
+  int4 r1i;
 
   float4 v[8] = { v0,v1,v2,v3,v4,v5,v6,v7 };
-  r1.x = 0;
+  r1i.x = 0;
   r0.xyzw = float4(0,0,0,0);
   while (true) {
-    r1.y = cmp((int)r1.x >= 15);
-    if (r1.y != 0) break;
-    r1.y = (uint)r1.x >> 1;
-    r2.xyzw = s_buffer.Sample(s_buffer_s, v[r1.y+0].xy).xyzw;
-    r2.xyzw = r2.xyzw * SampleWeights[r1.x].xyzw + r0.xyzw;
-    r3.xyzw = s_buffer.Sample(s_buffer_s, v[r1.y+0].wz).xyzw;
-    r1.y = (int)r1.x + 1;
-    r0.xyzw = r3.xyzw * SampleWeights[r1.y].xyzw + r2.xyzw;
-    r1.x = (int)r1.x + 2;
+    r1i.y = (r1i.x >= 15);
+    if (r1i.y != 0) break;
+    r1i.y = (uint)r1i.x >> 1;
+    r2.xyzw = s_buffer.Sample(s_buffer_s, v[r1i.y+0].xy).xyzw;
+    r2.xyzw = r2.xyzw * SampleWeights[r1i.x].xyzw + r0.xyzw;
+    r3.xyzw = s_buffer.Sample(s_buffer_s, v[r1i.y+0].wz).xyzw;
+    r1i.y = (int)r1i.x + 1;
+    r0.xyzw = r3.xyzw * SampleWeights[r1i.y].xyzw + r2.xyzw;
+    r1i.x = (int)r1i.x + 2;
   }
   o0.w = r0.w;
-  r0.w = dot(r0.xyz, float3(0.270000011,0.670000017,0.0599999987));
+  r0.w = GetLuminance(r0.xyz); // Luma: fix BT.601 luminance
   r0.w = max(9.99999975e-006, r0.w);
-  r1.x = cmp(r0.w < PWLThreshold);
+  r1i.x = (r0.w < PWLThreshold);
 
 #if ENABLE_IMPROVED_BLOOM
   // Make the curve under the threshold non linear.
@@ -78,8 +73,7 @@ void main(
   r1.yz = r0.ww * PWLConstants.xz + PWLConstants.yw;
 #endif
 
-  r1.x = r1.x ? r1.y : r1.z;
+  r1.x = r1i.x ? r1.y : r1.z;
   r0.w = r1.x / r0.w;
-  o0.xyz = r0.xyz * r0.www;
-  return;
+  o0.xyz = r0.xyz * r0.w;
 }

@@ -12,8 +12,8 @@
 #define ENABLE_LUMA 1
 #endif
 
-#if !defined(ALLOW_AA)
-#define ALLOW_AA 1
+#if !defined(ALLOW_FXAA)
+#define ALLOW_FXAA 1
 #endif
 
 #ifndef ENABLE_IMPROVED_BLOOM

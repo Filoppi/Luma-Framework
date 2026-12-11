@@ -21,70 +21,79 @@ void main(
   out float4 o0 : SV_Target0)
 {
   o0.w = 0;
-#if !ALLOW_AA // Disable AA (it's already exposed in the game settings)
-  o0.rgb = s_framebuffer.Load(v0.xyz).rgb;
-#else
-  // TODO: implemented more modern spatial AA
-  float4 r0,r1,r2,r3,r4,r5;
-  r0.xyzw = resolution.xyxy * v1.xyxy;
-  r1.xyzw = s_framebuffer.Sample(s_framebuffer_s, v1.xy).xyzw;
-  r2.xyzw = s_framebuffer.Sample(s_framebuffer_s, w1.xy).xyzw;
-  r3.xyzw = s_framebuffer.Sample(s_framebuffer_s, v2.xy).xyzw;
-  r4.xyzw = s_framebuffer.Sample(s_framebuffer_s, w2.xy).xyzw;
-  r5.xyzw = s_framebuffer.Sample(s_framebuffer_s, v3.xy).xyzw;
-  // Luma: fixed BT.601 luminance coeffs, and the fact that they were calculated in gamma space // TODO: fix more of these (e.g. bloom?)
-  r1.x = linear_to_gamma1(max(GetLuminance(gamma_to_linear(r1.xyz, GCT_MIRROR)), 0.0));
-  r1.y = linear_to_gamma1(max(GetLuminance(gamma_to_linear(r2.xyz, GCT_MIRROR)), 0.0));
-  r1.z = linear_to_gamma1(max(GetLuminance(gamma_to_linear(r3.xyz, GCT_MIRROR)), 0.0));
-  r1.w = linear_to_gamma1(max(GetLuminance(gamma_to_linear(r4.xyz, GCT_MIRROR)), 0.0));
-  r2.x = linear_to_gamma1(max(GetLuminance(gamma_to_linear(r5.xyz, GCT_MIRROR)), 0.0));
-  r2.y = min(r1.y, r1.z);
-  r2.z = min(r2.x, r1.w);
-  r2.y = min(r2.y, r2.z);
-  r2.y = min(r2.y, r1.x);
-  r2.z = max(r1.y, r1.z);
-  r2.w = max(r2.x, r1.w);
-  r2.z = max(r2.z, r2.w);
-  r2.z = max(r2.z, r1.x);
-  r2.w = r1.y + r1.z;
-  r3.x = r2.x + r1.w;
-  r3.x = -r3.x + r2.w;
-  r4.xz = -r3.xx;
-  r1.y = r1.y + r1.w;
-  r1.z = r2.x + r1.z;
-  r4.yw = r1.yy + -r1.zz;
-  r1.y = r2.w + r1.w;
-  r1.y = r1.y + r2.x;
-  r1.y = 0.03125 * r1.y;
-  r1.y = max(0.0078125, r1.y);
-  r1.z = min(abs(r4.w), abs(r3.x));
-  r1.y = r1.z + r1.y;
-  r1.y = 1 / r1.y;
-  r3.xyzw = r4.xyzw * r1.yyyy;
-  r3.xyzw = max(float4(-8,-8,-8,-8), r3.xyzw);
-  r3.xyzw = min(float4(8,8,8,8), r3.xyzw);
-  r3.xyzw = invResolution.xyxy * r3.xyzw;
-  r0.xyzw = invResolution.xyxy * r0.xyzw;
-  r4.xyzw = r3.zwzw * float4(-0.166666672,-0.166666672,0.166666672,0.166666672) + r0.zwzw;
-  r5.xyzw = s_framebuffer.Sample(s_framebuffer_s, r4.xy).xyzw;
-  r4.xyzw = s_framebuffer.Sample(s_framebuffer_s, r4.zw).xyzw;
-  r1.yzw = r5.xyz + r4.xyz;
-  r0.xyzw = r3.xyzw * float4(-0.5,-0.5,0.5,0.5) + r0.xyzw;
-  r3.xyzw = s_framebuffer.Sample(s_framebuffer_s, r0.xy).xyzw;
-  r0.xyzw = s_framebuffer.Sample(s_framebuffer_s, r0.zw).xyzw;
-  r0.xyz = r3.xyz + r0.xyz;
-  r0.xyz = 0.25 * r0.xyz;
-  r0.xyz = r1.yzw * 0.25 + r0.xyz;
-  r0.w = dot(r0.xyz, r1.xxx);
-  r1.x = (r0.w < r2.y);
-  r0.w = (r2.z < r0.w);
-  r0.w = asfloat(asint(r0.w) | asint(r1.x));
-  if (r0.w != 0) {
-    o0.xyz = 0.5 * r1.yzw;
-  } else {
-    o0.xyz = r0.xyz;
-  }
+
+  bool FXAAEnabled = false;
+#if ALLOW_FXAA // Disable AA (it's already exposed in the game settings)
+  FXAAEnabled = !LumaSettings.GameSettings.SMAAEnabled;
 #endif
+
+  if (FXAAEnabled)
+  {
+    // FXAA is applied in the game's tonemap shader, so we don't need to do anything here
+    o0.rgb = s_framebuffer.Load(v0.xyz).rgb;
+  }
+  else
+  {
+    float4 r0,r1,r2,r3,r4,r5;
+    r0.xyzw = resolution.xyxy * v1.xyxy;
+    r1.xyzw = s_framebuffer.Sample(s_framebuffer_s, v1.xy).xyzw;
+    r2.xyzw = s_framebuffer.Sample(s_framebuffer_s, w1.xy).xyzw;
+    r3.xyzw = s_framebuffer.Sample(s_framebuffer_s, v2.xy).xyzw;
+    r4.xyzw = s_framebuffer.Sample(s_framebuffer_s, w2.xy).xyzw;
+    r5.xyzw = s_framebuffer.Sample(s_framebuffer_s, v3.xy).xyzw;
+    // Luma: fixed BT.601 luminance coeffs, and the fact that they were calculated in gamma space // TODO: fix more of these (e.g. bloom?)
+    r1.x = linear_to_gamma1(max(GetLuminance(gamma_to_linear(r1.xyz, GCT_MIRROR)), 0.0));
+    r1.y = linear_to_gamma1(max(GetLuminance(gamma_to_linear(r2.xyz, GCT_MIRROR)), 0.0));
+    r1.z = linear_to_gamma1(max(GetLuminance(gamma_to_linear(r3.xyz, GCT_MIRROR)), 0.0));
+    r1.w = linear_to_gamma1(max(GetLuminance(gamma_to_linear(r4.xyz, GCT_MIRROR)), 0.0));
+    r2.x = linear_to_gamma1(max(GetLuminance(gamma_to_linear(r5.xyz, GCT_MIRROR)), 0.0));
+    r2.y = min(r1.y, r1.z);
+    r2.z = min(r2.x, r1.w);
+    r2.y = min(r2.y, r2.z);
+    r2.y = min(r2.y, r1.x);
+    r2.z = max(r1.y, r1.z);
+    r2.w = max(r2.x, r1.w);
+    r2.z = max(r2.z, r2.w);
+    r2.z = max(r2.z, r1.x);
+    r2.w = r1.y + r1.z;
+    r3.x = r2.x + r1.w;
+    r3.x = -r3.x + r2.w;
+    r4.xz = -r3.xx;
+    r1.y = r1.y + r1.w;
+    r1.z = r2.x + r1.z;
+    r4.yw = r1.yy + -r1.zz;
+    r1.y = r2.w + r1.w;
+    r1.y = r1.y + r2.x;
+    r1.y = 0.03125 * r1.y;
+    r1.y = max(0.0078125, r1.y);
+    r1.z = min(abs(r4.w), abs(r3.x));
+    r1.y = r1.z + r1.y;
+    r1.y = 1 / r1.y;
+    r3.xyzw = r4.xyzw * r1.yyyy;
+    r3.xyzw = max(float4(-8,-8,-8,-8), r3.xyzw);
+    r3.xyzw = min(float4(8,8,8,8), r3.xyzw);
+    r3.xyzw = invResolution.xyxy * r3.xyzw;
+    r0.xyzw = invResolution.xyxy * r0.xyzw;
+    r4.xyzw = r3.zwzw * float4(-0.166666672,-0.166666672,0.166666672,0.166666672) + r0.zwzw;
+    r5.xyzw = s_framebuffer.Sample(s_framebuffer_s, r4.xy).xyzw;
+    r4.xyzw = s_framebuffer.Sample(s_framebuffer_s, r4.zw).xyzw;
+    r1.yzw = r5.xyz + r4.xyz;
+    r0.xyzw = r3.xyzw * float4(-0.5,-0.5,0.5,0.5) + r0.xyzw;
+    r3.xyzw = s_framebuffer.Sample(s_framebuffer_s, r0.xy).xyzw;
+    r0.xyzw = s_framebuffer.Sample(s_framebuffer_s, r0.zw).xyzw;
+    r0.xyz = r3.xyz + r0.xyz;
+    r0.xyz = 0.25 * r0.xyz;
+    r0.xyz = r1.yzw * 0.25 + r0.xyz;
+    r0.w = dot(r0.xyz, r1.xxx);
+    r1.x = (r0.w < r2.y);
+    r0.w = (r2.z < r0.w);
+    r0.w = asfloat(asint(r0.w) | asint(r1.x));
+    if (r0.w != 0) {
+      o0.xyz = 0.5 * r1.yzw;
+    } else {
+      o0.xyz = r0.xyz;
+    }
+  }
 
 // In vanilla this would have happened in the actual TM shader, and all later passes would clipped too (so multiple stacked layers of clipping), but this should be similar enough, even if slightly better
 #if TONEMAP_TYPE == 0
