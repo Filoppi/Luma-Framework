@@ -323,6 +323,12 @@ std::optional<reshade::api::resource_desc> ResourceUpgradeManager::GetOptionalRe
       }
    }
 
+   // Forced upgrades come from shaders that were explicitly selected (by hash) as writing HDR data, so their outputs need to be upgraded
+   // whatever their size is (e.g. half resolution or arbitrarily sized targets), otherwise the 2D size filters above would reject them and the shader output would get clipped.
+   // They are still limited to the same 2D (or cube) textures the type filter above allows: the shader output slots can also hold buffers (UAVs), 3D textures and texture arrays,
+   // and we have no reason to upgrade those (for buffers, writing a texture format in their description would corrupt it).
+   type_and_size_format_filter |= force_format_upgrade && desc.type == reshade::api::resource_type::texture_2d && (desc.texture.depth_or_layers == 1 || is_cube);
+
    if (type_and_size_format_filter)
    {
       upgraded_desc.texture.format = GetBestResourceUpgradeFormat(upgraded_desc);
