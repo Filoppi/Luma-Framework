@@ -3,7 +3,14 @@
 
 #include "Includes/Common.hlsl"
 
-#define SMAA_RT_METRICS float4(LumaSettings.GameSettings.InvOutputRes, LumaSettings.GameSettings.OutputRes)
+cbuffer SMAAMetrics : register(b1)
+{
+   float4 sceneMetrics;
+}
+
+#define SMAA_RT_METRICS sceneMetrics
+// Only edge thresholds use signed gamma. Neighborhood blending reads and writes the linear scene.
+#define SMAA_COLOR_EDGE_SAMPLE(tex, uv) linear_to_gamma(SMAASamplePoint(tex, uv).rgb, GCT_MIRROR)
 #define SMAA_PRESET_ULTRA
 #define SMAA_PREDICATION       1
 #define SMAAGather(tex, coord) tex.Gather(LinearSampler, coord, 0)

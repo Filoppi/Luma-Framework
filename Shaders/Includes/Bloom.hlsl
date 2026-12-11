@@ -83,7 +83,7 @@ float get_gaussian_weight(float x)
     return exp(-x * x * rcp(2.0 * sigma * sigma));
 }
 
-float4 bloom_prefilter_ps(float4 pos : SV_Position, float2 texcoord : TEXCOORD) : SV_Target
+float3 sample_gaussian(float2 texcoord)
 {
     // Calculate fractional part and texel center.
     const float f = dot(frac(texcoord * src_size - 0.5), axis);
@@ -106,7 +106,23 @@ float4 bloom_prefilter_ps(float4 pos : SV_Position, float2 texcoord : TEXCOORD) 
     }
 
     // Normalize.
-    csum *= rcp(wsum);
+    return csum * rcp(wsum);
+}
+
+float3 sample_bloom_downsample(float2 texcoord)
+{
+    // Below this width the Gaussian weights can underflow between texels.
+    float3 color;
+    [branch] if (sigma >= 0.0625)
+        color = sample_gaussian(texcoord);
+    else
+        color = tex.SampleLevel(smp, texcoord, 0.0).rgb;
+    return color;
+}
+
+float4 bloom_prefilter_ps(float4 pos : SV_Position, float2 texcoord : TEXCOORD) : SV_Target
+{
+    float3 csum = sample_bloom_downsample(texcoord);
 
     // Apply threshold.
     float3 color = LUMA_BLOOM_THRESHOLD_FUNCTION(csum);
@@ -121,30 +137,7 @@ float4 bloom_prefilter_ps(float4 pos : SV_Position, float2 texcoord : TEXCOORD) 
 
 float4 bloom_downsample_ps(float4 pos : SV_Position, float2 texcoord : TEXCOORD) : SV_Target
 {
-    // Calculate fractional part and texel center.
-    const float f = dot(frac(texcoord * src_size - 0.5), axis);
-    const float2 tc = texcoord - f * inv_src_size * axis;
-
-    float3 csum = 0.0;
-    float wsum = 0.0;
-
-    // Calculate kernel radius.
-    const float radius = ceil(sigma * 3.0);
-
-    // Optimized, we are processing 2 samples per linear texture fetch.
-    for (float i = 1.0 - radius; i <= radius; i += 2.0) {
-        const float w1 = get_gaussian_weight(i - f);
-        const float w2 = get_gaussian_weight(i + 1.0 - f);
-        const float w12 = w1 + w2;
-        const float offset = (i * w1 + (i + 1.0) * w2) / w12;
-        csum += tex.SampleLevel(smp, tc + offset * inv_src_size * axis, 0.0).rgb * w12;
-        wsum += w12;
-    }
-
-    // Normalize.
-    csum *= rcp(wsum);
-
-    return float4(csum, 1.0);
+    return float4(sample_bloom_downsample(texcoord), 1.0);
 }
 
 // Bicubic upsampling in 4 texture fetches.

@@ -3,6 +3,7 @@
 #include "../texture_data/SMAA_AreaTex.h"
 #include "../texture_data/SMAA_SearchTex.h"
 
+#include <bit>
 #include "../includes/callbacks.h"
 #include "../includes/math.h"
 
@@ -827,6 +828,16 @@ void ReleaseSMAAIntermediates(DeviceData& device_data)
    managed_resources.shader_resource_views["smaa_blending_weight_calculation"_h].reset();
 }
 
+void ReleaseSMAAResources(DeviceData& device_data)
+{
+   ReleaseSMAAIntermediates(device_data);
+   auto& resources = device_data.managed_resources;
+   resources.shader_resource_views["smaa_area_tex"_h].reset();
+   resources.shader_resource_views["smaa_search_tex"_h].reset();
+   resources.depth_stencils["smaa_disable_depth_replace_stencil"_h].reset();
+   resources.depth_stencils["smaa_disable_depth_use_stencil"_h].reset();
+}
+
 // "cb_smaa_metrics" (optional) is bound to VS and PS b1, the slot the "Luma_SMAA_impl.hlsl" files declare their metrics cbuffer at.
 void DrawSMAA(ID3D11Device* device, ID3D11DeviceContext* device_context, DeviceData& device_data, ID3D11RenderTargetView* rtv, ID3D11ShaderResourceView* srv_color_tex, ID3D11ShaderResourceView* srv_color_tex_gamma, ID3D11ShaderResourceView* srv_predication_tex = nullptr, ID3D11Buffer* cb_smaa_metrics = nullptr)
 {
@@ -858,9 +869,8 @@ void DrawSMAA(ID3D11Device* device, ID3D11DeviceContext* device_context, DeviceD
    }
 
    // Backup Viewports.
-   UINT num_viewports;
-   device_context->RSGetViewports(&num_viewports, nullptr);
-   std::vector<D3D11_VIEWPORT> viewports_original(num_viewports);
+   UINT num_viewports = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+   std::array<D3D11_VIEWPORT, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> viewports_original;
    device_context->RSGetViewports(&num_viewports, viewports_original.data());
 
    // Backup Rasterizer.
@@ -1078,7 +1088,7 @@ void DrawSMAA(ID3D11Device* device, ID3D11DeviceContext* device_context, DeviceD
    device_context->PSSetShader(ps_original.get(), nullptr, 0);
    device_context->PSSetSamplers(0, ps_samplers_original.size(), ps_samplers_original.data());
    device_context->PSSetShaderResources(0, ps_srvs_original.size(), ps_srvs_original.data());
-   device_context->RSSetViewports(viewports_original.size(), viewports_original.data());
+   device_context->RSSetViewports(num_viewports, viewports_original.data());
    device_context->RSSetState(rasterizer_original.get());
 
    // Release com arrays.
@@ -1086,6 +1096,77 @@ void DrawSMAA(ID3D11Device* device, ID3D11DeviceContext* device_context, DeviceD
    release_com_array(rtvs_original);
    release_com_array(ps_samplers_original);
    release_com_array(ps_srvs_original);
+}
+
+struct SMAAOutputPassData
+{
+   ComPtr<ID3D11ShaderResourceView> srv;
+   ComPtr<ID3D11RenderTargetView> rtv;
+   ComPtr<ID3D11Buffer> metrics;
+   UINT width = 0;
+   UINT height = 0;
+   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+};
+
+// Returns the cached output SRV for the next pass, or nullptr if SMAA could not draw.
+ID3D11ShaderResourceView* DrawSMAAToTexture(ID3D11Device* device, ID3D11DeviceContext* context, DeviceData& device_data, SMAAOutputPassData& data,
+   ID3D11ShaderResourceView* scene, ID3D11ShaderResourceView* depth)
+{
+   if (!scene)
+      return nullptr;
+   const auto ready = [](const auto& shaders, auto hash)
+   {
+      const auto it = shaders.find(hash);
+      return it != shaders.end() && it->second.get();
+   };
+   const auto& vs = device_data.native_vertex_shaders;
+   const auto& ps = device_data.native_pixel_shaders;
+   if (!ready(vs, "SMAA Edge Detection VS"_h) || !ready(vs, "SMAA Blending Weight Calculation VS"_h) || !ready(vs, "SMAA Neighborhood Blending VS"_h) ||
+       !ready(ps, "SMAA Edge Detection PS"_h) || !ready(ps, "SMAA Blending Weight Calculation PS"_h) || !ready(ps, "SMAA Neighborhood Blending PS"_h))
+      return nullptr;
+
+   D3D11_SHADER_RESOURCE_VIEW_DESC view;
+   scene->GetDesc(&view);
+   if (view.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D)
+      return nullptr;
+
+   ComPtr<ID3D11Resource> resource;
+   scene->GetResource(resource.put());
+   ComPtr<ID3D11Texture2D> texture;
+   if (FAILED(resource->QueryInterface(texture.put())))
+      return nullptr;
+   D3D11_TEXTURE2D_DESC desc;
+   texture->GetDesc(&desc);
+   const UINT mip = view.Texture2D.MostDetailedMip;
+   const UINT width = max(1u, desc.Width >> mip);
+   const UINT height = max(1u, desc.Height >> mip);
+   if (data.width != width || data.height != height || data.format != view.Format)
+   {
+      SMAAOutputPassData next;
+      D3D11_TEXTURE2D_DESC target = {};
+      target.Width = width;
+      target.Height = height;
+      target.MipLevels = target.ArraySize = target.SampleDesc.Count = 1;
+      // A matching sRGB RTV encodes the linear blend on write, mirroring the scene SRV's hardware decode.
+      target.Format = view.Format;
+      target.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+      const float metrics[] = {1.f / width, 1.f / height, float(width), float(height)};
+      const CD3D11_BUFFER_DESC cb_desc(sizeof(metrics), D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_IMMUTABLE);
+      const D3D11_SUBRESOURCE_DATA initial = {metrics};
+      ComPtr<ID3D11Texture2D> output;
+      if (FAILED(device->CreateTexture2D(&target, nullptr, output.put())) ||
+          FAILED(device->CreateShaderResourceView(output.get(), nullptr, next.srv.put())) ||
+          FAILED(device->CreateRenderTargetView(output.get(), nullptr, next.rtv.put())) ||
+          FAILED(device->CreateBuffer(&cb_desc, &initial, next.metrics.put())))
+         return nullptr;
+      next.width = width;
+      next.height = height;
+      next.format = view.Format;
+      data = std::move(next);
+   }
+
+   DrawSMAA(device, context, device_data, data.rtv.get(), scene, scene, depth, data.metrics.get());
+   return data.srv.get();
 }
 
 #if ENABLE_RCAS
@@ -1203,24 +1284,88 @@ struct alignas(16) CBLumaBloomData
    float sigma;
 };
 
-// "DrawBloom"'s mip chains, sized from the scene (rebuilt on a scene size or mip count change)
-// TODO: Reorganize this better.
-static struct
+void DrawBloom(ID3D11Device* device, ID3D11DeviceContext* device_context, DeviceData& device_data, ID3D11ShaderResourceView* srv_scene, int nmips, const float* sigmas, ID3D11ShaderResourceView** srv_bloom, UINT reference_height = 0)
 {
-   std::vector<ID3D11RenderTargetView*> rtv_mips_x;
-   std::vector<ID3D11ShaderResourceView*> srv_mips_x;
-   std::vector<ID3D11RenderTargetView*> rtv_mips_y;
-   std::vector<ID3D11ShaderResourceView*> srv_mips_y;
-   UINT last_scene_width = 0;
-   UINT last_scene_height = 0;
-   int last_nmips = -1;
-} draw_bloom_mips;
+   auto& bloom = device_data.bloom;
+   auto& rtv_mips_x = bloom.rtv_mips_x;
+   auto& srv_mips_x = bloom.srv_mips_x;
+   auto& rtv_mips_y = bloom.rtv_mips_y;
+   auto& srv_mips_y = bloom.srv_mips_y;
 
-void DrawBloom(ID3D11Device* device, ID3D11DeviceContext* device_context, DeviceData& device_data, ID3D11ShaderResourceView* srv_scene, int nmips, const float* sigmas, ID3D11ShaderResourceView** srv_bloom)
-{
-   auto& managed_resources = device_data.managed_resources;
+   // Get the scene resource and texture description from the SRV.
+   ComPtr<ID3D11Resource> resource;
+   srv_scene->GetResource(resource.put());
+   ComPtr<ID3D11Texture2D> tex;
+   ensure(resource->QueryInterface(tex.put()), >= 0);
+   D3D11_TEXTURE2D_DESC tex_desc;
+   tex->GetDesc(&tex_desc);
 
-   auto& [rtv_mips_x, srv_mips_x, rtv_mips_y, srv_mips_y, last_scene_width, last_scene_height, last_nmips] = draw_bloom_mips;
+   D3D11_SHADER_RESOURCE_VIEW_DESC scene_view_desc;
+   srv_scene->GetDesc(&scene_view_desc);
+   const UINT scene_mip = scene_view_desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D ? scene_view_desc.Texture2D.MostDetailedMip : 0;
+   const UINT scene_width = max(1u, tex_desc.Width >> scene_mip);
+   const UINT scene_height = max(1u, tex_desc.Height >> scene_mip);
+   const int sigma_count = nmips;
+
+   // With a reference height, the first downsample goes to half of it (whatever the scene resolution is), with the first
+   // blur widened by the same ratio, so every mip covers the same part of the screen as at the reference resolution,
+   // and the sigmas and the mips blend weights keep the exact same meaning (same look at any resolution).
+   // Otherwise the first downsample is a plain 2x.
+   const UINT y_mip0_height = reference_height ? max(1u, reference_height / 2) : max(1u, scene_height / 2);
+   const UINT y_mip0_width = reference_height ? max(1u, static_cast<UINT>(std::lround(static_cast<double>(scene_width) * y_mip0_height / scene_height))) : max(1u, scene_width / 2);
+   const float first_sigma_scale = reference_height ? (static_cast<float>(scene_height) / static_cast<float>(reference_height)) : 1.f;
+   const UINT x_mip0_width = y_mip0_width;
+   const UINT x_mip0_height = scene_height;
+   // The X pass of mip "i" (> 0) reads the Y result of the previous mip, so it keeps its height
+   const auto x_mip_height = [&](UINT i) { return i == 0 ? x_mip0_height : max(1u, y_mip0_height >> (i - 1)); };
+   const UINT limit_dimension = reference_height ? min(y_mip0_width, y_mip0_height) : max(y_mip0_width, y_mip0_height);
+   nmips = std::clamp(nmips, 1, static_cast<int>(std::bit_width(limit_dimension)));
+
+   if (nmips != bloom.mip_count || scene_width != bloom.width || scene_height != bloom.height)
+   {
+      BloomPassData next;
+      tex_desc = {};
+      tex_desc.ArraySize = 1;
+      tex_desc.SampleDesc.Count = 1;
+      tex_desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+      tex_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+      tex_desc.Width = y_mip0_width;
+      tex_desc.Height = y_mip0_height;
+      tex_desc.MipLevels = nmips;
+
+      ComPtr<ID3D11Texture2D> tex_y;
+      *srv_bloom = nullptr;
+      if (FAILED(device->CreateTexture2D(&tex_desc, nullptr, tex_y.put())))
+         return;
+
+      D3D11_RENDER_TARGET_VIEW_DESC rtv_desc = {};
+      rtv_desc.Format = tex_desc.Format;
+      rtv_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+      D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
+      srv_desc.Format = tex_desc.Format;
+      srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+      srv_desc.Texture2D.MipLevels = 1;
+
+      tex_desc.MipLevels = 1;
+      for (int i = 0; i < nmips; ++i)
+      {
+         rtv_desc.Texture2D.MipSlice = srv_desc.Texture2D.MostDetailedMip = i;
+         tex_desc.Width = max(1u, x_mip0_width >> i);
+         tex_desc.Height = x_mip_height(i);
+         if (FAILED(device->CreateRenderTargetView(tex_y.get(), &rtv_desc, next.rtv_mips_y[i].put())) ||
+             FAILED(device->CreateShaderResourceView(tex_y.get(), &srv_desc, next.srv_mips_y[i].put())) ||
+             FAILED(device->CreateTexture2D(&tex_desc, nullptr, tex.put())) ||
+             FAILED(device->CreateRenderTargetView(tex.get(), nullptr, next.rtv_mips_x[i].put())) ||
+             FAILED(device->CreateShaderResourceView(tex.get(), nullptr, next.srv_mips_x[i].put())))
+            return;
+      }
+      next.width = scene_width;
+      next.height = scene_height;
+      next.mip_count = nmips;
+      next.cb = std::move(bloom.cb);
+      next.blend = std::move(bloom.blend);
+      bloom = std::move(next);
+   }
 
    // Backup IA.
    D3D11_PRIMITIVE_TOPOLOGY primitive_topology_original;
@@ -1241,9 +1386,8 @@ void DrawBloom(ID3D11Device* device, ID3D11DeviceContext* device_context, Device
    device_context->PSGetShaderResources(0, 1, ps_srv_original.put());
 
    // Backup Viewports.
-   UINT num_viewports;
-   device_context->RSGetViewports(&num_viewports, nullptr);
-   std::vector<D3D11_VIEWPORT> viewports_original(num_viewports);
+   UINT num_viewports = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+   std::array<D3D11_VIEWPORT, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> viewports_original;
    device_context->RSGetViewports(&num_viewports, viewports_original.data());
 
    // Backup Rasterizer.
@@ -1261,103 +1405,17 @@ void DrawBloom(ID3D11Device* device, ID3D11DeviceContext* device_context, Device
    ComPtr<ID3D11DepthStencilView> dsv_original;
    device_context->OMGetRenderTargets(rtvs_original.size(), rtvs_original.data(), dsv_original.put());
 
-   // Get the scene resource and texture description from the SRV.
-   ComPtr<ID3D11Resource> resource;
-   srv_scene->GetResource(resource.put());
-   ComPtr<ID3D11Texture2D> tex;
-   ensure(resource->QueryInterface(tex.put()), >= 0);
-   D3D11_TEXTURE2D_DESC tex_desc;
-   tex->GetDesc(&tex_desc);
-
-   const auto scene_width = tex_desc.Width;
-   const auto scene_height = tex_desc.Height;
-
-   // The bloom mips are sized from the scene; reset them when the scene size or mip count changes
-   // Needed for proper support of the new resource scaling feature.
-   if (nmips != last_nmips || scene_width != last_scene_width || scene_height != last_scene_height)
-   {
-      ResetCOMArray(rtv_mips_x);
-      ResetCOMArray(srv_mips_x);
-      ResetCOMArray(rtv_mips_y);
-      ResetCOMArray(srv_mips_y);
-
-      rtv_mips_x.resize(nmips);
-      srv_mips_x.resize(nmips);
-      rtv_mips_y.resize(nmips);
-      srv_mips_y.resize(nmips);
-
-      last_nmips = nmips;
-      last_scene_width = scene_width;
-      last_scene_height = scene_height;
-   }
-
-   const UINT x_mip0_width = tex_desc.Width / 2;
-   const UINT x_mip0_height = tex_desc.Height;
-
-   const UINT y_mip0_width = tex_desc.Width / 2;
-   const UINT y_mip0_height = tex_desc.Height / 2;
-
-   // Create Y MIPs and views.
-   [[unlikely]] if (!rtv_mips_y[0])
-   {
-      tex_desc.Width = y_mip0_width;
-      tex_desc.Height = y_mip0_height;
-      tex_desc.MipLevels = nmips;
-      tex_desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-      tex_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-      ensure(device->CreateTexture2D(&tex_desc, nullptr, tex.put()), >= 0);
-
-      D3D11_RENDER_TARGET_VIEW_DESC rtv_desc = {};
-      rtv_desc.Format = tex_desc.Format;
-      rtv_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-
-      D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
-      srv_desc.Format = tex_desc.Format;
-      srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-      srv_desc.Texture2D.MipLevels = 1;
-
-      for (int i = 0; i < nmips; ++i)
-      {
-          rtv_desc.Texture2D.MipSlice = i;
-          ensure(device->CreateRenderTargetView(tex.get(), &rtv_desc, &rtv_mips_y[i]), >= 0);
-          srv_desc.Texture2D.MostDetailedMip = i;
-          ensure(device->CreateShaderResourceView(tex.get(), &srv_desc, &srv_mips_y[i]), >= 0);
-      }
-   }
-
-   // Create X MIPs and views.
-   [[unlikely]] if (!rtv_mips_x[0])
-   {
-      // Create X MIP0 and views.
-      tex_desc.Width = x_mip0_width;
-      tex_desc.Height = x_mip0_height;
-      tex_desc.MipLevels = 1;
-      ensure(device->CreateTexture2D(&tex_desc, nullptr, tex.put()), >= 0);
-      ensure(device->CreateRenderTargetView(tex.get(), nullptr, &rtv_mips_x[0]), >= 0);
-      ensure(device->CreateShaderResourceView(tex.get(), nullptr, &srv_mips_x[0]), >= 0);
-
-      // Create rest of X MIPs and views.
-      for (UINT i = 1; i < nmips; ++i)
-      {
-         tex_desc.Width = max(1u, x_mip0_width >> i);
-         tex_desc.Height = max(1u, x_mip0_height >> i);
-         ensure(device->CreateTexture2D(&tex_desc, nullptr, tex.put()), >= 0);
-         ensure(device->CreateRenderTargetView(tex.get(), nullptr, &rtv_mips_x[i]), >= 0);
-         ensure(device->CreateShaderResourceView(tex.get(), nullptr, &srv_mips_x[i]), >= 0);
-      }
-   }
-
    // Create bloom CB.
    //
 
-   [[unlikely]] if (!managed_resources.buffers["luma_bloom_cb"_h])
+   [[unlikely]] if (!bloom.cb)
    {
       D3D11_BUFFER_DESC buffer_desc = {};
       buffer_desc.ByteWidth = sizeof(CBLumaBloomData);
       buffer_desc.Usage = D3D11_USAGE_DYNAMIC;
       buffer_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
       buffer_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-      ensure(device->CreateBuffer(&buffer_desc, nullptr, managed_resources.buffers["luma_bloom_cb"_h].put()), >= 0);
+      ensure(device->CreateBuffer(&buffer_desc, nullptr, bloom.cb.put()), >= 0);
    }
 
    CBLumaBloomData cb_data;
@@ -1365,9 +1423,9 @@ void DrawBloom(ID3D11Device* device, ID3D11DeviceContext* device_context, Device
    auto update_constant_buffer = [&]()
    {
       D3D11_MAPPED_SUBRESOURCE mapped_subresource;
-      ensure(device_context->Map(managed_resources.buffers["luma_bloom_cb"_h].get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped_subresource), >= 0);
+      ensure(device_context->Map(bloom.cb.get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped_subresource), >= 0);
       std::memcpy(mapped_subresource.pData, &cb_data, sizeof(CBLumaBloomData));
-      device_context->Unmap(managed_resources.buffers["luma_bloom_cb"_h].get(), 0);
+      device_context->Unmap(bloom.cb.get(), 0);
    };
 
    //
@@ -1383,15 +1441,17 @@ void DrawBloom(ID3D11Device* device, ID3D11DeviceContext* device_context, Device
    cb_data.src_size = float2(scene_width, scene_height);
    cb_data.inv_src_size = float2(1.0f / cb_data.src_size.x, 1.0f / cb_data.src_size.y);
    cb_data.axis = float2(1.0f, 0.0f);
-   cb_data.sigma = sigmas[0];
+   // The first blur runs in scene texels (in both passes), so it's scaled to keep its size relative to the reference resolution
+   cb_data.sigma = sigmas[0] * first_sigma_scale;
    update_constant_buffer();
 
    // Bindings.
+   device_context->OMSetBlendState(nullptr, nullptr, UINT_MAX);
    device_context->OMSetRenderTargets(1, &rtv_mips_x[0], nullptr);
    device_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
    device_context->VSSetShader(device_data.native_vertex_shaders.at(Math::CompileTimeStringHash("Bloom VS")).get(), nullptr, 0);
    device_context->PSSetShader(device_data.native_pixel_shaders.at(Math::CompileTimeStringHash("Bloom Downsample PS")).get(), nullptr, 0);
-   device_context->PSSetConstantBuffers(11, 1, &managed_resources.buffers["luma_bloom_cb"_h]);
+   device_context->PSSetConstantBuffers(11, 1, &bloom.cb);
    const std::array ps_samplers = { device_data.sampler_state_linear.get() };
    device_context->PSSetSamplers(0, ps_samplers.size(), ps_samplers.data());
    device_context->PSSetShaderResources(0, 1, &srv_scene);
@@ -1402,7 +1462,7 @@ void DrawBloom(ID3D11Device* device, ID3D11DeviceContext* device_context, Device
    device_context->Draw(3, 0);
    Trace::CustomDraw(device_context, "Luma Bloom Downsample X", 3);
 
-   std::vector<D3D11_VIEWPORT> viewports_y(nmips);
+   std::array<D3D11_VIEWPORT, D3D11_REQ_MIP_LEVELS> viewports_y = {};
    viewports_y[0].Width = y_mip0_width;
    viewports_y[0].Height = y_mip0_height;
 
@@ -1433,13 +1493,13 @@ void DrawBloom(ID3D11Device* device, ID3D11DeviceContext* device_context, Device
    for (UINT i = 1; i < nmips; ++i)
    {
       viewport_x.Width = max(1u, x_mip0_width >> i);
-      viewport_x.Height = max(1u, x_mip0_height >> i);
+      viewport_x.Height = x_mip_height(i);
 
       // Update CB.
       cb_data.src_size = float2(viewports_y[i - 1].Width, viewports_y[i - 1].Height);
       cb_data.axis = float2(1.0f, 0.0f);
       cb_data.inv_src_size = float2(1.0f / cb_data.src_size.x, 1.0f / cb_data.src_size.y);
-      cb_data.sigma = sigmas[i];
+      cb_data.sigma = sigmas[min(i, static_cast<UINT>(sigma_count - 1))];
       update_constant_buffer();
 
       // Bindings.
@@ -1477,13 +1537,13 @@ void DrawBloom(ID3D11Device* device, ID3D11DeviceContext* device_context, Device
 
    device_context->PSSetShader(device_data.native_pixel_shaders.at("Bloom Upsample PS"_h).get(), nullptr, 0);
    
-   [[unlikely]] if (!managed_resources.blends["luma_bloom_blend"_h])
+   [[unlikely]] if (!bloom.blend)
    {
       CD3D11_BLEND_DESC blend_desc(D3D11_DEFAULT);
       blend_desc.RenderTarget[0].BlendEnable = TRUE;
       blend_desc.RenderTarget[0].SrcBlend = D3D11_BLEND_BLEND_FACTOR;
       blend_desc.RenderTarget[0].DestBlend = D3D11_BLEND_BLEND_FACTOR;
-      ensure(device->CreateBlendState(&blend_desc, managed_resources.blends["luma_bloom_blend"_h].put()), >= 0);
+      ensure(device->CreateBlendState(&blend_desc, bloom.blend.put()), >= 0);
    }
    
    for (int i = nmips - 1; i > 0; --i)
@@ -1500,7 +1560,7 @@ void DrawBloom(ID3D11Device* device, ID3D11DeviceContext* device_context, Device
        device_context->OMSetRenderTargets(1, &rtv_mips_y[i - 1], nullptr);
        device_context->PSSetShaderResources(0, 1, &srv_mips_y[i]);
        device_context->RSSetViewports(1, &viewports_y[i - 1]);
-       device_context->OMSetBlendState(managed_resources.blends["luma_bloom_blend"_h].get(), blend_factor, UINT_MAX);
+       device_context->OMSetBlendState(bloom.blend.get(), blend_factor, UINT_MAX);
 
        device_context->Draw(3, 0);
        Trace::CustomDraw(device_context, "Luma Bloom Upsample", 3);
@@ -1509,7 +1569,7 @@ void DrawBloom(ID3D11Device* device, ID3D11DeviceContext* device_context, Device
    //
 
    // Return the final bloom.
-   *srv_bloom = srv_mips_y[0];
+   *srv_bloom = srv_mips_y[0].get();
    (*srv_bloom)->AddRef();
 
    // Restore.
@@ -1521,20 +1581,9 @@ void DrawBloom(ID3D11Device* device, ID3D11DeviceContext* device_context, Device
    device_context->PSSetConstantBuffers(11, 1, &cb_orginal);
    device_context->PSSetSamplers(0, 1, &ps_sampler_original);
    device_context->PSSetShaderResources(0, 1, &ps_srv_original);
-   device_context->RSSetViewports(viewports_original.size(), viewports_original.data());
+   device_context->RSSetViewports(num_viewports, viewports_original.data());
    device_context->RSSetState(rasterizer_original.get());
 
    // Release com arrays.
    ResetCOMArray(rtvs_original);
-
-   auto reset_mips = [&]()
-   {
-       ResetCOMArray(rtv_mips_x);
-       ResetCOMArray(srv_mips_x);
-       ResetCOMArray(rtv_mips_y);
-       ResetCOMArray(srv_mips_y);
-   };
-
-   LumaCallbacks::on_destroy_device.try_emplace("luma_bloom"_h, reset_mips);
-   LumaCallbacks::on_init_swapchain.try_emplace("luma_bloom"_h, reset_mips);
 }

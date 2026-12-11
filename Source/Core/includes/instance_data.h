@@ -76,6 +76,17 @@ enum class ShaderCustomDepthStencilType
    IgnoreTestDepth_IgnoreStencil,
 };
 
+struct BloomPassData
+{
+   std::array<ComPtr<ID3D11RenderTargetView>, D3D11_REQ_MIP_LEVELS> rtv_mips_x, rtv_mips_y;
+   std::array<ComPtr<ID3D11ShaderResourceView>, D3D11_REQ_MIP_LEVELS> srv_mips_x, srv_mips_y;
+   UINT width = 0;
+   UINT height = 0;
+   int mip_count = 0;
+   ComPtr<ID3D11Buffer> cb;
+   ComPtr<ID3D11BlendState> blend;
+};
+
 // Applies to command lists and command queue (DirectX 11 command list and deferred or immediate contexts, though usually it's for "ID3D11DeviceContext").
 // All runtime states are thread safe as long as they were in the original implementation.
 struct __declspec(uuid("90d9d05b-fdf5-44ee-8650-3bfd0810667a")) CommandListData
@@ -542,6 +553,7 @@ struct __declspec(uuid("cfebf6d4-d184-4e1a-ac14-09d088e560ca")) DeviceData
    }
 
    ManagedResources managed_resources;
+   BloomPassData bloom;
 };
 
 struct __declspec(uuid("c5805458-2c02-4ebf-b139-38b85118d971")) SwapchainData
