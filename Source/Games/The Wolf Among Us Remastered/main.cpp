@@ -167,7 +167,7 @@ public:
       // or make a copy of it in c++ (making sure it's mirrored to hlsl), and define "LUMA_GAME_CB_STRUCTS" to avoid it being re-defined.
       //
       // Set "device_data.cb_luma_global_settings_dirty" to true if you changed values and need a re-upload to the GPU before OnPresent() (i.e. during OnDrawOrDispatch()).
-      default_luma_global_game_settings.HighlightsRolloffStrength = cb_luma_global_settings.GameSettings.HighlightsRolloffStrength = 1.5f;
+      default_luma_global_game_settings.HighlightsRolloffStrength = cb_luma_global_settings.GameSettings.HighlightsRolloffStrength = 1.f;
       default_luma_global_game_settings.HighlightsRolloffMode = cb_luma_global_settings.GameSettings.HighlightsRolloffMode = 0;
       default_luma_global_game_settings.BloomType = cb_luma_global_settings.GameSettings.BloomType = 0;
       default_luma_global_game_settings.BloomMatchVanilla = cb_luma_global_settings.GameSettings.BloomMatchVanilla = 1;
@@ -692,7 +692,7 @@ public:
       reshade::api::effect_runtime* runtime = nullptr;
       
       // Draw whatever ImGui to let users modify settings.
-      if (ImGui::SliderFloat("Highlights Rolloff Strength", &cb_luma_global_settings.GameSettings.HighlightsRolloffStrength, 1.f, 4.f, "%.2f"))
+      if (ImGui::SliderFloat("Highlights Rolloff Strength", &cb_luma_global_settings.GameSettings.HighlightsRolloffStrength, 0.6f, 4.f, "%.2f"))
          reshade::set_config_value(runtime, NAME, "HighlightsRolloffStrength", cb_luma_global_settings.GameSettings.HighlightsRolloffStrength);
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
          ImGui::SetTooltip("How strongly highlights above SDR white are compressed toward your peak brightness. Higher = softer, earlier rolloff.");
