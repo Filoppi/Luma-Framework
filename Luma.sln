@@ -45,6 +45,8 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Graphics Analyzer", "Source
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Thumper", "Source\Games\Thumper\Thumper.vcxproj", "{3C99EF50-7B5C-475C-9E13-F451F0D7A3A1}"
 EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "The Wolf Among Us Remastered", "Source\Games\The Wolf Among Us Remastered\The Wolf Among Us Remastered.vcxproj", "{9DAA22C8-4694-48EA-A228-7BFAC7DE184B}"
+EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Burnout Paradise Remastered", "Source\Games\Burnout Paradise Remastered\Burnout Paradise Remastered.vcxproj", "{5671B4DE-DD84-4FCC-890F-D5B7F5437E42}"
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Final Fantasy XV", "Source\Games\Final Fantasy XV\Final Fantasy XV.vcxproj", "{8EF11F8D-FD8B-45E1-888E-CEEA5FFB316E}"
@@ -452,6 +454,18 @@ Global
 		{3C99EF50-7B5C-475C-9E13-F451F0D7A3A1}.Test-Release|Win32.ActiveCfg = Test-Release|x64
 		{3C99EF50-7B5C-475C-9E13-F451F0D7A3A1}.Test-Release|x64.ActiveCfg = Test-Release|x64
 		{3C99EF50-7B5C-475C-9E13-F451F0D7A3A1}.Test-Release|x64.Build.0 = Test-Release|x64
+		{9DAA22C8-4694-48EA-A228-7BFAC7DE184B}.Development-Debug|Win32.ActiveCfg = Development-Debug|x64
+		{9DAA22C8-4694-48EA-A228-7BFAC7DE184B}.Development-Debug|x64.ActiveCfg = Development-Debug|x64
+		{9DAA22C8-4694-48EA-A228-7BFAC7DE184B}.Development-Debug|x64.Build.0 = Development-Debug|x64
+		{9DAA22C8-4694-48EA-A228-7BFAC7DE184B}.Development-Release|Win32.ActiveCfg = Development-Release|x64
+		{9DAA22C8-4694-48EA-A228-7BFAC7DE184B}.Development-Release|x64.ActiveCfg = Development-Release|x64
+		{9DAA22C8-4694-48EA-A228-7BFAC7DE184B}.Development-Release|x64.Build.0 = Development-Release|x64
+		{9DAA22C8-4694-48EA-A228-7BFAC7DE184B}.Publishing-Release|Win32.ActiveCfg = Publishing-Release|x64
+		{9DAA22C8-4694-48EA-A228-7BFAC7DE184B}.Publishing-Release|x64.ActiveCfg = Publishing-Release|x64
+		{9DAA22C8-4694-48EA-A228-7BFAC7DE184B}.Publishing-Release|x64.Build.0 = Publishing-Release|x64
+		{9DAA22C8-4694-48EA-A228-7BFAC7DE184B}.Test-Release|Win32.ActiveCfg = Test-Release|x64
+		{9DAA22C8-4694-48EA-A228-7BFAC7DE184B}.Test-Release|x64.ActiveCfg = Test-Release|x64
+		{9DAA22C8-4694-48EA-A228-7BFAC7DE184B}.Test-Release|x64.Build.0 = Test-Release|x64
 		{5671B4DE-DD84-4FCC-890F-D5B7F5437E42}.Development-Debug|Win32.ActiveCfg = Development-Debug|Win32
 		{5671B4DE-DD84-4FCC-890F-D5B7F5437E42}.Development-Debug|Win32.Build.0 = Development-Debug|Win32
 		{5671B4DE-DD84-4FCC-890F-D5B7F5437E42}.Development-Debug|x64.ActiveCfg = Development-Debug|Win32
@@ -1100,6 +1114,7 @@ Global
 		{6D7FE62D-347F-4331-AD21-82672EA4E434} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
 		{08143144-3ABB-D7B3-815C-7B798924E8E6} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
 		{3C99EF50-7B5C-475C-9E13-F451F0D7A3A1} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
+		{9DAA22C8-4694-48EA-A228-7BFAC7DE184B} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
 		{5671B4DE-DD84-4FCC-890F-D5B7F5437E42} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
 		{8EF11F8D-FD8B-45E1-888E-CEEA5FFB316E} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
 		{D58EB0ED-8EFA-4DB0-B2AD-B2D2A098873E} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
