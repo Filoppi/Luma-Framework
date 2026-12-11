@@ -172,7 +172,6 @@ public:
       default_luma_global_game_settings.BloomType = cb_luma_global_settings.GameSettings.BloomType = 0;
       default_luma_global_game_settings.BloomMatchVanilla = cb_luma_global_settings.GameSettings.BloomMatchVanilla = 1;
       default_luma_global_game_settings.LumaBloomIntensity = cb_luma_global_settings.GameSettings.LumaBloomIntensity = 1.f;
-      default_luma_global_game_settings.VideoHDRBoost = cb_luma_global_settings.GameSettings.VideoHDRBoost = 0.5f;
 
       // The display composition: Luma's (included unchanged) plus the HDR10 encoding ("Luma_TWAU_DisplayComposition.hlsl")
       // Its HDR10 variant (PQ, reading the mod's float scene) is swapped in once the swapchain is known to be HDR10 (see "OnDrawOrDispatch()"):
@@ -685,7 +684,6 @@ public:
       if (cb_luma_global_settings.GameSettings.BloomType > 1) cb_luma_global_settings.GameSettings.BloomType = 1;
       reshade::get_config_value(runtime, NAME, "BloomMatchVanilla", cb_luma_global_settings.GameSettings.BloomMatchVanilla);
       reshade::get_config_value(runtime, NAME, "LumaBloomIntensity", cb_luma_global_settings.GameSettings.LumaBloomIntensity);
-      reshade::get_config_value(runtime, NAME, "VideoHDRBoost", cb_luma_global_settings.GameSettings.VideoHDRBoost);
       reshade::get_config_value(runtime, NAME, "RCASSharpness", g_rcas_sharpness);
    }
 
@@ -711,12 +709,6 @@ public:
          ImGui::SetTooltip("Max Channel keeps colors' hue and saturation. Per Channel lets very bright colors shift toward yellow/white like the original game's clipping.");
       DrawResetButton(cb_luma_global_settings.GameSettings.HighlightsRolloffMode, default_luma_global_game_settings.HighlightsRolloffMode, "HighlightsRolloffMode", runtime);
 
-
-      if (ImGui::SliderFloat("Video HDR Boost", &cb_luma_global_settings.GameSettings.VideoHDRBoost, 0.f, 1.f, "%.2f"))
-         reshade::set_config_value(runtime, NAME, "VideoHDRBoost", cb_luma_global_settings.GameSettings.VideoHDRBoost);
-      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-         ImGui::SetTooltip("Expands the behind-the-scenes videos (Extras) to HDR. 0 = original SDR.");
-      DrawResetButton(cb_luma_global_settings.GameSettings.VideoHDRBoost, default_luma_global_game_settings.VideoHDRBoost, "VideoHDRBoost", runtime);
 
       const char* bloom_type_items[] = { "Game", "Luma" };
       int bloom_type = static_cast<int>(cb_luma_global_settings.GameSettings.BloomType);
