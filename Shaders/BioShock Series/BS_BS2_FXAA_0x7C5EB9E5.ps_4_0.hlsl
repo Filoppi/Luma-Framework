@@ -1,6 +1,5 @@
 #include "Includes/Common.hlsl"
-#include "../Includes/DICE.hlsl"
-#include "../Includes/Reinhard.hlsl"
+#include "Includes/Tonemap.hlsl"
 
 cbuffer _Globals : register(b0)
 {
@@ -27,7 +26,7 @@ void main(
   FXAAEnabled = !LumaSettings.GameSettings.SMAAEnabled;
 #endif
 
-  if (FXAAEnabled)
+  if (!FXAAEnabled)
   {
     // FXAA is applied in the game's tonemap shader, so we don't need to do anything here
     o0.rgb = s_framebuffer.Load(v0.xyz).rgb;
@@ -41,7 +40,7 @@ void main(
     r3.xyzw = s_framebuffer.Sample(s_framebuffer_s, v2.xy).xyzw;
     r4.xyzw = s_framebuffer.Sample(s_framebuffer_s, w2.xy).xyzw;
     r5.xyzw = s_framebuffer.Sample(s_framebuffer_s, v3.xy).xyzw;
-    // Luma: fixed BT.601 luminance coeffs, and the fact that they were calculated in gamma space // TODO: fix more of these (e.g. bloom?)
+    // Luma: fixed BT.601 luminance coeffs, and the fact that they were calculated in gamma space
     r1.x = linear_to_gamma1(max(GetLuminance(gamma_to_linear(r1.xyz, GCT_MIRROR)), 0.0));
     r1.y = linear_to_gamma1(max(GetLuminance(gamma_to_linear(r2.xyz, GCT_MIRROR)), 0.0));
     r1.z = linear_to_gamma1(max(GetLuminance(gamma_to_linear(r3.xyz, GCT_MIRROR)), 0.0));
@@ -88,52 +87,18 @@ void main(
     r1.x = (r0.w < r2.y);
     r0.w = (r2.z < r0.w);
     r0.w = asfloat(asint(r0.w) | asint(r1.x));
-    if (r0.w != 0) {
+    if (r0.w != 0)
       o0.xyz = 0.5 * r1.yzw;
-    } else {
+    else
       o0.xyz = r0.xyz;
-    }
   }
 
-// In vanilla this would have happened in the actual TM shader, and all later passes would clipped too (so multiple stacked layers of clipping), but this should be similar enough, even if slightly better
-#if TONEMAP_TYPE == 0
-  o0.rgb = saturate(o0.rgb);
-#endif
+  // Always decode with 2.2, even if the tonemap pass encoded with 2.4 ("FIX_BLOOM_BLUR"), as 2.2 is what the image will be displayed with,
+  // so we tonemap the same linear values the tonemap pass would have tonemapped if FXAA was off.
+  float gamma = 2.2;
 
-#if TONEMAP_TYPE == 1 || UI_DRAW_TYPE == 2 || DEFAULT_GAMMA_RAMP_EMULATION_MODE > 0
-  o0.rgb = gamma_to_linear(o0.rgb, GCT_MIRROR);
-  
-#if DEFAULT_GAMMA_RAMP_EMULATION_MODE > 0 // TODO: apply this on UI too?
-  // Apply an approximation of the gamma ramp the game came with (the game defaulted to a secondary gamma of 1.2, making everything brighter). Theoretically this was applied on gamma space images, but the math result is the same is linear too.
-#if DEFAULT_GAMMA_RAMP_EMULATION_MODE >= 2 // Vanilla like, per channel (decreases saturation given that it brightnes up values)
-  o0.rgb = pow(abs(o0.rgb), 1.0 / 1.2) * sign(o0.rgb);
-#else // Do this by luminance to avoid crushing channels and shifting hues (desaturating)
-  o0.rgb = RestoreLuminance(o0.rgb, pow(max(GetLuminance(o0.rgb), 0.0), 1.0 / 1.2));
-#endif // DEFAULT_GAMMA_RAMP_EMULATION_MODE >= 2
-#endif // DEFAULT_GAMMA_RAMP_EMULATION_MODE > 0
-
-#if TONEMAP_TYPE == 1 // The game does quite a few passes between the actual "tonemap" shader and FXAA, so tonemap here to avoid going beyond the peak etc
-  const float paperWhite = LumaSettings.GamePaperWhiteNits / sRGB_WhiteLevelNits;
-  const float peakWhite = LumaSettings.PeakWhiteNits / sRGB_WhiteLevelNits;
-  // DICE doesn't look good in SDR so fall back on Reinhard
-  if (LumaSettings.DisplayMode == 1)
-  {
-    bool perChannel = true; // TODO: expose as TONEMAP_TYPE or something. They both look good, but per channel is more reliable in general
-    DICESettings settings = DefaultDICESettings(perChannel ? DICE_TYPE_BY_CHANNEL_PQ : DICE_TYPE_BY_LUMINANCE_PQ_CORRECT_CHANNELS_BEYOND_PEAK_WHITE);
-    o0.rgb = DICETonemap(o0.rgb * paperWhite, peakWhite, settings) / paperWhite;
-  }
-  else
-  {
-    // Don't tonemap below 0.5 in SDR (as opposed to "MidGray", even if 0.5 is meaningless in linear), to preserve an identical look on shadow as vanilla (saturated), and to avoid desaturation on highlights (the game was raw clippied)
-    float shoulderStart = 0.5;
-    o0.rgb = Reinhard::ReinhardAdvanced(o0.rgb, shoulderStart, FLT_MAX, peakWhite / paperWhite);
-  }
-#endif
-
-#if UI_DRAW_TYPE == 2 // Scale by the inverse of the relative UI brightness so we can draw the UI at brightness 1x and then multiply it back to its intended range
-  o0.rgb *= LumaSettings.GamePaperWhiteNits / LumaSettings.UIPaperWhiteNits;
-#endif
-
-  o0.rgb = linear_to_gamma(o0.rgb, GCT_MIRROR);
-#endif // TONEMAP_TYPE <= 1 || UI_DRAW_TYPE == 2 || DEFAULT_GAMMA_RAMP_EMULATION_MODE > 0
+  // Check in case the variable was one frame late (avoids skipping TM or double TM in a frame)
+  const bool forceVanillaSDR = LumaSettings.DisplayMode == 1 && ShouldForceSDR(v1.xy);
+  if (LumaSettings.GameSettings.FXAAActive)
+    o0.rgb = BioShockTonemap(o0.rgb, forceVanillaSDR, false, gamma);
 }

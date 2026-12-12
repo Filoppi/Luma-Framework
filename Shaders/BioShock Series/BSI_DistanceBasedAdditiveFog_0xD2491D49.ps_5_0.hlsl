@@ -1,3 +1,5 @@
+#include "Includes/Fog.hlsl"
+
 cbuffer _Globals : register(b0)
 {
   float4 SharedFogParameter0 : packoffset(c0);
@@ -26,9 +28,10 @@ SamplerState AmbientShadowBuffer_s : register(s1);
 Texture2D<float4> AmbientShadowBuffer : register(t0);
 Texture2D<float4> SceneDepthTexture : register(t1);
 
+Texture2D<float4> sceneTexture : register(t2);
+
 #define cmp
 
-// TODO: port fog fix from BS2
 void main(
   float2 v0 : TEXCOORD0,
   float2 w0 : TEXCOORD1,
@@ -36,8 +39,8 @@ void main(
   out float4 o0 : SV_Target0)
 {
   float4 r0,r1,r2;
-  r0.x = SceneDepthTexture.SampleLevel(SceneDepthTexture_s, v0.xy, 0).x;
-  r0.x = min(0.999000013, r0.x);
+  const float depth = SceneDepthTexture.SampleLevel(SceneDepthTexture_s, v0.xy, 0).x;
+  r0.x = min(0.999000013, depth);
   r0.x = r0.x * MinZ_MaxZRatio.z + -MinZ_MaxZRatio.w;
   r0.x = 1 / r0.x;
   r0.y = dot(v1.xyz, v1.xyz);
@@ -60,7 +63,14 @@ void main(
   r0.x = r0.x / r0.z;
   r0.x = exp2(-r0.x);
   r0.x = min(1, r0.x);
-  r0.z = 1 + -r0.x;
+  // Scale opacity like BS1/2, then convert back to transmission for Infinite's blend.
+  const float intensity = LumaSettings.GameSettings.FogIntensity;
+  r0.z = 1.0 - r0.x;
+  if (intensity != 1.0)
+  {
+    r0.z = intensity > 0.0 ? pow(r0.z, rcp(intensity)) : 0.0;
+    r0.x = 1.0 - r0.z;
+  }
   r0.w = -SharedFogParameter0.z + r0.y;
   r0.w = saturate(SharedFogParameter3.w * r0.w);
   r0.w = r0.w * r0.w;
@@ -72,7 +82,8 @@ void main(
   r2.xyz = HalfExponentialFogColorPlusLightInscatteringColor.xyz + -SharedFogParameter1.xyz;
   r2.xyz = r0.www * r2.xyz + SharedFogParameter1.xyz;
   r1.xyz = r0.yyy ? r2.xyz : r1.xyz;
-  o0.xyz = r1.xyz * r0.zzz;
+  const float4 fog = float4(r1.xyz, r0.z); // Luma: Keep the fog color and opacity before applying ambient shadow.
+  o0.xyz = fog.rgb * fog.a;
   r0.y = AmbientShadowBuffer.Sample(AmbientShadowBuffer_s, w0.xy).x;
   r0.y = 1 + -r0.y;
   r0.z = log2(abs(r0.y));
@@ -83,7 +94,16 @@ void main(
   r0.z = ShadowBlendParams.y * -r0.z + 1;
   r0.y = r0.y ? 1 : r0.z;
   o0.w = r0.x * r0.y;
-#if 0 // Disable fog
-  o0.xyz = 0;
+
+#if ENABLE_LUMA
+  if (LumaSettings.GameSettings.FogCorrectionIntensity > 0.0 && intensity > 0.0 && r0.x < 1.0)
+  {
+    const float3 background = sceneTexture.SampleLevel(SceneDepthTexture_s, v0.xy, 0).rgb;
+    const float3 transmitted = background * o0.a;
+    // Ambient shadow also affects the scene without fog.
+    const float3 corrected = CorrectFog(background * r0.y, transmitted + o0.rgb, fog, depth);
+    // The ONE/SRC_ALPHA blend adds the transmitted scene back.
+    o0.rgb = corrected - transmitted;
+  }
 #endif
 }

@@ -13,5 +13,6 @@ cbuffer SMAAMetrics : register(b1)
 #define SMAA_COLOR_EDGE_SAMPLE(tex, uv) linear_to_gamma(SMAASamplePoint(tex, uv).rgb, GCT_MIRROR)
 #define SMAA_PRESET_ULTRA
 #define SMAA_PREDICATION       1
+#define SMAA_PREDICATION_RELATIVE_DEPTH(z) (1.0 - (z)) // Luma: Forward Z, far plane at approximately infinity.
 #define SMAAGather(tex, coord) tex.Gather(LinearSampler, coord, 0)
 #include "../Includes/SMAA_Passes.hlsl"

@@ -1,0 +1,71 @@
+#include "Common.hlsl"
+#include "../../Includes/DICE.hlsl"
+#include "../../Includes/Reinhard.hlsl"
+
+// This is exclusively for BS2
+#if GAME_BIOSHOCK != 2
+#undef DEFAULT_GAMMA_RAMP_EMULATION_MODE
+#define DEFAULT_GAMMA_RAMP_EMULATION_MODE 0
+#endif
+
+// BioShock 1 and BioShock 2
+float3 BioShockTonemap(float3 o0, bool forceVanillaSDR, bool linearInOut = false, float gamma = 2.2)
+{
+// In vanilla this would have happened in the actual TM shader, and all later passes would clipped too (so multiple stacked layers of clipping), but this should be similar enough, even if slightly better
+#if TONEMAP_TYPE == 0
+  o0.rgb = saturate(o0.rgb);
+#endif
+
+#if TONEMAP_TYPE == 1 || UI_DRAW_TYPE == 2 || DEFAULT_GAMMA_RAMP_EMULATION_MODE > 0
+  if (!linearInOut)
+    o0.rgb = gamma_to_linear(o0.rgb, GCT_MIRROR, gamma);
+
+#if ENABLE_HDR_BOOST // The game doesn't have many bright highlights, the dynamic range is relatively low, this helps alleviate that
+  if (LumaSettings.DisplayMode == 1 && !forceVanillaSDR)
+  {
+    float normalizationPoint = 0.025; // Found empyrically
+    float fakeHDRIntensity = 0.08;
+    float saturationBoost = 0.25;
+    o0.rgb = BT2020_To_BT709(FakeHDR(BT709_To_BT2020(o0.rgb), normalizationPoint, fakeHDRIntensity, saturationBoost, 0, CS_BT2020));
+  }
+#endif
+  
+#if DEFAULT_GAMMA_RAMP_EMULATION_MODE > 0 // TODO: apply this on UI too? Not a big deal...
+  // Apply an approximation of the gamma ramp the game came with (the game defaulted to a secondary gamma of 1.2, making everything brighter). Theoretically this was applied on gamma space images, but the math result is the same is linear too.
+#if DEFAULT_GAMMA_RAMP_EMULATION_MODE >= 2 // Vanilla like, per channel (decreases saturation given that it brightnes up values)
+  o0.rgb = pow(abs(o0.rgb), 1.0 / 1.2) * sign(o0.rgb);
+#else // Do this by luminance to avoid crushing channels and shifting hues (desaturating)
+  o0.rgb = RestoreLuminance(o0.rgb, pow(max(GetLuminance(o0.rgb), 0.0), 1.0 / 1.2));
+#endif // DEFAULT_GAMMA_RAMP_EMULATION_MODE >= 2
+#endif // DEFAULT_GAMMA_RAMP_EMULATION_MODE > 0
+
+#if TONEMAP_TYPE == 1 // The game does quite a few passes between the actual "tonemap" shader and FXAA, so tonemap here to avoid going beyond the peak etc
+  const float paperWhite = LumaSettings.GamePaperWhiteNits / sRGB_WhiteLevelNits;
+  const float peakWhite = LumaSettings.PeakWhiteNits / sRGB_WhiteLevelNits;
+  // DICE doesn't look good in SDR so fall back on Reinhard
+  if (forceVanillaSDR)
+    o0.rgb = saturate(o0.rgb);
+  else if (LumaSettings.DisplayMode == 1)
+  {
+    bool perChannel = true;
+    DICESettings settings = DefaultDICESettings(perChannel ? DICE_TYPE_BY_CHANNEL_PQ : DICE_TYPE_BY_LUMINANCE_PQ_CORRECT_CHANNELS_BEYOND_PEAK_WHITE);
+    o0.rgb = DICETonemap(o0.rgb * paperWhite, peakWhite, settings) / paperWhite;
+  }
+  else
+  {
+    // Don't tonemap below 0.5 in SDR (as opposed to "MidGray", even if 0.5 is meaningless in linear), to preserve an identical look on shadow as vanilla (saturated), and to avoid desaturation on highlights (the game was raw clippied)
+    float shoulderStart = 0.5;
+    o0.rgb = Reinhard::ReinhardAdvanced(o0.rgb, shoulderStart, FLT_MAX, peakWhite / paperWhite);
+  }
+#endif
+
+#if UI_DRAW_TYPE == 2 // Scale by the inverse of the relative UI brightness so we can draw the UI at brightness 1x and then multiply it back to its intended range
+  o0.rgb *= LumaSettings.GamePaperWhiteNits / LumaSettings.UIPaperWhiteNits;
+#endif
+
+  if (!linearInOut)
+    o0.rgb = linear_to_gamma(o0.rgb, GCT_MIRROR, gamma);
+#endif // TONEMAP_TYPE <= 1 || UI_DRAW_TYPE == 2 || DEFAULT_GAMMA_RAMP_EMULATION_MODE > 0
+
+  return o0;
+}

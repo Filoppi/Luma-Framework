@@ -1,6 +1,4 @@
-#include "Includes/Common.hlsl"
-#include "../Includes/Oklab.hlsl"
-#include "../Includes/ColorGradingLUT.hlsl"
+#include "Includes/Fog.hlsl"
 
 cbuffer _Globals : register(b0)
 {
@@ -75,6 +73,11 @@ void main(
   //additiveFog.a *= LumaSettings.GameSettings.FogIntensity; // Doesn't properly work > 1
 
 #if ENABLE_LUMA // LUMA: Fix fog to avoid it raising blacks
+  [branch] if (LumaSettings.GameSettings.FogCorrectionIntensity == 0.0)
+  {
+    outColor = additiveFog;
+    return;
+  }
 
   //additiveFog.rgba = max(additiveFog.rgba - (GetAdditiveFogByDepth(0.0, depthUV, fogOpacity, fogIntensity).rgba * (1.0 - pow(depth, 125.0))), 0.0); // Attempted change
 
@@ -82,22 +85,9 @@ void main(
   const float3 backgroundColor = sceneTexture.Sample(s_sceneDepth_s, depthUV).rgb; // Added by luma
   float4 sceneWithFog = float4(lerp(backgroundColor.rgb, additiveFog.rgb, additiveFog.a), 1.0);
 
-  // Restore the original luminance near the camera, to fog can only make the scene brighter further in the distance
+  // Luma: Correct the fog before writing the pre-blended scene.
 #if 1
-  float3 prevSceneWithFog = sceneWithFog.rgb;
-  float3 backgroundOklab = Oklab::linear_srgb_to_oklab(backgroundColor.rgb);
-  float3 sceneWithFogOklab = Oklab::linear_srgb_to_oklab(sceneWithFog.rgb);
-  //float3 fogOklab = Oklab::linear_srgb_to_oklab(additiveFog.rgb);
-
-  // Start from the non fogged scene background and restore some of the fogged scene brightness in the distance (not close to the camera, to avoid raised blacks)
-  backgroundOklab.x = lerp(backgroundOklab.x, sceneWithFogOklab.x, pow(saturate(depth), 33.333)); // Heuristically found value (hopefully the depth far plane is consistent through the game)
-  float3 backgroundColorWithFogBrightness = Oklab::oklab_to_linear_srgb(backgroundOklab);
-  
-  // Restore the fog hue and chrominance, to indeed have it look similar to vanilla
-  const float fogSaturation = 1.0; // Values beyond 0.7 and 0.9 make the fog look a bit closer to vanilla, without raising blacks, but it looks nicer with extra saturation and goes into BT.2020
-  sceneWithFog.rgb = RestoreHueAndChrominance(backgroundColorWithFogBrightness, sceneWithFog.rgb, 1.0, fogSaturation); // I'm a bit confused as to why but if we restore any less hue than 1, it looks either broken or bad
-
-  sceneWithFog.rgb = lerp(prevSceneWithFog, sceneWithFog.rgb, LumaSettings.GameSettings.FogCorrectionIntensity);
+  sceneWithFog.rgb = CorrectFog(backgroundColor, sceneWithFog.rgb, additiveFog, depth);
 #else // Alternative older version, it's not as accurate to the vanilla fog not as good looking as the oklab version
   float3 correctedColor = RestoreLuminance(sceneWithFog.rgb, backgroundColor.rgb, true);
   float correctionRatio = 1.0 - saturate(GetLuminance(correctedColor) / GetLuminance(sceneWithFog.rgb));

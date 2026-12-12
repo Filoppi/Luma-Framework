@@ -20,8 +20,16 @@
 #define ENABLE_IMPROVED_BLOOM 1
 #endif
 
+#ifndef FIX_BLOOM_BLUR
+#define FIX_BLOOM_BLUR 1
+#endif
+
 #ifndef TONEMAP_TYPE
 #define TONEMAP_TYPE 1
+#endif
+
+#ifndef ENABLE_HDR_BOOST
+#define ENABLE_HDR_BOOST 1
 #endif
 
 #if !defined(ENABLE_LUT_EXTRAPOLATION)
@@ -43,7 +51,6 @@
 
 // BioShock 2
 // it's better to keep this disabled by default, given that in the game's calibration menu, the image would end up telling that it's calibrated at a gamma of ~1 (two steps down from the default of 1.2)
-// TODO: re-enable if it's too dark?
 #ifndef DEFAULT_GAMMA_RAMP_EMULATION_MODE
 #define DEFAULT_GAMMA_RAMP_EMULATION_MODE 0
 #endif

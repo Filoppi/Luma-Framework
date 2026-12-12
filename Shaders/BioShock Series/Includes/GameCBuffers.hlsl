@@ -16,6 +16,7 @@ namespace CB
 		float BloomIntensity;
         float BloomRadius;
         bool SMAAEnabled;
+        bool FXAAActive;
     };
 	
 	struct LumaGameData

@@ -429,7 +429,11 @@
  * works for you.
  */
 #ifndef SMAA_PREDICATION_THRESHOLD
+#ifdef SMAA_PREDICATION_RELATIVE_DEPTH
+#define SMAA_PREDICATION_THRESHOLD 0.05
+#else
 #define SMAA_PREDICATION_THRESHOLD 0.01
+#endif
 #endif
 
 /**
@@ -643,8 +647,15 @@ float2 SMAACalculatePredicatedThreshold(float2 texcoord,
                                         float4 offset[3],
                                         SMAATexture2D(predicationTex)) {
     float3 neighbours = SMAAGatherNeighbours(texcoord, offset, SMAATexturePass2D(predicationTex));
+    #ifdef SMAA_PREDICATION_RELATIVE_DEPTH
+    // Luma: Compare inverse view depths relative to the nearer sample. The common scale cancels.
+    float3 depth = SMAA_PREDICATION_RELATIVE_DEPTH(neighbours);
+    float2 delta = abs(depth.xx - depth.yz);
+    float2 edges = step(max(depth.xx, depth.yz) * SMAA_PREDICATION_THRESHOLD + 1e-6, delta);
+    #else
     float2 delta = abs(neighbours.xx - neighbours.yz);
     float2 edges = step(SMAA_PREDICATION_THRESHOLD, delta);
+    #endif
     return SMAA_PREDICATION_SCALE * SMAA_THRESHOLD * (1.0 - SMAA_PREDICATION_STRENGTH * edges);
 }
 

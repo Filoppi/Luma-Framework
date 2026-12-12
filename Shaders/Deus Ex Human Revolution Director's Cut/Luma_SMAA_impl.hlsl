@@ -44,6 +44,7 @@ cbuffer SceneBuffer : register(b2)
 #define SMAA_RT_METRICS float4(1.0 / ScreenResolution, ScreenResolution) // Should use ScreenExtents here?
 #define SMAA_PRESET_ULTRA
 #define SMAA_PREDICATION 1
+#define SMAA_PREDICATION_RELATIVE_DEPTH(z) abs((z) * DepthToW.x + DepthToW.y) // Luma: Inverse view depth from the scene buffer.
 // The scene is gamma encoded (in an FP16 texture, so it has no sRGB views), the neighborhood blending decodes it to linear,
 // the same way as the FXAA and MLAA shaders that SMAA replaces, and leaves it linear, as we tonemap and encode it after anyway
 #define SMAA_CUSTOM_BLENDING_DECODE_ENCODE 1

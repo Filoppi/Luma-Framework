@@ -123,12 +123,20 @@ void main(
   r0.xyzw = s_buffer.Sample(s_buffer_s, uv).xyzw;
 #endif
 
-  float luminance = GetLuminance(r0.xyz); // Fixed BT.601 luminance
+  float luminance = GetLuminance(r0.xyz); // Luma: fixed BT.601 luminance
   luminance = max(9.99999975e-006, luminance);
-  r1.y = cmp(luminance < PWLThreshold);
+
+#if FIX_BLOOM_BLUR
+  // Fade the entire lower curve towards black, including its offset.
+  r1.z = (luminance * PWLConstants.x + PWLConstants.y) * (luminance / max(PWLThreshold, 9.99999975e-006));
+  r1.w = luminance * PWLConstants.z + PWLConstants.w;
+#else
+  // Original curves.
   r1.zw = luminance * PWLConstants.xz + PWLConstants.yw;
-  r1.y = r1.y ? r1.z : r1.w;
-  float inverseLuminance = max(0.0, r1.y / luminance);
+#endif
+
+  r1.y = (luminance < PWLThreshold) ? r1.z : r1.w;
+  float inverseLuminance = max(0.0, r1.y / luminance); // Luma: fix negative values passing through
   r0.xyz *= inverseLuminance;
 
   // Strip the sign bit and test for infinity

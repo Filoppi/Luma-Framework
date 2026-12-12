@@ -3,8 +3,13 @@
 #define ENABLE_SMAA 1
 #define ENABLE_BLOOM 1
 
+#define LUMA_PATCH_BYTECODE_SYNC 1
+
 #include "..\..\Core\core.hpp"
 
+#include <type_traits>
+
+#include "BioShockShaderPatches.h"
 #include "BS2_CrashFix\BS2_CrashFix.h"
 
 namespace
@@ -36,21 +41,19 @@ namespace
    constexpr UINT XE_GTAO_NUMTHREADS_Y = 8;
    bool g_xegtao_enable = true;
 
-   bool g_luma_bloom_enable = false; // TODO: BSI needs more testing
+   bool g_luma_bloom_enable = false; // Disabled by default as the bloom radius changes when the player is hurt and the replacement bloom fails to follow that // TODO: BSI needs more testing
    bool g_lens_flare_enable = true;
    int g_bloom_nmips;
    std::vector<float> g_bloom_sigmas;
 
    // User settings:
-   bool enable_luts_normalization = true; // TODO: try it (in BS2 luts are written on the CPU, they might be raised?)
+   bool enable_luts_normalization = true; // TODO: try it (in BS2 luts are written on the CPU, they might be raised? Usually not)
 
 #if DEVELOPMENT
    bool fix_bloom_samplers = true;
 #else
    constexpr bool fix_bloom_samplers = true;
 #endif
-
-   bool sent_aa_assert = false;
 
    bool crash_fix_applied = false;
 
@@ -59,13 +62,7 @@ namespace
    const std::vector<uint8_t> bs2_weapon_fov_pattern = { 0xD9, 0x80, 0x88, 0x04, 0x00, 0x00, 0xD9, 0x5C, 0x24, 0x10 };
    std::vector<std::byte*> bs2_weapon_fov_matches;
 
-// 1: Detour the code that reads the weapon FoV, and convert whatever value the game is using to Hor+ (follows gameplay changes to it)
-// 0: Replace that code with a fixed value, converted to Hor+ from the default FoV of 75 (ignores gameplay changes to it)
-#ifndef BS2_WEAPON_FOV_HOOK
-#define BS2_WEAPON_FOV_HOOK 1
-#endif
-
-#if BS2_WEAPON_FOV_HOOK
+   // Detour the code that reads the weapon FoV, and convert whatever value the game is using to Hor+ (follows gameplay changes to it)
    std::atomic<float> bs2_weapon_fov_target_aspect_ratio = 16.f / 9.f;
    DWORD bs2_weapon_fov_hook_return = 0;
    bool bs2_weapon_fov_hook_attempted = false;
@@ -167,85 +164,6 @@ namespace
          bs2_weapon_fov_hook_installed = false;
       }
    }
-#else // !BS2_WEAPON_FOV_HOOK
-   constexpr float bs2_default_fov = 75.f; // Common/default value...
-   float bs2_last_written_fov = bs2_default_fov;
-
-   void PatchBS2Ultrawide(float target_aspect_ratio)
-   {
-      // The game's weapon (first person model) scaled Vert- instead of Hor+.
-      // The code was reading a game's global CVAR for the weapon FoV that was
-      // often changed by gameplay (e.g. when aiming down sight).
-      // Early mods replaced the default FoV of 75 with a fixed matching scaled FoV for your aspect ratio, however that's not ideal,
-      // given that the scaling wouldn't match anymore when aiming down sight and the base value changes.
-      // Note that this might be one frame late, however only the scaling distance from the current FoV to 75 is one frame late, and won't be a problem.
-      // We only patch beyond 16:9 as below it should already look correct.
-      if (bs2_weapon_fov_matches.size() == 1)
-      {
-         // Read the value
-         float current_fov = bs2_default_fov;
-
-#if 0 // TODO: finish this... the FoV float cvar offset is relative to the current EAX, which we have no access to from here (it'd depend on the thread etc apparently), this might not be a problem with a trampoline? For now fall back to a fixed patching method (we could actually do this in the swapchain resize function...)
-         // Offset is little-endian dword at address + 2
-         uint32_t offset;
-         std::memcpy(&offset, bs2_weapon_fov_matches[0] + 2, sizeof(offset));
-
-         // Compute address of float
-         HMODULE module_handle = GetModuleHandle(nullptr); // Handle to the current executable
-         std::byte* base = reinterpret_cast<std::byte*>(module_handle);
-         float* fov_ptr = reinterpret_cast<float*>(base + offset);
-
-         // Optionally check memory protection if you want to be safe
-         MEMORY_BASIC_INFORMATION mbi;
-         if (VirtualQuery(fov_ptr, &mbi, sizeof(mbi)) != sizeof(mbi) || !(mbi.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE))) return;
-
-         current_fov = *fov_ptr;
-
-         current_fov = std::clamp(current_fov, 0.01f, 179.99f); // Extra safety against garbage values or in case the game had not set the cvar
-#endif
-
-         // Don't patch below 16:9
-         float adjusted_fov = ScaleHorizontalFOV(current_fov, false, 16.f / 9.f, max(target_aspect_ratio, 16.f / 9.f));
-
-#if DEVELOPMENT // Just for test, no need to expose this to users unless they massively increased the scene fov
-         static float fov_scale = 1.f;
-#else
-         constexpr float fov_scale = 1.f;
-#endif
-         if (fov_scale != 1.f)
-            adjusted_fov = ScaleHorizontalFOV(adjusted_fov, false, 1.f, fov_scale);
-
-         // Nothing to do, avoid re-writing the memory when not needed
-         if (adjusted_fov == bs2_last_written_fov) return;
-
-         bs2_last_written_fov = adjusted_fov; // Do so even if we failed to write below, given there wouldn't be much point in trying again
-
-         std::vector<uint8_t> bs2_weapon_fov_patch = { 0xC7, 0x44, 0x24, 0x10, 0x00, 0x00, 0x96, 0x42, 0x90, 0x90 }; // Defaults to 75
-
-         // Write the new fov in the float part
-         std::memcpy(&bs2_weapon_fov_patch[4], &adjusted_fov, sizeof(adjusted_fov));
-
-         // Restore the original Vert- code below 16:9 given that's how it should be
-         if (target_aspect_ratio <= (16.f / 9.f))
-         {
-            bs2_weapon_fov_patch = bs2_weapon_fov_pattern;
-         }
-
-         DWORD old_protect;
-         BOOL success = VirtualProtect(bs2_weapon_fov_matches[0], bs2_weapon_fov_patch.size(), PAGE_EXECUTE_READWRITE, &old_protect);
-         if (success)
-         {
-            std::memcpy(bs2_weapon_fov_matches[0], bs2_weapon_fov_patch.data(), bs2_weapon_fov_patch.size());
-
-            DWORD temp_protect;
-            VirtualProtect(bs2_weapon_fov_matches[0], bs2_weapon_fov_patch.size(), old_protect, &temp_protect);
-
-            FlushInstructionCache(GetCurrentProcess(), bs2_weapon_fov_matches[0], bs2_weapon_fov_patch.size());
-         }
-         ASSERT_ONCE(success);
-      }
-   }
-#endif // BS2_WEAPON_FOV_HOOK
 
    // BioShock 1 builds the world projection from a fixed horizontal FoV (the menu value), so it's Vert- in Ultrawide,
    // while the first person models are already Hor+ (from a 4:3 base). The world FoV is converted to Hor+ from 16:9,
@@ -352,9 +270,11 @@ namespace
 struct GameDeviceDataBioshockSeries final : public GameDeviceData
 {
    bool drew_tonemap = false;
-   bool drew_aa = false;
+   bool drew_fxaa = false;
+   bool drew_fxaa_prev = false;
 
    // BS/BS2/Infinite fog
+   bool copied_fog_background = false;
    com_ptr<ID3D11Texture2D> scene_texture;
    com_ptr<ID3D11ShaderResourceView> scene_texture_srv;
 
@@ -375,25 +295,24 @@ public:
 
    void OnInit(bool async) override
    {
-      const bool is_infinite = bioshock_game == BioShockGame::BioShock_Infinite;
       std::vector<ShaderDefineData> game_shader_defines_data = {
-         is_infinite
-            ? ShaderDefineData{"TONEMAP_TYPE", '1', true, false, "0 - Neutral Vanilla SDR\n1 - Extended HDR\n2 - SDR/HDR: Vanilla+\n3 - HDR: Untonemapped", 3}
-            : ShaderDefineData{"TONEMAP_TYPE", '1', true, false, "0 - SDR: Vanilla\n1 - SDR/HDR: Vanilla+\n2 - HDR: Untonemapped", 2},
-         {"ALLOW_FXAA", '0', true, false, "Allows disabling the game's FXAA implementation", 1},
+         {"TONEMAP_TYPE", '1', true, false, "0 - SDR: Vanilla\n1 - SDR/HDR: Vanilla+\n2 - HDR: Untonemapped", 2},
+         {"ALLOW_FXAA", '1', true, false, "Allows disabling the game's FXAA implementation", 1},
          {"ENABLE_LUMA", '1', true, false, "Allow disabling the mod's improvements to the game's look", 1},
-         {"ENABLE_IMPROVED_BLOOM", '1', true, false, "BS: Reduces blur over the entire scene.\nBS2: Reduces the excessive bloom's pixelation due to usage of nearest neighbor texture sampling in the original shaders", 1},
+         {"ENABLE_IMPROVED_BLOOM", '1', true, false, "BS2: Reduces pixelation when downsampling bloom.", 1},
+         {"ENABLE_HDR_BOOST", '1', true, false, "Enable a faint HDR boosting effect", 1},
+         {"FIX_BLOOM_BLUR", '1', true, false, "BS1/BS2: Reduces bloom in shadows and midtones while compensating through brightness to retain shadow visibility.", 1},
          {"ENABLE_LUT_EXTRAPOLATION", '1', true, false, "Use Luma's signature technique for expanding Color Grading LUTs from SDR to HDR", 1},
          {"ENABLE_COLOR_GRADING", '1', true, false, "Allows disabling the color grading LUT (some other color filters might still get applied)", 1},
          {"DISABLE_BLACK_BARS", '0', true, false,
-         "Disable broken black bars in UltraWide in BioShock 2, given that they only cover an horizontal part of the screen, leaving the vertical view visible.\nThis will remove them from 16:9 too.\nIt will also remove some other black UI elements, but it may not be a significant issue.", 1},
+         "Disable broken black bars in UltraWide in BioShock 2, given that they only cover an horizontal part of the screen, leaving the vertical view visible.\nThis will remove them from 16:9 too.\nIt will also remove some other black UI elements, but it may not be a significant issue", 1},
          {"LUT_SAMPLING_ERROR_EMULATION_MODE", '1', true, false,
          "BioShock 2 Remastered had a bug in the color grading shader that accidentally boosted contrast and clipped both shadow and highlight."
          "\nLuma fixes that, however without the bug shadows are fairly raised, so this attempts to emulate the error without clipping detail."
          "\nMode 2 and 3 are alternative looks, use them if you prefer.", 3},
          {"DEFAULT_GAMMA_RAMP_EMULATION_MODE", '0', true, false,
-         "BioShock 2 Remastered used a deprecated Windows XP API to change the display brightness, Luma disables that as it doesn't work in HDR,"
-         "\nhowever the default brightness value was not neutral but was a gamma power of 1.2, and thus made everything brighter."
+         "BioShock 2 Remastered uses a deprecated Windows XP API (the display gamma ramp) to change the display brightness, and its default gamma is not neutral but a power of 1.2, which made everything brighter."
+         "\nCurrent versions of Windows 11 ignore the gamma ramp (in SDR too), so the game now looks darker than it originally did. The 2026 Legacy Patch didn't replace that default brightening either."
          "\nThe calibration menu looked calibrated with gamma set to ~1, and the mod does that by default,"
          "\nhowever it's arguable whether the default value or the calibrated value is the most accurate one, so pick what you want."
          "\nWe are only applying this correction to the game scene and not the UI, as it doesn't seem necessary there."
@@ -417,7 +336,7 @@ public:
 
       shader_defines_data.append_range(game_shader_defines_data);
 
-      // Other games don't need this. BS2 uses "SetDeviceGammaRamp" and defaulted to 1.2. BS1 uses "IDXGIOutput::SetGammaControl" but defaults to a neutral value. BSI doesn't seem to use either.
+      // Other games don't need this. BS2 uses "SetDeviceGammaRamp" and defaults to 1.2 (current Windows 11 ignores it). BS1 uses "IDXGIOutput::SetGammaControl" but defaults to a neutral value. BSI doesn't seem to use either.
       if (bioshock_game != BioShockGame::BioShock_2_Remastered)
       {
          GetShaderDefineData(char_ptr_crc32("LUT_SAMPLING_ERROR_EMULATION_MODE")).SetDefaultValue('0');
@@ -471,6 +390,79 @@ public:
          g_bloom_sigmas[4] = 1.0f;
          g_bloom_sigmas[5] = 1.0f;
       }
+   }
+
+   std::unique_ptr<std::byte[]> PatchShaderBytecodeSync(const std::byte* code, size_t& size, reshade::api::pipeline_subobject_type type, uint64_t shader_hash, const std::byte* shader_object, size_t shader_object_size) override
+   {
+      if ((bioshock_game != BioShockGame::BioShock_Remastered && bioshock_game != BioShockGame::BioShock_2_Remastered) || type != reshade::api::pipeline_subobject_type::pixel_shader)
+         return nullptr;
+
+      if (size == 0 || size % sizeof(uint32_t) != 0)
+         return nullptr;
+      std::vector<uint32_t> tokens(size / sizeof(uint32_t));
+      std::memcpy(tokens.data(), code, size);
+      bool patched = false;
+
+      const BioShockShaderPatches::Reflection reflection(shader_object, shader_object_size);
+
+      // Distortion materials, in a fixed aspect ratio
+      const std::optional<uint32_t> distortion_texture = reflection.FindBindPoint(D3D_SIT_TEXTURE, "s_distortion");
+      const auto distortion_buffer_scale = reflection.FindConstant("distortionBufferScale");
+      if (distortion_texture && distortion_buffer_scale && distortion_buffer_scale->size == sizeof(float))
+      {
+         const std::optional<uint32_t> depth_texture = reflection.FindBindPoint(D3D_SIT_TEXTURE, "s_sceneDepth");
+         auto distortion_patched = BioShockShaderPatches::PatchDistortion(tokens, *distortion_texture, depth_texture, distortion_buffer_scale->slot, distortion_buffer_scale->row, distortion_buffer_scale->component, 16.f / 9.f);
+         // BioShock 2 materials mostly test the depth at the clamped coordinates before sampling
+         if (!distortion_patched && bioshock_game == BioShockGame::BioShock_2_Remastered)
+            distortion_patched = BioShockShaderPatches::PatchDistortionDepthTested(tokens, *distortion_texture, depth_texture, distortion_buffer_scale->slot, distortion_buffer_scale->row, distortion_buffer_scale->component, 16.f / 9.f);
+         if (distortion_patched)
+         {
+            tokens = std::move(*distortion_patched);
+            patched = true;
+         }
+      }
+
+      // Fog in BioShock (1) lit materials, and in BioShock 2 water bodies (they draw their own fog)
+      if (const auto fog_color = reflection.FindConstant("fogColor"))
+      {
+         // The patch reads the settings as 32 bit floats, at the positions the c++ struct has (it's copied to the buffer as it is)
+         static_assert(std::is_same_v<decltype(CB::LumaGameSettings::FogCorrectionIntensity), float> && std::is_same_v<decltype(CB::LumaGameSettings::FogIntensity), float>);
+         static_assert((offsetof(CB::LumaGlobalSettings, GameSettings) + offsetof(CB::LumaGameSettings, FogCorrectionIntensity)) % sizeof(float) == 0);
+         static_assert((offsetof(CB::LumaGlobalSettings, GameSettings) + offsetof(CB::LumaGameSettings, FogIntensity)) % sizeof(float) == 0);
+         static_assert(offsetof(CB::LumaGlobalSettings, GameSettings) + offsetof(CB::LumaGameSettings, FogCorrectionIntensity) + sizeof(float) <= sizeof(CB::LumaGlobalSettingsPadded));
+         static_assert(offsetof(CB::LumaGlobalSettings, GameSettings) + offsetof(CB::LumaGameSettings, FogIntensity) + sizeof(float) <= sizeof(CB::LumaGlobalSettingsPadded));
+
+         BioShockShaderPatches::FogSettings fog_settings;
+         fog_settings.settings_slot = luma_settings_cbuffer_index;
+         fog_settings.settings_size = uint32_t(sizeof(CB::LumaGlobalSettingsPadded) / 16);
+         fog_settings.fog_correction_intensity_offset = uint32_t((offsetof(CB::LumaGlobalSettings, GameSettings) + offsetof(CB::LumaGameSettings, FogCorrectionIntensity)) / sizeof(float));
+         fog_settings.fog_intensity_offset = uint32_t((offsetof(CB::LumaGlobalSettings, GameSettings) + offsetof(CB::LumaGameSettings, FogIntensity)) / sizeof(float));
+         fog_settings.max_brightening_exponent = 2.f;
+         std::optional<std::vector<uint32_t>> fog_patched;
+         if (bioshock_game == BioShockGame::BioShock_Remastered)
+         {
+            fog_patched = BioShockShaderPatches::PatchFog(tokens, *fog_color, fog_settings);
+         }
+         // Most water bodies lerp to the fog color or add it, the others only output it
+         else if (BioShockShaderPatches::ComputesOwnFogAmount(tokens, *fog_color))
+         {
+            fog_patched = BioShockShaderPatches::PatchWaterFog(tokens, *fog_color, fog_settings);
+            if (!fog_patched)
+               fog_patched = BioShockShaderPatches::PatchFogAmount(tokens, *fog_color, fog_settings);
+         }
+         if (fog_patched)
+         {
+            tokens = std::move(*fog_patched);
+            patched = true;
+         }
+      }
+
+      if (!patched)
+         return nullptr;
+      size = tokens.size() * sizeof(uint32_t);
+      auto new_code = std::make_unique<std::byte[]>(size);
+      std::memcpy(new_code.get(), tokens.data(), size);
+      return new_code;
    }
 
    void OnLoad(std::filesystem::path& file_path, bool failed) override
@@ -531,45 +523,17 @@ public:
 
       ImGui::NewLine();
 
-      if (bioshock_game == BioShockGame::BioShock_2_Remastered)
-      {
-         if (allow_disabling_gamma_ramp)
-         {
-            HDC hDC = GetDC(game_window); // Pass NULL to get the DC for the entire screen (NULL = desktop, primary display, the gamma ramp only ever applies to that apparently)
-            WORD gamma_ramp[3][256];
-            bool neutral_gamma_ramp = true;
-            if (GetDeviceGammaRamp(hDC, gamma_ramp) == TRUE)
-            {
-               for (int i = 1; i < 255; i++)
-                  neutral_gamma_ramp &= (gamma_ramp[0][i] == i * 257) && (gamma_ramp[1][i] == i * 257) && (gamma_ramp[2][i] == i * 257);
-            }
-            ReleaseDC(game_window, hDC);
+      if (ImGui::SliderFloat("Fog Correction Intensity", &cb_luma_global_settings.GameSettings.FogCorrectionIntensity, 0.f, 1.f))
+         reshade::set_config_value(runtime, NAME, "FogCorrectionIntensity", cb_luma_global_settings.GameSettings.FogCorrectionIntensity);
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+         ImGui::SetTooltip("The fog has an additive look that can severely raise blacks. This correction preserves the feel of the fog while keeping contrast, making the game more atmospheric.\nIn BioShock 2, this also applies to underwater sections.\nSet to 0 for the vanilla look. The raised blacks are especially noticeable on OLED.");
+      DrawResetButton(cb_luma_global_settings.GameSettings.FogCorrectionIntensity, default_luma_global_game_settings.FogCorrectionIntensity, "FogCorrectionIntensity", runtime);
 
-            if (!neutral_gamma_ramp)
-            {
-               ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 200, 0, 255)); // yellow/orange
-               ImGui::TextUnformatted("Warning: The game uses an old Windows XP library to change the image gamma. This doesn't work well in HDR and only causes issues.\n"
-                  "Either press the \"Reset Gamma Ramp\" button here every time the game window goes in focus, or set your GPU driver settings to force reference mode (if available by your GPU vendor).\n"
-                  "The best alternative is to set \"Gamma\" to \"1\" in the \"Bioshock2SP.ini\" config file, under the \"ShockGame.ShockUserSettings\" section.\n"
-                  "The mod is intended to be played with a neutral gamma as it's designed around that assumption.");
-               ImGui::PopStyleColor();
-               ImGui::NewLine();
-            }
-         }
-
-         // TODO: re-implement Fog fixes in BS1 after fixing the fog shader errors
-         if (ImGui::SliderFloat("Fog Correction Intensity", &cb_luma_global_settings.GameSettings.FogCorrectionIntensity, 0.f, 1.f))
-            reshade::set_config_value(runtime, NAME, "FogCorrectionIntensity", cb_luma_global_settings.GameSettings.FogCorrectionIntensity);
-         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-            ImGui::SetTooltip("Fog was \"additive\" in this game, which caused severely raised blacks, this preserves the feel of the fog without destroying contrast, making the game more atmospheric.\nNote that this also applies to underwater sections.\nSet it to 0 for the a Vanilla experience, however it will not look good on OLED.");
-         DrawResetButton(cb_luma_global_settings.GameSettings.FogCorrectionIntensity, default_luma_global_game_settings.FogCorrectionIntensity, "FogCorrectionIntensity", runtime);
-
-         if (ImGui::SliderFloat("Fog Intensity", &cb_luma_global_settings.GameSettings.FogIntensity, 0.f, 2.f))
-            reshade::set_config_value(runtime, NAME, "FogIntensity", cb_luma_global_settings.GameSettings.FogIntensity);
-         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-            ImGui::SetTooltip("You can decrease or increase fog to your liking.");
-         DrawResetButton(cb_luma_global_settings.GameSettings.FogIntensity, default_luma_global_game_settings.FogIntensity, "FogIntensity", runtime);
-      }
+      if (ImGui::SliderFloat("Fog Intensity", &cb_luma_global_settings.GameSettings.FogIntensity, 0.f, 2.f))
+         reshade::set_config_value(runtime, NAME, "FogIntensity", cb_luma_global_settings.GameSettings.FogIntensity);
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+         ImGui::SetTooltip("You can decrease or increase fog to your liking.");
+      DrawResetButton(cb_luma_global_settings.GameSettings.FogIntensity, default_luma_global_game_settings.FogIntensity, "FogIntensity", runtime);
 
       if (bioshock_game == BioShockGame::BioShock_Infinite)
       {
@@ -605,7 +569,7 @@ public:
          reshade::set_config_value(runtime, NAME, "BloomIntensity", cb_luma_global_settings.GameSettings.BloomIntensity);
       DrawResetButton(cb_luma_global_settings.GameSettings.BloomIntensity, default_luma_global_game_settings.BloomIntensity, "BloomIntensity", runtime);
 
-      if (bioshock_game == BioShockGame::BioShock_2_Remastered && !g_luma_bloom_enable)
+      if ((bioshock_game == BioShockGame::BioShock_Remastered || bioshock_game == BioShockGame::BioShock_2_Remastered) && !g_luma_bloom_enable)
       {
          if (ImGui::SliderFloat("Bloom Radius", &cb_luma_global_settings.GameSettings.BloomRadius, 0.f, 1.f))
             reshade::set_config_value(runtime, NAME, "BloomRadius", cb_luma_global_settings.GameSettings.BloomRadius);
@@ -901,40 +865,78 @@ public:
       }
 
       // Copy the scene and feed it to the additive fog shader, so we can pre-blend with the background in the customized shader, without raising blacks etc
-      // TODO: skip this if fog correction is at 0%, and branch in the shader to not read the background. Also, disable the blend, so it's cheaper to run.
-      if (is_custom_pass && !game_device_data.drew_tonemap && original_shader_hashes.Contains(shader_hashes_Fog))
+      if (is_custom_pass && original_shader_hashes.Contains(shader_hashes_Fog))
       {
+         const auto use_original_fog = [&]()
+         {
+            Shader::UsePipelineVariant(cmd_list_data, native_device_context, reshade::api::shader_stage::pixel, Shader::PipelineVariant::Original);
+            return DrawOrDispatchOverrideType::None;
+         };
+
+         if (game_device_data.drew_tonemap)
+            return use_original_fog();
+
+         // Use the original shader if we have vanilla settings, it's faster
+         if (cb_luma_global_settings.GameSettings.FogCorrectionIntensity == 0.f && cb_luma_global_settings.GameSettings.FogIntensity == 1.f)
+         {
+            // An original shader patched in place can still need the Luma settings, so keep the replacement bound in that case.
+            bool patched_in_place = false;
+            {
+               const std::shared_lock lock(s_mutex_generic);
+               const auto pipeline = device_data.pipeline_cache_by_pipeline_handle.find(cmd_list_data.pipeline_state_original_pixel_shader.handle);
+               patched_in_place = pipeline != device_data.pipeline_cache_by_pipeline_handle.end() && pipeline->second && pipeline->second->patch_application_mode != Shader::PatchApplicationMode::None;
+            }
+            if (!patched_in_place)
+               return use_original_fog();
+         }
+
+         const bool is_infinite = bioshock_game == BioShockGame::BioShock_Infinite;
+         if (is_infinite)
+         {
+            // Infinite blends premultiplied fog with the scene attenuated by transmission and ambient shadow.
+            com_ptr<ID3D11BlendState> blend;
+            native_device_context->OMGetBlendState(&blend, nullptr, nullptr);
+            if (!blend)
+               return use_original_fog();
+            D3D11_BLEND_DESC desc;
+            blend->GetDesc(&desc);
+            const auto& rt = desc.RenderTarget[0];
+            if (!rt.BlendEnable || rt.BlendOp != D3D11_BLEND_OP_ADD || rt.SrcBlend != D3D11_BLEND_ONE || rt.DestBlend != D3D11_BLEND_SRC_ALPHA) // TODO: likely useless?
+               return use_original_fog();
+
+            // No need to copy the scene background if we won't be correcting it
+            if (cb_luma_global_settings.GameSettings.FogCorrectionIntensity == 0.f || cb_luma_global_settings.GameSettings.FogIntensity == 0.f || !GetShaderDefineCompiledNumericalValue(char_ptr_crc32("ENABLE_LUMA")))
+               return DrawOrDispatchOverrideType::None;
+         }
+         else if (cb_luma_global_settings.GameSettings.FogCorrectionIntensity == 0.f)
+            return DrawOrDispatchOverrideType::None;
+
          com_ptr<ID3D11RenderTargetView> rtv;
          native_device_context->OMGetRenderTargets(1, &rtv, nullptr);
+         if (!rtv)
+            return use_original_fog();
 
-         if (rtv)
+         com_ptr<ID3D11Resource> rtr;
+         rtv->GetResource(&rtr);
+         uint4 size_a, size_b;
+         DXGI_FORMAT format_a, format_b;
+         GetResourceInfo(game_device_data.scene_texture.get(), size_a, format_a);
+         GetResourceInfo(rtr.get(), size_b, format_b);
+         if (!game_device_data.scene_texture_srv || size_a != size_b || format_a != format_b)
          {
-            com_ptr<ID3D11Resource> rtr;
-            rtv->GetResource(&rtr);
-
-            uint4 size_a, size_b;
-            DXGI_FORMAT format_a, format_b;
-            GetResourceInfo(game_device_data.scene_texture.get(), size_a, format_a);
-            GetResourceInfo(rtr.get(), size_b, format_b);
-            if (size_a != size_b || format_a != format_b)
-            {
-               game_device_data.scene_texture = CloneTexture<ID3D11Texture2D>(native_device, rtr.get(), DXGI_FORMAT_UNKNOWN, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, D3D11_BIND_UNORDERED_ACCESS, false, false);
-               game_device_data.scene_texture_srv = nullptr;
-               if (game_device_data.scene_texture)
-               {
-                  HRESULT hr = native_device->CreateShaderResourceView(game_device_data.scene_texture.get(), nullptr, &game_device_data.scene_texture_srv);
-                  ASSERT_ONCE(SUCCEEDED(hr));
-               }
-            }
-
-            native_device_context->CopyResource(game_device_data.scene_texture.get(), rtr.get());
-
-            Trace::Marker(native_device_context, "Copy Fog Background", game_device_data.scene_texture.get());
-
-            // Note: we could try to just set the original RTV as SRV as well, given that the same pixel is first being read and then written, there should be no conflicts and it should avoid copies, however that's illegal in DX
-            ID3D11ShaderResourceView* const scene_texture_srv_const = game_device_data.scene_texture_srv.get();
-            native_device_context->PSSetShaderResources(1, 1, &scene_texture_srv_const);
+            game_device_data.scene_texture_srv = nullptr;
+            game_device_data.scene_texture = CloneTexture<ID3D11Texture2D>(native_device, rtr.get(), DXGI_FORMAT_UNKNOWN, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS, false, false);
+            if (!game_device_data.scene_texture || FAILED(native_device->CreateShaderResourceView(game_device_data.scene_texture.get(), nullptr, &game_device_data.scene_texture_srv)))
+               return use_original_fog();
          }
+
+         native_device_context->CopyResource(game_device_data.scene_texture.get(), rtr.get());
+         game_device_data.copied_fog_background = true;
+         Trace::Marker(native_device_context, "Copy Fog Background", game_device_data.scene_texture.get());
+
+         // Infinite already uses t1 for scene depth.
+         ID3D11ShaderResourceView* const scene_srv = game_device_data.scene_texture_srv.get();
+         native_device_context->PSSetShaderResources(is_infinite ? 2 : 1, 1, &scene_srv);
 
          return DrawOrDispatchOverrideType::None;
       }
@@ -981,8 +983,7 @@ public:
       if (!game_device_data.drew_tonemap && original_shader_hashes.Contains(pixel_shader_hashes_Tonemap))
       {
          ComPtr<ID3D11ShaderResourceView> scene;
-         const bool run_smaa = cb_luma_global_settings.GameSettings.SMAAEnabled;
-         if (run_smaa || g_luma_bloom_enable)
+         if (cb_luma_global_settings.GameSettings.SMAAEnabled || g_luma_bloom_enable)
             native_device_context->PSGetShaderResources(0, 1, scene.put());
 
          if (g_luma_bloom_enable && scene)
@@ -1009,22 +1010,25 @@ public:
          }
 
          ID3D11ShaderResourceView* smaa_output = nullptr;
-         if (run_smaa)
+         if (cb_luma_global_settings.GameSettings.SMAAEnabled)
+         {
             smaa_output = DrawSMAAToTexture(native_device, native_device_context, device_data, game_device_data.smaa, scene.get(), game_device_data.srv_depth.get());
-         game_device_data.drew_smaa = smaa_output != nullptr;
-
-         if (smaa_output)
-            native_device_context->PSSetShaderResources(0, 1, &smaa_output);
+            if (smaa_output)
+            {
+               native_device_context->PSSetShaderResources(0, 1, &smaa_output);
+               game_device_data.drew_smaa = true;
+               Trace::Marker(native_device_context, "SMAA");
+            }
+         }
 
          game_device_data.drew_tonemap = true;
       }
 
       // FXAA (run at the end after DoF too, which is questionable, but whatever) (automatically skipped with SMAA)
-      if (!game_device_data.drew_aa && original_shader_hashes.Contains(pixel_shader_hashes_AA))
+      if (!game_device_data.drew_fxaa && original_shader_hashes.Contains(pixel_shader_hashes_AA))
       {
-         game_device_data.drew_aa = true; // TODO: anticipate tonemap to tonemap if we don't run FXAA!
+         game_device_data.drew_fxaa = true;
       }
-      // TODO: make sure all shaders that run after FXAA are UI? Cuz tonemapping is there
 
       return DrawOrDispatchOverrideType::None;
    }
@@ -1033,12 +1037,12 @@ public:
    {
       auto& game_device_data = GetGameDeviceData(device_data);
 
-      if (game_device_data.drew_tonemap && !game_device_data.drew_aa && !sent_aa_assert) // TODO
+      if (!game_device_data.copied_fog_background && game_device_data.scene_texture)
       {
-         sent_aa_assert = true;
-         // NOTE: this crashes in FSE if we pass in the game window handle
-         MessageBoxA(NULL, "Luma detected that Anti-Aliasing (FXAA) is disabled in the game's settings, please re-enable it for tonemapping and UI brightness scaling to work properly.\nUse \"ALLOW_FXAA\" in Advanced Settings to force AA off.", NAME, MB_SETFOREGROUND);
+         game_device_data.scene_texture_srv = nullptr;
+         game_device_data.scene_texture = nullptr;
       }
+      game_device_data.copied_fog_background = false;
 
       if (!game_device_data.drew_smaa || !cb_luma_global_settings.GameSettings.SMAAEnabled)
       {
@@ -1053,9 +1057,16 @@ public:
       if ((!g_luma_bloom_enable || !game_device_data.drew_tonemap) && device_data.bloom.mip_count)
          device_data.bloom = {};
 
+      if (game_device_data.drew_fxaa != game_device_data.drew_fxaa_prev)
+      {
+         cb_luma_global_settings.GameSettings.FXAAActive = game_device_data.drew_fxaa;
+         device_data.cb_luma_global_settings_dirty = true;
+      }
+
       game_device_data.drew_smaa = false;
       game_device_data.drew_tonemap = false;
-      game_device_data.drew_aa = false;
+      game_device_data.drew_fxaa_prev = game_device_data.drew_fxaa;
+      game_device_data.drew_fxaa = false;
       game_device_data.cb_bloom.reset();
 
       if (bioshock_game == BioShockGame::BioShock_2_Remastered)
@@ -1184,7 +1195,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             reshade::api::format::b8g8r8x8_unorm_srgb,
             reshade::api::format::b8g8r8x8_typeless,
 
-            reshade::api::format::r11g11b10_float, // Used by Bloom and maybe lens flare stuff
+            reshade::api::format::r11g11b10_float, // Used by Bloom and maybe lens flare stuff, possibly by the whole game in BS1
 
             reshade::api::format::r32g32b32a32_float, // BSI uses 32bpc render targets for the scene and it's insane! So we restore them to 16bpc // TODO: verify it's not due to config edits
       };
@@ -1201,38 +1212,38 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       // The game does very funky stuff when trying to go FSE, even if we block it (it re-creates a lot of shaders and textures)
       force_borderless = true;
 
-      allow_disabling_gamma_ramp = true; // For Bioshock 2 // TODO: call this every frame or anyway when alt tabbing in, as the game constantly resets it. Or when we get window focus, or go FSE. Or just patch the function out... Or ask users to force reference mode.
-
       // Default values
       default_luma_global_game_settings.FogCorrectionIntensity = 1.f; // 0 is vanilla. Values between 0.75 and 1 as great defaults.
       default_luma_global_game_settings.FogIntensity = 1.f;
       default_luma_global_game_settings.BloomIntensity = 1.0;
       default_luma_global_game_settings.BloomRadius = 0.75f; // 1 is vanilla, however it was too big and looks too blurry
-      default_luma_global_game_settings.SMAAEnabled = false;
+      default_luma_global_game_settings.SMAAEnabled = true; // Enabled by default (Luma feature)
+      default_luma_global_game_settings.FXAAActive = false; // Assume it's off by default (Game feature)
       cb_luma_global_settings.GameSettings = default_luma_global_game_settings;
 
 #if DEVELOPMENT
-      forced_shader_names.emplace(std::stoul("0A8EC2D3", nullptr, 16), "Clear");
-      forced_shader_names.emplace(std::stoul("77BD2E9F", nullptr, 16), "BS2_Bloom"); // Defined here as we don't override the PS
-      // TODO: BS2 First person mask shaders: 0xB06C4F2A 0xA62CF959
+      forced_shader_names.emplace(std::stoul("752E4518", nullptr, 16), "Clear");
+      forced_shader_names.emplace(std::stoul("CDC5E7F5", nullptr, 16), "BS2_Bloom"); // Defined here as we don't override the PS
 #endif
 
       if (bioshock_game == BioShockGame::BioShock_Remastered)
       {
          pixel_shader_hashes_Bloom.pixel_shaders = { 0x7B7BEAFE, 0x79056D59, 0x7254CDB5, 0x36BF9602 };
          pixel_shader_hashes_Tonemap.pixel_shaders = { 0xD374DAEE };
-         pixel_shader_hashes_depth_input.pixel_shaders = { 0xDAA8E1E9 };
+         pixel_shader_hashes_depth_input.pixel_shaders = { 0x94BA1D5C };
+         shader_hashes_Fog.pixel_shaders.emplace(std::stoul("7E57A0FD", nullptr, 16));
       }
       else if (bioshock_game == BioShockGame::BioShock_2_Remastered)
       {
-         pixel_shader_hashes_Bloom.pixel_shaders = { Shader::Hash_StrToNum("37852042"), Shader::Hash_StrToNum("8F640A18"), Shader::Hash_StrToNum("2D9142B2"), Shader::Hash_StrToNum("77BD2E9F") };
-         pixel_shader_hashes_Tonemap.pixel_shaders = { Shader::Hash_StrToNum("6F92E3E3") };
-         pixel_shader_hashes_depth_input.pixel_shaders = { 0xFC0B307B, 0x4C5A803A };
-         shader_hashes_Fog.pixel_shaders.emplace(std::stoul("FC0B307B", nullptr, 16));
+         pixel_shader_hashes_Bloom.pixel_shaders = { Shader::Hash_StrToNum("E90CDB15"), Shader::Hash_StrToNum("45250713"), Shader::Hash_StrToNum("6AEAF802"), Shader::Hash_StrToNum("CDC5E7F5") };
+         pixel_shader_hashes_Tonemap.pixel_shaders = { Shader::Hash_StrToNum("5F65C25F") };
+         pixel_shader_hashes_depth_input.pixel_shaders = { 0xDC625C72, 0x2CDCC7FA };
+         shader_hashes_Fog.pixel_shaders.emplace(std::stoul("DC625C72", nullptr, 16));
       }
       else if (bioshock_game == BioShockGame::BioShock_Infinite)
       {
          pixel_shader_hashes_BSI_BloomPrefilter.pixel_shaders = { 0xC39285AF, 0x6F4F1E8F, 0x9113DE68, 0xAD03A911 };
+         shader_hashes_Fog.pixel_shaders.emplace(Shader::Hash_StrToNum("D2491D49"));
          pixel_shader_hashes_Tonemap.pixel_shaders = { Shader::Hash_StrToNum("29D570D8") };
          pixel_shader_hashes_AA.pixel_shaders = { Shader::Hash_StrToNum("27BD2A2E"), Shader::Hash_StrToNum("5CDD5AB1") }; // Different qualities
          pixel_shader_hashes_depth_copy.pixel_shaders = { Shader::Hash_StrToNum("496E549B") };
@@ -1245,7 +1256,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       // Shared between games
       if (bioshock_game == BioShockGame::BioShock_Remastered || bioshock_game == BioShockGame::BioShock_2_Remastered)
       {
-         pixel_shader_hashes_AA.pixel_shaders = { 0xC5EB9E5 };
+         pixel_shader_hashes_AA.pixel_shaders = { 0x7C5EB9E5 };
       }
 
       game = new BioshockSeries();
@@ -1257,9 +1268,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
          CloseCrashFix();
       }
 
-#if BS2_WEAPON_FOV_HOOK
       UnpatchBS2Ultrawide();
-#endif
       UnpatchBS1Ultrawide();
 
       if (bioshock_game == BioShockGame::BioShock_Remastered || bioshock_game == BioShockGame::BioShock_2_Remastered)

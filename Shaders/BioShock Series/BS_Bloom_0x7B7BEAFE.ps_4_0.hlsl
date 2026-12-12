@@ -48,6 +48,7 @@ void main(
   float4 v[8] = { v0,v1,v2,v3,v4,v5,v6,v7 };
   r1i.x = 0;
   r0.xyzw = float4(0,0,0,0);
+  // 4x downscale (16 times less pixels, always)
   while (true) {
     r1i.y = (r1i.x >= 15);
     if (r1i.y != 0) break;
@@ -60,20 +61,20 @@ void main(
     r1i.x = (int)r1i.x + 2;
   }
   o0.w = r0.w;
-  r0.w = GetLuminance(r0.xyz); // Luma: fix BT.601 luminance
-  r0.w = max(9.99999975e-006, r0.w);
-  r1i.x = (r0.w < PWLThreshold);
+  
+  float luminance = GetLuminance(r0.xyz); // Luma: fix BT.601 luminance
+  luminance = max(9.99999975e-006, luminance);
 
-#if ENABLE_IMPROVED_BLOOM
-  // Make the curve under the threshold non linear.
-  r1.y = pow(r0.w, 2.0) * PWLConstants.x + PWLConstants.y;
-  r1.z = r0.w * PWLConstants.z + PWLConstants.w;
+#if FIX_BLOOM_BLUR
+  // Fade the entire lower curve towards black, including its offset.
+  r1.y = (luminance * PWLConstants.x + PWLConstants.y) * (luminance / max(PWLThreshold, 9.99999975e-006));
+  r1.z = luminance * PWLConstants.z + PWLConstants.w;
 #else
   // Original curves.
-  r1.yz = r0.ww * PWLConstants.xz + PWLConstants.yw;
+  r1.yz = luminance * PWLConstants.xz + PWLConstants.yw;
 #endif
 
-  r1.x = r1i.x ? r1.y : r1.z;
-  r0.w = r1.x / r0.w;
-  o0.xyz = r0.xyz * r0.w;
+  r1.x = (luminance < PWLThreshold) ? r1.y : r1.z;
+  float inverseLuminance = max(0.0, r1.x / luminance); // Luma: fix negative values passing through
+  o0.xyz = r0.xyz * inverseLuminance;
 }

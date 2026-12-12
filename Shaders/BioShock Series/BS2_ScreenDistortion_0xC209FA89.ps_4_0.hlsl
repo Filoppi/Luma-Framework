@@ -72,7 +72,6 @@ Texture2D<float4> s_sceneDepth : register(t1);
 Texture2D<float4> s_distortion : register(t2);
 Texture2D<float4> s_distortion2 : register(t3);
 
-// Luma: unchanged
 void main(
   float4 v0 : TEXCOORD6,
   float4 v1 : TEXCOORD7,
@@ -104,6 +103,10 @@ void main(
   r1.xy = -distortionStrength * r1.xy;
   r1.xy = v5.ww * r1.xy;
   r1.xy = float2(10,10) * r1.xy;
+  // Luma: Keep horizontal distortion at its 16:9 strength across aspect ratios.
+  float2 distortionSize;
+  s_distortion.GetDimensions(distortionSize.x, distortionSize.y);
+  r1.x *= (16.0 / 9.0) * distortionSize.y / distortionSize.x;
   r1.z = 0;
   r1.xyz = v0.xyw + r1.xyz;
   r0.w = distortionBufferScale * r1.z;

@@ -17,6 +17,7 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="BioShockShaderPatches.h" />
     <ClInclude Include="BS2_CrashFix\BS2_CrashFix.h">
       <Filter>BS2_CrashFix</Filter>
     </ClInclude>

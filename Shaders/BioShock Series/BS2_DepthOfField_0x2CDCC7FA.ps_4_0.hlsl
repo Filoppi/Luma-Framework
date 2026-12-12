@@ -84,14 +84,13 @@ void main(
   r0.x = r0.x * r0.y;
   r1.xyzw = s_framebuffer.Sample(s_framebuffer_s, v0.xy).xyzw;
 
-  float aspectRatio = 1.0;
+  float2 radiusScale = 1.0;
 #if ENABLE_LUMA
+  // LUMA: the taps are in UV space, so horizontally they were relative to the screen width, and the blur got wider the wider the aspect ratio was.
+  // Keep them as wide (in pixels) as in 16:9, the vertical axis already matches it (the FOV is Hor+).
   float2 sourceSize;
   s_framebuffer.GetDimensions(sourceSize.x, sourceSize.y);
-  aspectRatio = sourceSize.x / sourceSize.y;
-#if 1 // Make it "neutral" at 16:9, as it used to be
-  aspectRatio /= 16.0 / 9.0;
-#endif
+  radiusScale.x = (16.0 / 9.0) / (sourceSize.x / sourceSize.y);
 #endif
 
 #if ENABLE_DEPTH_OF_FIELD
@@ -100,7 +99,7 @@ void main(
   int iterations = 8; // Can't be changed
   while (true) {
     if (r0i.y >= iterations) break;
-    r0.zw = (icb[r0i.y+0].xy * r0.x / aspectRatio) + v0.xy; // LUMA: distortion was heavily stretched in UW (and 16:9, even if theoretically that's reference, or maybe 4:3 but likely not)
+    r0.zw = (icb[r0i.y+0].xy * r0.x * radiusScale) + v0.xy;
     r1.xyzw += s_framebuffer.Sample(s_framebuffer_s, r0.zw).xyzw;
     r0i.y++;
   }
