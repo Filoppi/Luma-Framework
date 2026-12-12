@@ -1,10 +1,3 @@
-///////////////////////////////////////////////////////////////////////
-// Of course, before any of this, create a new project for your game!
-// - Copy "Templates\VisualStudio\Luma-Template.zip" into "%USERPROFILE%\Documents\Visual Studio [current version]\Templates\ProjectTemplates" (and restart Visual Studio).
-// - Right click "Games" in the solution explorer, Add -> New Project... -> Template (Luma Template Project for new games)
-// - Make sure the location is "Source\Games"!
-///////////////////////////////////////////////////////////////////////
-
 // Specify a define with the name of the game here (GAME_*).
 // This is optional but can be used to hardcode custom (per game) behaviours in the core library,
 // or other reasons. We can't automate it through the project define system (based on the project name) because
@@ -43,12 +36,10 @@
 #include "..\..\Core\core.hpp"
 #include <mutex>
 
-struct TemplateGameDeviceData final : public GameDeviceData
+struct TheWolfAmongUsRemasteredGameDeviceData final : public GameDeviceData
 {
    // Guards the lazily created textures (never held across draws)
    std::mutex resources_mutex;
-
-   bool has_drawn_tonemap = false;
 
    // HDR10 output: the game's draws on the swapchain go to this float texture instead (a 10 bit UNORM swapchain would clip the scene at SDR white),
    // which the display composition reads (see "OnDrawOrDispatch()")
@@ -148,12 +139,12 @@ bool IsAdapterOutputInHDR(ID3D11Device* native_device)
    return false;
 }
 
-class TemplateGame final : public Game // Go view "Source/Core/includes/game.h" for all the overridable virtual functions
+class TheWolfAmongUsRemastered final : public Game // Go view "Source/Core/includes/game.h" for all the overridable virtual functions
 {
    // Optional helper to hide ugly casts
-   static TemplateGameDeviceData& GetGameDeviceData(DeviceData& device_data)
+   static TheWolfAmongUsRemasteredGameDeviceData& GetGameDeviceData(DeviceData& device_data)
    {
-      return *static_cast<TemplateGameDeviceData*>(device_data.game);
+      return *static_cast<TheWolfAmongUsRemasteredGameDeviceData*>(device_data.game);
    }
 
 public:
@@ -261,7 +252,7 @@ public:
    // DLSS render scale: the scene's linear depth and depth, upscaled from the render size to the output size. The render size's depth is copied to
    // SRV-bindable temp copies, then a full screen pass writes the output size depth (linear depth RTV0, scene depth DSV) with the depth comparison "always".
    // Only with the render scale active. Returns without drawing if the scene's depth wasn't remembered (see "OnDrawOrDispatchTWAU()").
-   void DrawDepthUpscale(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, TemplateGameDeviceData& game_device_data, UINT width, UINT height)
+   void DrawDepthUpscale(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, TheWolfAmongUsRemasteredGameDeviceData& game_device_data, UINT width, UINT height)
    {
       ID3D11Resource* const linear_resource = game_device_data.scene_linear_depth_resource.get();
       ID3D11Resource* const depth_resource = game_device_data.scene_depth_resource.get();
@@ -363,7 +354,7 @@ public:
    // This needs to be overridden with your own "GameDeviceData" sub-class (destruction is automatically handled)
    void OnCreateDevice(ID3D11Device* native_device, DeviceData& device_data) override
    {
-      device_data.game = new TemplateGameDeviceData;
+      device_data.game = new TheWolfAmongUsRemasteredGameDeviceData;
    }
 
    // Before the game creates its swapchain: pick its format (the first device decides, the swapchain can't change format later)
@@ -505,7 +496,7 @@ public:
    // DLSS in place of the game's anti-aliasing resolve (0x32DF26B3): the MSAA scene (t0) is resolved, then DLSS takes it with the motion vectors (t1),
    // the linear depth (t2) and this frame's jitter, and writes the output (RTV0). Render size = output size. Returns false, with the game's resolve left
    // to run, if SR isn't on, isn't ready, or didn't draw.
-   bool TryDrawDLSS(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, TemplateGameDeviceData& game_device_data)
+   bool TryDrawDLSS(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, TheWolfAmongUsRemasteredGameDeviceData& game_device_data)
    {
       if (device_data.sr_type == SR::Type::None || device_data.sr_suppressed)
          return false;
@@ -738,17 +729,6 @@ public:
    {
       auto& game_device_data = GetGameDeviceData(device_data);
 
-      // Random pixel shader hash as an example
-      static uint32_t pixel_shader_hash_tonemap = Shader::Hash_StrToNum("8B2321A2");
-
-      // Here you can track and customize shader passes by hash, you can do whatever you want in it
-      if (!game_device_data.has_drawn_tonemap && original_shader_hashes.Contains(pixel_shader_hash_tonemap, reshade::api::shader_stage::pixel))
-      {
-         game_device_data.has_drawn_tonemap = true;
-
-         device_data.has_drawn_main_post_processing = true;
-      }
-
       // The linear depth pass: its RTV0 is the scene's linear depth and its DSV the scene's depth, remembered for the DLSS depth upscale (see "DrawDepthUpscale()")
       static uint32_t pixel_shader_hash_linear_depth = Shader::Hash_StrToNum("641C591E");
       static uint32_t pixel_shader_hashes_render_scale[] = { Shader::Hash_StrToNum("641C591E"), Shader::Hash_StrToNum("2AB852C9"), Shader::Hash_StrToNum("5ED4EA0B"), Shader::Hash_StrToNum("D3A79CD1") };
@@ -766,6 +746,10 @@ public:
             dsv->GetResource(game_device_data.scene_depth_resource.put());
          g_scene_depth_phase = true;
       }
+
+      // The AA resolve (DLSS and RCAS below), kept out of the scene draws' viewport changes
+      static uint32_t pixel_shader_hash_aa_resolve = Shader::Hash_StrToNum("32DF26B3");
+      const bool is_aa_resolve = original_draw_dispatch_func && original_shader_hashes.Contains(pixel_shader_hash_aa_resolve, reshade::api::shader_stage::pixel);
 
       // DLSS jitter (the scene draws, the ones with the MSAA depth of the output size, are shifted by this frame's sub-pixel jitter, see "OnPresent()")
       // and DLSS render scale (the scene draws and the passes below render in the top left render size, see "OnPresent()")
@@ -799,7 +783,7 @@ public:
                apply_render_scale = original_shader_hashes.Contains(hash, reshade::api::shader_stage::pixel);
             }
          }
-         if (apply_jitter || apply_render_scale)
+         if ((apply_jitter || apply_render_scale) && !is_aa_resolve)
          {
             D3D11_VIEWPORT viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
             UINT viewport_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
@@ -824,6 +808,12 @@ public:
                   }
                }
                native_device_context->RSSetViewports(viewport_count, modified_viewports);
+               if (is_custom_pass && !updated_cbuffers)
+               {
+                  SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaSettings);
+                  SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaData);
+                  updated_cbuffers = true;
+               }
                (*original_draw_dispatch_func)();
                native_device_context->RSSetViewports(viewport_count, viewports);
                return DrawOrDispatchOverrideType::Replaced;
@@ -832,8 +822,6 @@ public:
       }
 
       // RCAS after the game's AA resolve, which writes RTV0 (the scene) and RTV1 (history). Only RTV0 gets sharpened, from a copy of it.
-      static uint32_t pixel_shader_hash_aa_resolve = Shader::Hash_StrToNum("32DF26B3");
-      const bool is_aa_resolve = original_draw_dispatch_func && original_shader_hashes.Contains(pixel_shader_hash_aa_resolve, reshade::api::shader_stage::pixel);
       // DLSS replaces the resolve when it can (see "TryDrawDLSS()"); RCAS then sharpens RTV0 without drawing the resolve again
       if (is_aa_resolve)
          g_scene_depth_phase = false;
@@ -864,6 +852,12 @@ public:
          {
             if (!dlss_drawn)
             {
+               if (is_custom_pass && !updated_cbuffers)
+               {
+                  SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaSettings);
+                  SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaData);
+                  updated_cbuffers = true;
+               }
                (*original_draw_dispatch_func)();
                result = DrawOrDispatchOverrideType::Replaced;
             }
@@ -915,8 +909,6 @@ public:
    {
       auto& game_device_data = GetGameDeviceData(device_data);
       g_scene_depth_phase = false;
-
-      game_device_data.has_drawn_tonemap = false;
 
       // DLSS: this frame's sub-pixel jitter for the scene draws of the next frame (picked once per frame, only if DLSS drew this frame)
       g_dlss_jitter_x = 0.f;
@@ -999,12 +991,14 @@ public:
 
       // ReShade.ini is ready here, so load its values.
       reshade::get_config_value(runtime, NAME, "HighlightsRolloffStrength", cb_luma_global_settings.GameSettings.HighlightsRolloffStrength);
+      cb_luma_global_settings.GameSettings.HighlightsRolloffStrength = std::clamp(cb_luma_global_settings.GameSettings.HighlightsRolloffStrength, 0.6f, 4.f);
       reshade::get_config_value(runtime, NAME, "HighlightsRolloffMode", cb_luma_global_settings.GameSettings.HighlightsRolloffMode);
       if (cb_luma_global_settings.GameSettings.HighlightsRolloffMode > 1) cb_luma_global_settings.GameSettings.HighlightsRolloffMode = 1;
       reshade::get_config_value(runtime, NAME, "BloomMatchVanilla", cb_luma_global_settings.GameSettings.BloomMatchVanilla);
       reshade::get_config_value(runtime, NAME, "SDRTonemap", cb_luma_global_settings.GameSettings.SDRTonemap);
       reshade::get_config_value(runtime, NAME, "Dithering", cb_luma_global_settings.GameSettings.Dithering);
       reshade::get_config_value(runtime, NAME, "RCASSharpness", g_rcas_sharpness);
+      g_rcas_sharpness = std::clamp(g_rcas_sharpness, 0.f, 1.f);
       reshade::get_config_value(runtime, NAME, "RenderScale", g_render_scale_percent);
       g_render_scale_percent = std::clamp(g_render_scale_percent, min_render_scale_percent, default_render_scale_percent);
       reshade::get_config_value(runtime, NAME, "EnthusiastTooltips", g_enthusiast_tooltips);
@@ -1210,23 +1204,12 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       // Set this to the size and type of the main color grading LUT you might want to upgrade (optional)
       texture_format_upgrades_lut_size = 32;
       texture_format_upgrades_lut_dimensions = LUTDimensions::_2D;
-		// In case the textures failed to upgrade, tweak the filtering conditions to be more lenient (e.g. aspect ratio checks etc).
+      // In case the textures failed to upgrade, tweak the filtering conditions to be more lenient (e.g. aspect ratio checks etc).
       texture_format_upgrades_2d_size_filters = 0 | (uint32_t)TextureFormatUpgrades2DSizeFilters::SwapchainResolution | (uint32_t)TextureFormatUpgrades2DSizeFilters::SwapchainAspectRatio;
-
-      // Update samples to override the bias, based on the rendering resolution etc
-      enable_samplers_upgrade = false;
-
-#if DEVELOPMENT // If you want to track any shader names over time, you can hardcode them here by hash (they can be a useful reference in the pipeline)
-      forced_shader_names.emplace(std::stoul("FD2925B4", nullptr, 16), "Tracked Shader Name");
-#endif
-
-#if !DEVELOPMENT // Put shaders that a previous version of the mod used but has ever since been deleted here, so that users updating the mod from an older version won't accidentally load them
-      old_shader_file_names.emplace("Bloom_0xDC9373A8.ps_5_0.hlsl");
-#endif
 
       // Create your game sub-class instance (it will be automatically destroyed on exit).
       // You do not need to do this if you have no custom data to store.
-      game = new TemplateGame();
+      game = new TheWolfAmongUsRemastered();
    }
 
    CoreMain(hModule, ul_reason_for_call, lpReserved);
