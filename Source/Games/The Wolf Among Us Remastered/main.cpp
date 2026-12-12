@@ -14,18 +14,6 @@
 
 // DLSS/FSR/XeSS are toggled via the "Luma Properties" page in the project properties (UseLumaNGX/UseLumaFSR/UseLumaXeSS/UseLumaFSR4).
 
-// Instead of "manually" including the "core" library, we simply include its main code file (which is a header).
-// The library in itself is standalone, as in, it compiles fine and could directly be used as a template addon etc if built as dll but,
-// there's a major limitation in how libraries dependencies work by nature, and that is that you can only make
-// one version of them for all other projects to use. For performance and tidiness reasons, we are interested in
-// having global defines that can be turned on and off per game, as opposed to runtime (static) parameters.
-// Hence why we specify the global defines before including the core Luma file (where near all of the generic Luma implementation is).
-// If we wanted to use a library, we'd also need to add a core "main" definition in a cpp file, to link it properly.
-// All externs that are currently defined in core would also need to be manually defined in each game's implementation (e.g. see "RESHADE_EXTERNS" above).
-// The only disadvantage of not actually including the core as a library, is that we'll have to add the same include/library dependencies in our
-// game project (e.g. add ReShade, DLSS, etc), and manually add all cpp files too.
-//
-// To compile in different modes (e.g. "DEVELOPMENT", "TEST" etc see "global_defines.h").
 // Gives "OnDrawOrDispatch()" the original draw in all builds (by default only DEVELOPMENT ones get it): the HDR10 output redirects the game's swapchain draws through it
 #define ENABLE_POST_DRAW_DISPATCH_CALLBACK 1
 // XeSS (outside of Intel GPUs) can go through a DX11->DX12 interop device, which Core has to ignore
@@ -168,10 +156,10 @@ public:
 
       // Define these according to the game's original technical details and the mod's implementation (see their declarations for more).
       GetShaderDefineData(POST_PROCESS_SPACE_TYPE_HASH).SetDefaultValue('0'); // What space are the colors in? Was the swapchain linear (sRGB texture format)? Did we change post processing to store in linear space? Vanilla post processing is gamma space (UNORM textures sampled raw, final pow exponent 1).
-      GetShaderDefineData(EARLY_DISPLAY_ENCODING_HASH).SetDefaultValue('0'); // Whether we do gamma correction and paper white scaling during post processing or we delay them until the final display composition pass
-      GetShaderDefineData(VANILLA_ENCODING_TYPE_HASH).SetDefaultValue('0'); // What SDR transfer curve was the game using? Most modern games used sRGB in SDR
-      GetShaderDefineData(GAMMA_CORRECTION_TYPE_HASH).SetDefaultValue('1'); // What SDR transfer curve to we want to emulate? This is relevant even if we work in linear space, as there can be a gamma mismatch on it
-      GetShaderDefineData(UI_DRAW_TYPE_HASH).SetDefaultValue('2'); // How does the UI draw in? 2: Tonemap_0x588F0A7D pre-scales the scene by GamePaperWhite/UIPaperWhite, the UI draws raw on top, Final_0x60C4D3EE scales everything by UIPaperWhite
+      GetShaderDefineData(EARLY_DISPLAY_ENCODING_HASH).SetDefaultValue('0');  // Whether we do gamma correction and paper white scaling during post processing or we delay them until the final display composition pass
+      GetShaderDefineData(VANILLA_ENCODING_TYPE_HASH).SetDefaultValue('0');   // What SDR transfer curve was the game using? Most modern games used sRGB in SDR
+      GetShaderDefineData(GAMMA_CORRECTION_TYPE_HASH).SetDefaultValue('1');   // What SDR transfer curve to we want to emulate? This is relevant even if we work in linear space, as there can be a gamma mismatch on it
+      GetShaderDefineData(UI_DRAW_TYPE_HASH).SetDefaultValue('2');            // How does the UI draw in? 2: Tonemap_0x588F0A7D pre-scales the scene by GamePaperWhite/UIPaperWhite, the UI draws raw on top, Final_0x60C4D3EE scales everything by UIPaperWhite
 
       // Customize the cbuffers indexes here. They should be between 0 and 13 ("D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - 1"),
       // set them to invalid values (e.g. -1) to not set them (they won't be uploaded to the GPU, and thus not usable in shaders). All their values need to be different if they are valid.
@@ -181,7 +169,7 @@ public:
       upgrade_comparison_samplers = false;
       luma_settings_cbuffer_index = 13;
       luma_data_cbuffer_index = 12; // Needed for debugging textures and having custom per pass data (including handling the final pass properly).
-      luma_ui_cbuffer_index = -1; // Optional, see "UI_DRAW_TYPE" (this is for type 1)
+      luma_ui_cbuffer_index = -1;   // Optional, see "UI_DRAW_TYPE" (this is for type 1)
 
       // Init the game settings here, you could also load them from ini in "LoadConfigs()".
       // These can be defined in a header shared between shaders and c++, and are sent to the GPU every time they change.
@@ -548,7 +536,8 @@ public:
          return false;
 
       // Failed draws reset the history of the next one
-      auto fail = [&game_device_data]() { game_device_data.dlss_reset = true; return false; };
+      auto fail = [&game_device_data]()
+      { game_device_data.dlss_reset = true; return false; };
 
       // The resolved scene, same size as the output
       if (game_device_data.dlss_resolved_texture)
@@ -731,7 +720,7 @@ public:
 
       // The linear depth pass: its RTV0 is the scene's linear depth and its DSV the scene's depth, remembered for the DLSS depth upscale (see "DrawDepthUpscale()")
       static uint32_t pixel_shader_hash_linear_depth = Shader::Hash_StrToNum("641C591E");
-      static uint32_t pixel_shader_hashes_render_scale[] = { Shader::Hash_StrToNum("641C591E"), Shader::Hash_StrToNum("2AB852C9"), Shader::Hash_StrToNum("5ED4EA0B"), Shader::Hash_StrToNum("D3A79CD1") };
+      static uint32_t pixel_shader_hashes_render_scale[] = {Shader::Hash_StrToNum("641C591E"), Shader::Hash_StrToNum("2AB852C9"), Shader::Hash_StrToNum("5ED4EA0B"), Shader::Hash_StrToNum("D3A79CD1")};
       const bool is_linear_depth_pass = original_draw_dispatch_func && original_shader_hashes.Contains(pixel_shader_hash_linear_depth, reshade::api::shader_stage::pixel);
       if (is_linear_depth_pass)
       {
@@ -1007,7 +996,7 @@ public:
    void DrawImGuiSettings(DeviceData& device_data) override
    {
       reshade::api::effect_runtime* runtime = nullptr;
-      
+
       const bool luma_tonemap = GetShaderDefineCompiledNumericalValue(tonemap_type_hash) >= 1;
       const bool hdr = cb_luma_global_settings.DisplayMode == DisplayModeType::HDR;
 
@@ -1042,7 +1031,7 @@ public:
       if (DrawResetButton(cb_luma_global_settings.GameSettings.HighlightsRolloffStrength, default_luma_global_game_settings.HighlightsRolloffStrength, "HighlightsRolloffStrength", runtime))
          device_data.cb_luma_global_settings_dirty = true;
 
-      const char* highlights_rolloff_mode_items[] = { "Max Channel (keeps hue)", "Per Channel (vanilla-like)" };
+      const char* highlights_rolloff_mode_items[] = {"Max Channel (keeps hue)", "Per Channel (vanilla-like)"};
       int highlights_rolloff_mode = static_cast<int>(cb_luma_global_settings.GameSettings.HighlightsRolloffMode);
       if (ImGui::Combo("Rolloff Mode##HighlightsRolloffMode", &highlights_rolloff_mode, highlights_rolloff_mode_items, IM_ARRAYSIZE(highlights_rolloff_mode_items)))
       {
@@ -1174,7 +1163,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       const char* cleared_project_name = (project_name[0] == '_') ? (project_name + 1) : project_name; // Remove the potential "_" at the beginning. This can include spaces!
 
       uint32_t mod_version = 1; // Increase this to reset the game settings and shader binaries after making large changes to your mod
-      Globals::SetGlobals(cleared_project_name, "The Wolf Among Us Remastered Luma mod", "" /*E.g. Nexus link*/, mod_version);
+      Globals::SetGlobals(cleared_project_name, "The Wolf Among Us Remastered Luma mod", "", mod_version);
 
       // The following can be toggled in the dev settings (it generally only fully applies after changing the game's resolution).
       // Default these to "false" for the mod to not do "anything" that might cause issues with the game by default.
@@ -1182,24 +1171,24 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       texture_format_upgrades_type = TextureFormatUpgradesType::AllowedEnabled;
       // Texture upgrades (8 bit unorm and 11 bit float etc to 16 bit float)
       texture_upgrade_formats = {
-            reshade::api::format::r8g8b8a8_unorm,
-            reshade::api::format::r8g8b8a8_unorm_srgb,
-            reshade::api::format::r8g8b8a8_typeless,
-            reshade::api::format::r8g8b8x8_unorm,
-            reshade::api::format::r8g8b8x8_unorm_srgb,
-            reshade::api::format::b8g8r8a8_unorm,
-            reshade::api::format::b8g8r8a8_unorm_srgb,
-            reshade::api::format::b8g8r8a8_typeless,
-            reshade::api::format::b8g8r8x8_unorm,
-            reshade::api::format::b8g8r8x8_unorm_srgb,
-            reshade::api::format::b8g8r8x8_typeless,
+         reshade::api::format::r8g8b8a8_unorm,
+         reshade::api::format::r8g8b8a8_unorm_srgb,
+         reshade::api::format::r8g8b8a8_typeless,
+         reshade::api::format::r8g8b8x8_unorm,
+         reshade::api::format::r8g8b8x8_unorm_srgb,
+         reshade::api::format::b8g8r8a8_unorm,
+         reshade::api::format::b8g8r8a8_unorm_srgb,
+         reshade::api::format::b8g8r8a8_typeless,
+         reshade::api::format::b8g8r8x8_unorm,
+         reshade::api::format::b8g8r8x8_unorm_srgb,
+         reshade::api::format::b8g8r8x8_typeless,
 
-            reshade::api::format::r10g10b10a2_unorm,
-            reshade::api::format::r10g10b10a2_typeless,
+         reshade::api::format::r10g10b10a2_unorm,
+         reshade::api::format::r10g10b10a2_typeless,
 
-            //reshade::api::format::r16g16b16a16_unorm,
+         // reshade::api::format::r16g16b16a16_unorm,
 
-            reshade::api::format::r11g11b10_float,
+         reshade::api::format::r11g11b10_float,
       };
       // Set this to the size and type of the main color grading LUT you might want to upgrade (optional)
       texture_format_upgrades_lut_size = 32;
