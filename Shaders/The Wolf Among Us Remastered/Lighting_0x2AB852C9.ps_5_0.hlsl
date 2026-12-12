@@ -43,11 +43,11 @@ void main(
   float2 offC = float2(cb0[26].z * n.x + p26.z, cb0[26].z * n.y + p26.w);
   float2 offD = float2(cb0[26].x * n.x + p26.x, cb0[26].x * n.y + p26.y);
 
-  float4 t1s = t1.Sample(s1, lightUV);
-  float3 r3 = t1s.w * v1.xyz + cb0[7].xyz;
+  float t1s = t1.Sample(s1, lightUV).x;
+  float3 r3 = t1s * v1.xyz + cb0[7].xyz;
   float r3z = min(r3.z, 0.999);
 
-  float2 frac4 = frac(t1s.w * float2(1.0, 255.0));
+  float2 frac4 = frac(t1s * float2(1.0, 255.0));
 
   float sh0 = t3.SampleCmpLevelZero(s3, offB + r3.xy, r3z);
   float sh1 = t3.SampleCmpLevelZero(s3, offA + r3.xy, r3z);
