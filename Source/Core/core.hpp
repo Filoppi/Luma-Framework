@@ -5267,14 +5267,9 @@ namespace
          {
             IDXGISwapChain* native_swapchain = (IDXGISwapChain*)(swapchain->get_native());
 
-            UINT back_buffer_index = 0;
-            com_ptr<IDXGISwapChain3> native_swapchain3;
-            // The cast pointer is actually the same, we are just making sure the type is right (it should always be).
-            // This would always be 1 in DX11, even if two buffers were requested.
-            if (SUCCEEDED(native_swapchain->QueryInterface(&native_swapchain3)))
-            {
-               back_buffer_index = native_swapchain3->GetCurrentBackBufferIndex();
-            }
+            // DX11 only exposes the current back buffer, always at index 0 (the runtime rotates the actual buffers behind it), and both ReShade and our swapchain data follow that.
+            // The native "IDXGISwapChain3::GetCurrentBackBufferIndex()" can instead return the flip model index (e.g. with NVIDIA Smooth Motion), which "GetBuffer()" fails on (or returns an untracked buffer for).
+            const UINT back_buffer_index = swapchain->get_current_back_buffer_index();
             com_ptr<ID3D11Texture2D> back_buffer;
             native_swapchain->GetBuffer(back_buffer_index, IID_PPV_ARGS(&back_buffer));
             assert(back_buffer != nullptr && swapchain_data.back_buffers.size() >= back_buffer_index + 1);
