@@ -1,0 +1,163 @@
+version: 1
+env:
+  # Cbuffer element of LumaGlobalSettings.DisplayMode (cb13[2].x, byte offset 32).
+  # TWD supplies this from offsetof(CB::LumaGlobalSettings, DisplayMode) through PatchOptions.
+  # DisplayMode 1 = HDR (the component is x, the offset is 16 byte aligned).
+  display_mode_element: 2
+steps:
+  # Purpose: safety net for the depth of field tonemap permutations that have no HLSL replacement.
+  # In HDR the game's curve clips at its SDR white (min against cb0[37]), which flattens highlights.
+  # This recipe keeps the curve running past the clip in HDR only (the SDR path is untouched).
+  # Replaced hashes never reach this recipe: they use the HLSL file instead.
+  #
+  # Probes (no rewrite): only the DOF tonemaps carry "mul_sat <reg>.w, <reg>.w, cbN[40].z", with their DOF/tonemap constants
+  # in cb0 (A New Frontier, e.g. 0x71E80209) or in cb1 when a gradient grade takes cb0 (Final Season, e.g. 0x0A252228).
+  # Season 1 and 2 tonemaps (0xB4511668, 0x0855D3C9) have no DOF, so they don't match and stay vanilla.
+  - kind: apply_rule
+    name: detect_dof_tonemap_probe_cb0
+    required: false
+    rewrite_mode: none
+    rule:
+      match:
+        - opcode: mul
+          saturate: true
+          operands:
+            - type: temp
+              capture: dof_dest
+            - type: temp
+              capture: dof_src
+            - type: constant_buffer
+              immediates_u32: [0, 40]
+              components: { selection_mode: select, value: z }
+  - kind: apply_rule
+    name: detect_dof_tonemap_probe_cb1
+    required: false
+    rewrite_mode: none
+    rule:
+      match:
+        - opcode: mul
+          saturate: true
+          operands:
+            - type: temp
+              capture: dof_dest
+            - type: temp
+              capture: dof_src
+            - type: constant_buffer
+              immediates_u32: [1, 40]
+              components: { selection_mode: select, value: z }
+  # One added temp for the HDR flag, and the luma_settings cbuffer (register 13), as in FFXV. Only added when a probe matched.
+  - kind: add_resource
+    name: add_hdr_clip_resources
+    condition:
+      or:
+        - is: detect_dof_tonemap_probe_cb0
+        - is: detect_dof_tonemap_probe_cb1
+    temps: [hdr_flag]
+    cbuffers:
+      - handle: luma_settings
+        register_index: 13
+        elements: 4
+
+  # Clip removal: "min rX.xyz, rX.xyzx, cbN[37].<swizzle>" becomes
+  #   min rT.xyz, rX.xyzx, cbN[37].<swizzle>
+  #   ieq rT.w, cb13[<DisplayMode element>].x, l(1)
+  #   movc rX.xyz, rT.wwww, rX.xyzx, rT.xyzx
+  # i.e. the clipped value is kept only when the display is not HDR. In HDR the unclipped value is kept.
+  # The swizzle is captured, so both the .wwww and the .xyzx forms match. One rule per cbuffer register.
+  - kind: apply_rule
+    name: remove_tonemap_clip_hdr_cb0
+    required: false
+    match_mode: match_all
+    rewrite_mode: replace
+    condition:
+      is: detect_dof_tonemap_probe_cb0
+    rule:
+      match:
+        - opcode: min
+          operands:
+            - type: temp
+              capture: clip_dest
+              components: { selection_mode: mask, value: xyz }
+            - type: temp
+              capture: clip_src
+              components: { selection_mode: swizzle, value: xyzx }
+            - type: constant_buffer
+              immediates_u32: [0, 37]
+              capture: clip_limit
+      emit:
+        - opcode: min
+          operands:
+            - type: temp
+              handle: { name: hdr_flag }
+              components: { selection_mode: mask, value: xyz }
+            - capture: clip_src
+            - capture: clip_limit
+        - opcode: ieq
+          operands:
+            - type: temp
+              handle: { name: hdr_flag }
+              components: { selection_mode: mask, value: w }
+            - type: constant_buffer
+              handle: { name: luma_settings, element_index: display_mode_element }
+              components: { selection_mode: select, value: x }
+            - type: immediate32
+              immediates_u32: [1]
+        - opcode: movc
+          operands:
+            - capture: clip_dest
+            - type: temp
+              handle: { name: hdr_flag }
+              components: { selection_mode: swizzle, value: wwww }
+            - capture: clip_src
+            - type: temp
+              handle: { name: hdr_flag }
+              components: { selection_mode: swizzle, value: xyzx }
+
+  - kind: apply_rule
+    name: remove_tonemap_clip_hdr_cb1
+    required: false
+    match_mode: match_all
+    rewrite_mode: replace
+    condition:
+      is: detect_dof_tonemap_probe_cb1
+    rule:
+      match:
+        - opcode: min
+          operands:
+            - type: temp
+              capture: clip_dest
+              components: { selection_mode: mask, value: xyz }
+            - type: temp
+              capture: clip_src
+              components: { selection_mode: swizzle, value: xyzx }
+            - type: constant_buffer
+              immediates_u32: [1, 37]
+              capture: clip_limit
+      emit:
+        - opcode: min
+          operands:
+            - type: temp
+              handle: { name: hdr_flag }
+              components: { selection_mode: mask, value: xyz }
+            - capture: clip_src
+            - capture: clip_limit
+        - opcode: ieq
+          operands:
+            - type: temp
+              handle: { name: hdr_flag }
+              components: { selection_mode: mask, value: w }
+            - type: constant_buffer
+              handle: { name: luma_settings, element_index: display_mode_element }
+              components: { selection_mode: select, value: x }
+            - type: immediate32
+              immediates_u32: [1]
+        - opcode: movc
+          operands:
+            - capture: clip_dest
+            - type: temp
+              handle: { name: hdr_flag }
+              components: { selection_mode: swizzle, value: wwww }
+            - capture: clip_src
+            - type: temp
+              handle: { name: hdr_flag }
+              components: { selection_mode: swizzle, value: xyzx }

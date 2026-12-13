@@ -1,0 +1,87 @@
+version: 1
+env:
+  # Cbuffer element of LumaGlobalSettings.DisplayMode (cb13[2].x), supplied by main.cpp like TWD_TonemapClipHDR.
+  display_mode_element: 2
+steps:
+  # Purpose: Telltale's material/forward shaders (~30k permutations, every season) end with
+  # "min o0.xyz, rX.xyzx, l(4, 4, 4, 0)": each lit draw is capped at 4.0 before it reaches the scene.
+  # In HDR this recipe raises that cap to 32 (high enough for lamps/emissives to reach the display peak,
+  # still a guard against single-pixel fireflies blowing up the bloom). SDR keeps the vanilla 4.0.
+  #
+  # Probe (no rewrite): only shaders with the cap get the extra temp and the luma_settings cbuffer.
+  - kind: apply_rule
+    name: detect_surface_cap_probe
+    required: false
+    rewrite_mode: none
+    rule:
+      match:
+        - opcode: min
+          operands:
+            - type: output
+              components: { selection_mode: mask, value: xyz }
+            - type: temp
+            - type: immediate32
+              immediates_f32: [4.0, 4.0, 4.0, 0.0]
+
+  - kind: add_resource
+    name: add_surface_cap_resources
+    condition:
+      is: detect_surface_cap_probe
+    temps: [surface_cap]
+    cbuffers:
+      - handle: luma_settings
+        register_index: 13
+        elements: 4
+
+  # "min o0.xyz, rX.xyzx, l(4,4,4,0)" becomes
+  #   ieq   rT.x, cb13[<DisplayMode element>].x, l(1)
+  #   movc  rT.x, rT.x, l(32.0), l(4.0)
+  #   min   o0.xyz, rX.xyzx, rT.xxxx
+  - kind: apply_rule
+    name: raise_surface_cap_hdr
+    required: false
+    match_mode: match_all
+    rewrite_mode: replace
+    condition:
+      is: detect_surface_cap_probe
+    rule:
+      match:
+        - opcode: min
+          operands:
+            - type: output
+              capture: cap_dest
+              components: { selection_mode: mask, value: xyz }
+            - type: temp
+              capture: cap_src
+            - type: immediate32
+              immediates_f32: [4.0, 4.0, 4.0, 0.0]
+      emit:
+        - opcode: ieq
+          operands:
+            - type: temp
+              handle: { name: surface_cap }
+              components: { selection_mode: mask, value: x }
+            - type: constant_buffer
+              handle: { name: luma_settings, element_index: display_mode_element }
+              components: { selection_mode: select, value: x }
+            - type: immediate32
+              immediates_u32: [1]
+        - opcode: movc
+          operands:
+            - type: temp
+              handle: { name: surface_cap }
+              components: { selection_mode: mask, value: x }
+            - type: temp
+              handle: { name: surface_cap }
+              components: { selection_mode: select, value: x }
+            - type: immediate32
+              immediates_f32: [32.0]
+            - type: immediate32
+              immediates_f32: [4.0]
+        - opcode: min
+          operands:
+            - capture: cap_dest
+            - capture: cap_src
+            - type: temp
+              handle: { name: surface_cap }
+              components: { selection_mode: swizzle, value: xxxx }
