@@ -1,10 +1,3 @@
-///////////////////////////////////////////////////////////////////////
-// Of course, before any of this, create a new project for your game!
-// - Copy "Templates\VisualStudio\Luma-Template.zip" into "%USERPROFILE%\Documents\Visual Studio [current version]\Templates\ProjectTemplates" (and restart Visual Studio).
-// - Right click "Games" in the solution explorer, Add -> New Project... -> Template (Luma Template Project for new games)
-// - Make sure the location is "Source\Games"!
-///////////////////////////////////////////////////////////////////////
-
 // Specify a define with the name of the game here (GAME_*).
 // This is optional but can be used to hardcode custom (per game) behaviours in the core library,
 // or other reasons. We can't automate it through the project define system (based on the project name) because
@@ -21,18 +14,6 @@
 
 // DLSS/FSR/XeSS are toggled via the "Luma Properties" page in the project properties (UseLumaNGX/UseLumaFSR/UseLumaXeSS/UseLumaFSR4).
 
-// Instead of "manually" including the "core" library, we simply include its main code file (which is a header).
-// The library in itself is standalone, as in, it compiles fine and could directly be used as a template addon etc if built as dll but,
-// there's a major limitation in how libraries dependencies work by nature, and that is that you can only make
-// one version of them for all other projects to use. For performance and tidiness reasons, we are interested in
-// having global defines that can be turned on and off per game, as opposed to runtime (static) parameters.
-// Hence why we specify the global defines before including the core Luma file (where near all of the generic Luma implementation is).
-// If we wanted to use a library, we'd also need to add a core "main" definition in a cpp file, to link it properly.
-// All externs that are currently defined in core would also need to be manually defined in each game's implementation (e.g. see "RESHADE_EXTERNS" above).
-// The only disadvantage of not actually including the core as a library, is that we'll have to add the same include/library dependencies in our
-// game project (e.g. add ReShade, DLSS, etc), and manually add all cpp files too.
-//
-// To compile in different modes (e.g. "DEVELOPMENT", "TEST" etc see "global_defines.h").
 // Gives "OnDrawOrDispatch()" the original draw in all builds (by default only DEVELOPMENT ones get it): the HDR10 output redirects the game's swapchain draws through it
 #define ENABLE_POST_DRAW_DISPATCH_CALLBACK 1
 // XeSS (outside of Intel GPUs) can go through a DX11->DX12 interop device, which Core has to ignore
@@ -44,7 +25,7 @@
 #include <mutex>
 #include <unordered_map>
 
-struct TemplateGameDeviceData final : public GameDeviceData
+struct TheWalkingDeadDefinitiveSeriesGameDeviceData final : public GameDeviceData
 {
    // Guards the lazily created textures (never held across draws)
    std::mutex resources_mutex;
@@ -149,12 +130,12 @@ bool IsAdapterOutputInHDR(ID3D11Device* native_device)
    return false;
 }
 
-class TemplateGame final : public Game // Go view "Source/Core/includes/game.h" for all the overridable virtual functions
+class TheWalkingDeadDefinitiveSeries final : public Game // Go view "Source/Core/includes/game.h" for all the overridable virtual functions
 {
    // Optional helper to hide ugly casts
-   static TemplateGameDeviceData& GetGameDeviceData(DeviceData& device_data)
+   static TheWalkingDeadDefinitiveSeriesGameDeviceData& GetGameDeviceData(DeviceData& device_data)
    {
-      return *static_cast<TemplateGameDeviceData*>(device_data.game);
+      return *static_cast<TheWalkingDeadDefinitiveSeriesGameDeviceData*>(device_data.game);
    }
 
 public:
@@ -172,7 +153,7 @@ public:
 #endif
 #if DEVELOPMENT
       // For the MCP "luma_dev_values" tool
-      Mcp::RegisterToggles({{"DLSS MV Flip X", &g_dlss_mv_flip_x}, {"DLSS MV Flip Y", &g_dlss_mv_flip_y}, {"DLSS MVs Jittered", &g_dlss_mvs_jittered}, {"DLSS MV Jitter Removal", &g_dlss_mv_jitter_removal},{"DLSS Hardware Depth", &g_dlss_hardware_depth}});
+      Mcp::RegisterToggles({{"DLSS MV Flip X", &g_dlss_mv_flip_x}, {"DLSS MV Flip Y", &g_dlss_mv_flip_y}, {"DLSS MVs Jittered", &g_dlss_mvs_jittered}, {"DLSS MV Jitter Removal", &g_dlss_mv_jitter_removal}, {"DLSS Hardware Depth", &g_dlss_hardware_depth}});
       Mcp::RegisterCounters({{"dlss.draws", &g_dlss_draws_last_frame}});
 #endif
 
@@ -187,10 +168,10 @@ public:
 
       // Define these according to the game's original technical details and the mod's implementation (see their declarations for more).
       GetShaderDefineData(POST_PROCESS_SPACE_TYPE_HASH).SetDefaultValue('1'); // Linear: the game lights in linear and the vanilla swapchain is written through an sRGB view (hardware encode), so the post chain values are linear.
-      GetShaderDefineData(EARLY_DISPLAY_ENCODING_HASH).SetDefaultValue('0'); // Whether we do gamma correction and paper white scaling during post processing or we delay them until the final display composition pass
-      GetShaderDefineData(VANILLA_ENCODING_TYPE_HASH).SetDefaultValue('0'); // What SDR transfer curve was the game using? Most modern games used sRGB in SDR
-      GetShaderDefineData(GAMMA_CORRECTION_TYPE_HASH).SetDefaultValue('1'); // What SDR transfer curve to we want to emulate? This is relevant even if we work in linear space, as there can be a gamma mismatch on it
-      GetShaderDefineData(UI_DRAW_TYPE_HASH).SetDefaultValue('3'); // Separate: the mod draws the UI into Luma's UI texture (see OnDrawOrDispatch), for an independent UI paper white
+      GetShaderDefineData(EARLY_DISPLAY_ENCODING_HASH).SetDefaultValue('0');  // Whether we do gamma correction and paper white scaling during post processing or we delay them until the final display composition pass
+      GetShaderDefineData(VANILLA_ENCODING_TYPE_HASH).SetDefaultValue('0');   // What SDR transfer curve was the game using? Most modern games used sRGB in SDR
+      GetShaderDefineData(GAMMA_CORRECTION_TYPE_HASH).SetDefaultValue('1');   // What SDR transfer curve to we want to emulate? This is relevant even if we work in linear space, as there can be a gamma mismatch on it
+      GetShaderDefineData(UI_DRAW_TYPE_HASH).SetDefaultValue('3');            // Separate: the mod draws the UI into Luma's UI texture (see OnDrawOrDispatch), for an independent UI paper white
 
       // Customize the cbuffers indexes here. They should be between 0 and 13 ("D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - 1"),
       // set them to invalid values (e.g. -1) to not set them (they won't be uploaded to the GPU, and thus not usable in shaders). All their values need to be different if they are valid.
@@ -200,7 +181,7 @@ public:
       upgrade_comparison_samplers = false;
       luma_settings_cbuffer_index = 13;
       luma_data_cbuffer_index = 12; // Needed for debugging textures and having custom per pass data (including handling the final pass properly).
-      luma_ui_cbuffer_index = -1; // Optional, see "UI_DRAW_TYPE" (this is for type 1)
+      luma_ui_cbuffer_index = -1;   // Optional, see "UI_DRAW_TYPE" (this is for type 1)
 
       // Init the game settings here, you could also load them from ini in "LoadConfigs()".
       // These can be defined in a header shared between shaders and c++, and are sent to the GPU every time they change.
@@ -233,7 +214,7 @@ public:
    // This needs to be overridden with your own "GameDeviceData" sub-class (destruction is automatically handled)
    void OnCreateDevice(ID3D11Device* native_device, DeviceData& device_data) override
    {
-      device_data.game = new TemplateGameDeviceData;
+      device_data.game = new TheWalkingDeadDefinitiveSeriesGameDeviceData;
    }
 
    // Before the game creates its swapchain: pick its format (the first device decides, the swapchain can't change format later)
@@ -361,7 +342,7 @@ public:
          }
 
          D3D11_RENDER_TARGET_BLEND_DESC& rt = desc.RenderTarget[0];
-         TemplateGameDeviceData::UIBlendState entry;
+         TheWalkingDeadDefinitiveSeriesGameDeviceData::UIBlendState entry;
          entry.original = blend_state;
          if (rt.BlendEnable)
          {
@@ -397,7 +378,7 @@ public:
             return false;
          blend_it = game_device_data.ui_blend_states.emplace(blend_state.get(), std::move(entry)).first;
       }
-      const TemplateGameDeviceData::UIBlendState& ui_blend = blend_it->second;
+      const TheWalkingDeadDefinitiveSeriesGameDeviceData::UIBlendState& ui_blend = blend_it->second;
       const FLOAT ui_blend_factor[4] = {1.f, 1.f, 1.f, 1.f};
 
       // Redirect RT0 to the UI texture (the other targets and the depth are kept as the game set them)
@@ -535,7 +516,7 @@ public:
    // DLSS in place of the game's anti-aliasing resolve (0x1019BA56): the MSAA scene (t0) is resolved, then DLSS takes it with the motion vectors (t1),
    // the linear depth (t2) and this frame's jitter, and writes the output (RTV0). Render size = output size. Returns false, with the game's resolve left
    // to run, if SR isn't on, isn't ready, or didn't draw.
-   bool TryDrawDLSS(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, TemplateGameDeviceData& game_device_data)
+   bool TryDrawDLSS(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, TheWalkingDeadDefinitiveSeriesGameDeviceData& game_device_data)
    {
       if (device_data.sr_type == SR::Type::None || device_data.sr_suppressed)
          return false;
@@ -591,7 +572,8 @@ public:
          return false;
 
       // Failed draws reset the history of the next one
-      auto fail = [&game_device_data]() { game_device_data.dlss_reset = true; return false; };
+      auto fail = [&game_device_data]()
+      { game_device_data.dlss_reset = true; return false; };
 
       // The resolved scene, same size as the output
       if (game_device_data.dlss_resolved_texture)
@@ -965,7 +947,7 @@ public:
    void DrawImGuiSettings(DeviceData& device_data) override
    {
       reshade::api::effect_runtime* runtime = nullptr;
-      
+
       const bool luma_tonemap = GetShaderDefineCompiledNumericalValue(tonemap_type_hash) >= 1;
       const bool hdr = cb_luma_global_settings.DisplayMode == DisplayModeType::HDR;
 
@@ -1112,13 +1094,13 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       const char* cleared_project_name = (project_name[0] == '_') ? (project_name + 1) : project_name; // Remove the potential "_" at the beginning. This can include spaces!
 
       uint32_t mod_version = 1; // Increase this to reset the game settings and shader binaries after making large changes to your mod
-      Globals::SetGlobals(cleared_project_name, "The Walking Dead Definitive Series Luma mod", "" /*E.g. Nexus link*/, mod_version);
+      Globals::SetGlobals(cleared_project_name, "The Walking Dead Definitive Series Luma mod", "", mod_version);
 
       // The following can be toggled in the dev settings (it generally only fully applies after changing the game's resolution).
       // Default these to "false" for the mod to not do "anything" that might cause issues with the game by default.
       swapchain_format_upgrade_type = TextureFormatUpgradesType::AllowedEnabled;
       force_vanilla_swapchain_linear = true; // The game writes the swapchain through an sRGB view: vanilla output was sRGB encoded by the hardware.
-      use_os_reference_white_level = false; // Explicit Scene and UI Paper White sliders (the OS reference white mode only shows one), as the UI is separated
+      use_os_reference_white_level = false;  // Explicit Scene and UI Paper White sliders (the OS reference white mode only shows one), as the UI is separated
       // UI separation: the UI draws are redirected by the mod itself (see "TryDrawUIOnUITexture()"), so "shader_hashes_UI" stays empty, which keeps Core from redirecting anything.
       enable_ui_separation = true;
       ui_separation_format = DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -1126,29 +1108,29 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       texture_format_upgrades_type = TextureFormatUpgradesType::AllowedEnabled;
       // Texture upgrades (8 bit unorm and 11 bit float etc to 16 bit float)
       texture_upgrade_formats = {
-            reshade::api::format::r8g8b8a8_unorm,
-            reshade::api::format::r8g8b8a8_unorm_srgb,
-            reshade::api::format::r8g8b8a8_typeless,
-            reshade::api::format::r8g8b8x8_unorm,
-            reshade::api::format::r8g8b8x8_unorm_srgb,
-            reshade::api::format::b8g8r8a8_unorm,
-            reshade::api::format::b8g8r8a8_unorm_srgb,
-            reshade::api::format::b8g8r8a8_typeless,
-            reshade::api::format::b8g8r8x8_unorm,
-            reshade::api::format::b8g8r8x8_unorm_srgb,
-            reshade::api::format::b8g8r8x8_typeless,
+         reshade::api::format::r8g8b8a8_unorm,
+         reshade::api::format::r8g8b8a8_unorm_srgb,
+         reshade::api::format::r8g8b8a8_typeless,
+         reshade::api::format::r8g8b8x8_unorm,
+         reshade::api::format::r8g8b8x8_unorm_srgb,
+         reshade::api::format::b8g8r8a8_unorm,
+         reshade::api::format::b8g8r8a8_unorm_srgb,
+         reshade::api::format::b8g8r8a8_typeless,
+         reshade::api::format::b8g8r8x8_unorm,
+         reshade::api::format::b8g8r8x8_unorm_srgb,
+         reshade::api::format::b8g8r8x8_typeless,
 
-            reshade::api::format::r10g10b10a2_unorm,
-            reshade::api::format::r10g10b10a2_typeless,
+         reshade::api::format::r10g10b10a2_unorm,
+         reshade::api::format::r10g10b10a2_typeless,
 
-            //reshade::api::format::r16g16b16a16_unorm,
+         // reshade::api::format::r16g16b16a16_unorm,
 
-            reshade::api::format::r11g11b10_float,
+         reshade::api::format::r11g11b10_float,
       };
       // Set this to the size and type of the main color grading LUT you might want to upgrade (optional)
       texture_format_upgrades_lut_size = 32;
       texture_format_upgrades_lut_dimensions = LUTDimensions::_2D;
-		// In case the textures failed to upgrade, tweak the filtering conditions to be more lenient (e.g. aspect ratio checks etc).
+      // In case the textures failed to upgrade, tweak the filtering conditions to be more lenient (e.g. aspect ratio checks etc).
       texture_format_upgrades_2d_size_filters = 0 | (uint32_t)TextureFormatUpgrades2DSizeFilters::SwapchainResolution | (uint32_t)TextureFormatUpgrades2DSizeFilters::SwapchainAspectRatio;
 
       // Update samplers to override the mip bias
@@ -1164,7 +1146,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 
       // Create your game sub-class instance (it will be automatically destroyed on exit).
       // You do not need to do this if you have no custom data to store.
-      game = new TemplateGame();
+      game = new TheWalkingDeadDefinitiveSeries();
    }
 
    CoreMain(hModule, ul_reason_for_call, lpReserved);
