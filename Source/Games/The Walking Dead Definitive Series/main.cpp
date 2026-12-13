@@ -127,7 +127,6 @@ bool g_scene_depth_phase = false;
 #if LUMA_HAS_RECIPE_PROVIDERS
 // Safety net for the depth-of-field tonemap permutations without a HLSL replacement (see the recipe for details)
 static constexpr const char* kTonemapClipHDRRecipe = "PS/TWD_TonemapClipHDR.recipe.yml";
-static constexpr const char* kSurfaceCapHDRRecipe = "PS/TWD_SurfaceCapHDR.recipe.yml";
 #endif
 
 // Whether one of the adapter's displays is in HDR (Windows HDR on). Multi monitor: any display of the game's GPU counts.
@@ -167,13 +166,6 @@ public:
          .identity = kTonemapClipHDRRecipe,
          .display_name = "Tonemap clip removal (HDR, unknown variants)",
          .description = "Removes the white clip of the depth of field tonemaps that have no HLSL replacement (HDR only).",
-         .default_enabled = true,
-         .visibility = Patch::RecipeVisibility::Always,
-      });
-      Patch::RegisterRecipe({
-         .identity = kSurfaceCapHDRRecipe,
-         .display_name = "Surface brightness cap raise (HDR)",
-         .description = "Raises the brightness cap of the game's material surfaces (HDR only).",
          .default_enabled = true,
          .visibility = Patch::RecipeVisibility::Always,
       });
@@ -254,9 +246,6 @@ public:
       dxp::PatchOptions options;
       options.SetEnv("display_mode_element", uint32_t(display_mode_offset / sizeof(float4)));
       Patch::SetOptions(device_data, CompileTimeStringHash(kTonemapClipHDRRecipe), std::move(options));
-      dxp::PatchOptions surface_options;
-      surface_options.SetEnv("display_mode_element", uint32_t(display_mode_offset / sizeof(float4)));
-      Patch::SetOptions(device_data, CompileTimeStringHash(kSurfaceCapHDRRecipe), std::move(surface_options));
 #endif
 
       static bool swapchain_format_decided = false;
@@ -295,7 +284,7 @@ public:
       }
       // A Luma replaced draw that isn't one of the other replaced passes (bloom, final) is a tonemap patched by the DXP recipe "TWD_TonemapClipHDR" (an unlisted variant).
       // Keep this exclusion list in sync with the mod's non tonemap shader replacements.
-      // The DXP recipes also patch material and UI shaders, so only a patched draw right after the mask composite (the tonemap slot) counts; patched material/UI draws don't.
+      // Only a patched draw right after the mask composite (the tonemap slot) counts, in case the recipe ever matches a non tonemap shader.
       const bool is_patched_tonemap = is_custom_pass && game_device_data.mask_composite_drawn && !game_device_data.ui_phase && !original_shader_hashes.Contains(0x0B62302E, reshade::api::shader_stage::pixel) && !original_shader_hashes.Contains(0x377DA97D, reshade::api::shader_stage::pixel) && !original_shader_hashes.Contains(0x60C4D3EE, reshade::api::shader_stage::pixel);
       for (const uint32_t hash : ui_phase_start_pixel_shader_hashes)
       {
