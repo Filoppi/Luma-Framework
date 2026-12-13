@@ -1106,6 +1106,7 @@ public:
    {
       // Remember to credit Luma developers, the game mod creators, and all third party code that is used (plus, optionally, testers too)
       ImGui::Text("The Walking Dead Definitive Series Luma mod");
+      ImGui::Text("Mod made by Ostad.");
       ImGui::Text("Upscaling: NVIDIA DLSS and AMD FidelityFX Super Resolution 3 and 4.");
       ImGui::Text("Sharpening: AMD FidelityFX RCAS.");
       ImGui::Text("Built on the Luma framework by Pumbo (github.com/Filoppi/Luma-Framework).");
