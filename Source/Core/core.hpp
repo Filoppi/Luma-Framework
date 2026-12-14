@@ -1770,8 +1770,27 @@ namespace
             }
             if (shader_definition_and_hash.second)
             {
+               const size_t global_defines_count = local_shader_defines.size();
                for (const auto& define_data : shader_definition_and_hash.second->defines_data)
                {
+                  // The shader definition's own defines are fallbacks: if a define with the same name is already in the list (e.g. user settings), that one wins, avoiding duplicate definitions too
+                  bool already_defined = false;
+                  for (size_t i = 0; i < global_defines_count && !already_defined; i += 2)
+                     already_defined = local_shader_defines[i] == define_data.name;
+                  if (already_defined)
+                     continue;
+                  // If the definition itself has the same define more than once (e.g. added again on every init), the last one wins
+                  bool replaced = false;
+                  for (size_t i = global_defines_count; i < local_shader_defines.size() && !replaced; i += 2)
+                  {
+                     if (local_shader_defines[i] == define_data.name)
+                     {
+                        local_shader_defines[i + 1] = define_data.value;
+                        replaced = true;
+                     }
+                  }
+                  if (replaced)
+                     continue;
                   local_shader_defines.push_back(define_data.name);
                   local_shader_defines.push_back(define_data.value);
                }
