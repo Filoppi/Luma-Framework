@@ -4,6 +4,7 @@
 #define ENABLE_BLOOM 1
 
 #define LUMA_PATCH_BYTECODE_SYNC 1
+#define LUMA_PATCH_SYNC_MODE_CLONE DEVELOPMENT
 
 #include "..\..\Core\core.hpp"
 
@@ -1472,7 +1473,7 @@ public:
             {
                const std::shared_lock lock(s_mutex_generic);
                const auto pipeline = device_data.pipeline_cache_by_pipeline_handle.find(cmd_list_data.pipeline_state_original_pixel_shader.handle);
-               patched_in_place = pipeline != device_data.pipeline_cache_by_pipeline_handle.end() && pipeline->second && pipeline->second->patch_application_mode != Shader::PatchApplicationMode::None;
+               patched_in_place = pipeline != device_data.pipeline_cache_by_pipeline_handle.end() && pipeline->second && pipeline->second->patch_application_mode == Shader::PatchApplicationMode::Inplace;
             }
             if (!patched_in_place)
                return use_original_fog();
