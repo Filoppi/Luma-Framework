@@ -43,7 +43,7 @@ namespace
    constexpr UINT XE_GTAO_NUMTHREADS_Y = 8;
    bool g_xegtao_enable = true;
 
-   bool g_luma_bloom_enable = false; // Disabled by default as the bloom radius changes when the player is hurt and the replacement bloom fails to follow that
+   bool g_luma_bloom_enable = false; // Disabled by default as the bloom radius changes when the player is hurt and the replacement bloom fails to follow that // TODO: link the bloom radius with the game param in BS1 and enable it by default
    bool g_lens_flare_enable = true;
    int g_bloom_nmips;
    std::vector<float> g_bloom_sigmas;
@@ -823,51 +823,53 @@ public:
 
    void OnInit(bool async) override
    {
-      std::vector<ShaderDefineData> game_shader_defines_data = {
-         {"TONEMAP_TYPE", '1', true, false, "0 - SDR: Vanilla\n1 - SDR/HDR: Vanilla+\n2 - HDR: Untonemapped", 2},
-         {"ALLOW_FXAA", '1', true, false, "Allows disabling the game's FXAA implementation", 1},
-         {"ENABLE_LUMA", '1', true, false, "Allow disabling the mod's improvements to the game's look", 1},
-         {"ENABLE_IMPROVED_BLOOM", '1', true, false, "BS2: Reduces pixelation when downsampling bloom.", 1},
-         {"ENABLE_HDR_BOOST", '1', true, false, "Enable a faint HDR boosting effect", 1},
-         {"FIX_BLOOM_BLUR", '1', true, false, "BS1/BS2: Reduces bloom in shadows and midtones while compensating through brightness to retain shadow visibility.", 1},
-         {"ENABLE_COLOR_GRADING", '1', true, false, "Allows disabling the color grading LUT (some other color filters might still get applied)", 1},
-         {"DISABLE_BLACK_BARS", '0', true, false,
-         "Disable broken black bars in UltraWide in BioShock 2, given that they only cover an horizontal part of the screen, leaving the vertical view visible.\nThis will remove them from 16:9 too.\nIt will also remove some other black UI elements, but it may not be a significant issue", 1},
-         {"LUT_SAMPLING_ERROR_EMULATION_MODE", '1', true, false,
-         "BioShock 2 Remastered had a bug in the color grading shader that accidentally boosted contrast and clipped both shadow and highlight."
-         "\nLuma fixes that, however without the bug shadows are fairly raised, so this attempts to emulate the error without clipping detail."
-         "\nThe emulation matches the original contrast in gamma space, softening it near black.", 1},
-         {"DEFAULT_GAMMA_RAMP_EMULATION_MODE", '0', true, false,
-         "BioShock 2 Remastered uses a deprecated Windows XP API (the display gamma ramp) to change the display brightness, and its default gamma is not neutral but a power of 1.2, which made everything brighter."
-         "\nCurrent versions of Windows 11 ignore the gamma ramp (in SDR too), so the game now looks darker than it originally did. The 2026 Legacy Patch didn't replace that default brightening either."
-         "\nThe calibration menu looked calibrated with gamma set to ~1, and the mod does that by default,"
-         "\nhowever it's arguable whether the default value or the calibrated value is the most accurate one, so pick what you want."
-         "\nWe are only applying this correction to the game scene and not the UI, as it doesn't seem necessary there."
-         "\nMode 1 and 2 are different ways or applying the gamma correction, so pick what you prefer.", 2},
-      };
+      // OnInit runs on every addon reload. Register the game defines only once.
+      const bool has_bioshock_defines = std::any_of(shader_defines_data.begin(), shader_defines_data.end(), [](const ShaderDefineData& data) {
+         return std::strcmp(data.default_data.GetName(), "GAME_BIOSHOCK") == 0;
+      });
+      if (!has_bioshock_defines)
+      {
+         // Other games don't need these. BS2 uses "SetDeviceGammaRamp" and defaults to 1.2 (current Windows 11 ignores it). BS1 uses "IDXGIOutput::SetGammaControl" but defaults to a neutral value. BSI doesn't seem to use either.
+         const bool is_bs2 = bioshock_game == BioShockGame::BioShock_2_Remastered;
+         std::vector<ShaderDefineData> game_shader_defines_data = {
+            {"TONEMAP_TYPE", '1', true, false, "0 - SDR: Vanilla\n1 - SDR/HDR: Vanilla+\n2 - HDR: Untonemapped", 2},
+            {"ALLOW_FXAA", '1', true, false, "Allows disabling the game's FXAA implementation", 1},
+            {"ENABLE_LUMA", '1', true, false, "Allow disabling the mod's improvements to the game's look", 1},
+            {"ENABLE_IMPROVED_BLOOM", '1', true, false, "BS2: Reduces pixelation when downsampling bloom.", 1},
+            {"ENABLE_HDR_BOOST", '1', true, false, "Enable a faint HDR boosting effect", 1},
+            {"FIX_BLOOM_BLUR", '1', true, false, "BS1/BS2: Reduces bloom in shadows and midtones while compensating through brightness to retain shadow visibility.", 1},
+            {"ENABLE_COLOR_GRADING", '1', true, false, "Allows disabling the color grading LUT (some other color filters might still get applied)", 1},
+            {"DISABLE_BLACK_BARS", '1', true, false,
+            "Disable broken black bars in UltraWide in BioShock 2, given that they only cover an horizontal part of the screen, leaving the vertical view visible.\nThis will remove them from 16:9 too.\nIt will also remove some other black UI elements, but it may not be a significant issue", 1},
+            {"LUT_SAMPLING_ERROR_EMULATION_MODE", '1', true, !is_bs2,
+            "BioShock 2 Remastered had a bug in the color grading shader that accidentally boosted contrast and clipped both shadow and highlight."
+            "\nLuma fixes that, however without the bug shadows are fairly raised, so this attempts to emulate the error without clipping detail."
+            "\nThe emulation matches the original contrast in gamma space, softening it near black.", 1},
+            {"DEFAULT_GAMMA_RAMP_EMULATION_MODE", '0', true, !is_bs2,
+            "BioShock 2 Remastered uses a deprecated Windows XP API (the display gamma ramp) to change the display brightness, and its default gamma is not neutral but a power of 1.2, which made everything brighter."
+            "\nCurrent versions of Windows 11 ignore the gamma ramp (in SDR too), so the game now looks darker than it originally did. The 2026 Legacy Patch didn't replace that default brightening either."
+            "\nThe calibration menu looked calibrated with gamma set to ~1, and the mod does that by default,"
+            "\nhowever it's arguable whether the default value or the calibrated value is the most accurate one, so pick what you want."
+            "\nWe are only applying this correction to the game scene and not the UI, as it doesn't seem necessary there."
+            "\nMode 1 and 2 are different ways or applying the gamma correction, so pick what you prefer.", 2},
+         };
 
-      if (bioshock_game == BioShockGame::BioShock_Remastered)
-      {
-         game_shader_defines_data.push_back({ "GAME_BIOSHOCK", '1', true, true });
-      }
-      else if (bioshock_game == BioShockGame::BioShock_2_Remastered)
-      {
-         game_shader_defines_data.push_back({ "GAME_BIOSHOCK", '2', true, true });
-      }
-      else // bioshock_game == BioShockGame::BioShock_Infinite
-      {
-         game_shader_defines_data.push_back({ "GAME_BIOSHOCK", '3', true, true });
-         game_shader_defines_data.push_back({ "XE_GTAO_QUALITY", '2', true, false, "0 - Low\n1 - Medium\n2 - High\n3 - Very High\n4 - Ultra", 4 });
-         game_shader_defines_data.push_back({ "DISABLE_LENS_DIRT", '0', true, false, "Disables lens dirt.", 1 });
-      }
+         if (bioshock_game == BioShockGame::BioShock_Remastered)
+         {
+            game_shader_defines_data.push_back({ "GAME_BIOSHOCK", '1', true, true });
+         }
+         else if (bioshock_game == BioShockGame::BioShock_2_Remastered)
+         {
+            game_shader_defines_data.push_back({ "GAME_BIOSHOCK", '2', true, true });
+         }
+         else // bioshock_game == BioShockGame::BioShock_Infinite
+         {
+            game_shader_defines_data.push_back({ "GAME_BIOSHOCK", '3', true, true });
+            game_shader_defines_data.push_back({ "XE_GTAO_QUALITY", '2', true, false, "0 - Low\n1 - Medium\n2 - High\n3 - Very High\n4 - Ultra", 4 });
+            game_shader_defines_data.push_back({ "DISABLE_LENS_DIRT", '0', true, false, "Disables lens dirt.", 1 });
+         }
 
-      shader_defines_data.append_range(game_shader_defines_data);
-
-      // Other games don't need these. BS2 uses "SetDeviceGammaRamp" and defaults to 1.2 (current Windows 11 ignores it). BS1 uses "IDXGIOutput::SetGammaControl" but defaults to a neutral value. BSI doesn't seem to use either.
-      if (bioshock_game != BioShockGame::BioShock_2_Remastered)
-      {
-         GetShaderDefineData(char_ptr_crc32("LUT_SAMPLING_ERROR_EMULATION_MODE")).SetValueFixed(true);
-         GetShaderDefineData(char_ptr_crc32("DEFAULT_GAMMA_RAMP_EMULATION_MODE")).SetValueFixed(true);
+         shader_defines_data.append_range(game_shader_defines_data);
       }
       GetShaderDefineData(POST_PROCESS_SPACE_TYPE_HASH).SetDefaultValue('0');
       GetShaderDefineData(VANILLA_ENCODING_TYPE_HASH).SetDefaultValue('1');
@@ -1324,7 +1326,7 @@ public:
 
       if (original_shader_hashes.Contains(compute_shader_hashes_AO_main_pass))
       {
-         if (g_xegtao_enable)
+         if (g_xegtao_enable && custom_shaders_enabled)
          {
             const auto get_compute_shader = [&](uint32_t hash) -> ID3D11ComputeShader*
             {
@@ -1525,7 +1527,8 @@ public:
       // Bloom
       if (is_custom_pass && !game_device_data.drew_tonemap && original_shader_hashes.Contains(pixel_shader_hashes_Bloom))
       {
-         if (g_luma_bloom_enable)
+         const bool do_luma_bloom = g_luma_bloom_enable && (custom_shaders_enabled || bioshock_game == BioShockGame::BioShock_Infinite);
+         if (do_luma_bloom)
          {
             // Bloom prefilter should always run first.
             if (!game_device_data.cb_bloom)
@@ -1550,11 +1553,16 @@ public:
       // Tonemapper
       if (!game_device_data.drew_tonemap && original_shader_hashes.Contains(pixel_shader_hashes_Tonemap))
       {
+         // Skip SMAA if there's no custom shaders unless FXAA is disabled (otherwise we'd apply AA twice)
+         const bool do_smaa = cb_luma_global_settings.GameSettings.SMAAEnabled && (custom_shaders_enabled || !cb_luma_global_settings.GameSettings.FXAAActive);
+         // BS1/2 don't tonemap so our enhanced bloom would clip, skip it if we have no custom shaders with tonemapping
+         const bool do_luma_bloom = g_luma_bloom_enable && (custom_shaders_enabled || bioshock_game == BioShockGame::BioShock_Infinite);
+
          ComPtr<ID3D11ShaderResourceView> scene;
-         if (cb_luma_global_settings.GameSettings.SMAAEnabled || g_luma_bloom_enable)
+         if (do_smaa || do_luma_bloom)
             native_device_context->PSGetShaderResources(0, 1, scene.put());
 
-         if (g_luma_bloom_enable && scene)
+         if (do_luma_bloom && scene)
          {
             ComPtr<ID3D11Buffer> cb_original;
             native_device_context->PSGetConstantBuffers(0, 1, cb_original.put());
@@ -1579,7 +1587,7 @@ public:
          }
 
          ID3D11ShaderResourceView* smaa_output = nullptr;
-         if (cb_luma_global_settings.GameSettings.SMAAEnabled)
+         if (do_smaa)
          {
             smaa_output = DrawSMAAToTexture(native_device, native_device_context, device_data, game_device_data.smaa, scene.get(), game_device_data.srv_depth.get());
             if (smaa_output)

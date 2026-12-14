@@ -83,7 +83,7 @@ void main(
   {
     // Map the color to the display before grading (as opposed to after it), so the LUT grades colors as they will be displayed,
     // and highlights keep the hue grading gives them (tonemapping by channel after grading would shift them).
-    sceneColor.rgb = BioShockTonemap(sceneColor.rgb, forceVanillaSDR, false, displayGamma, true, false);
+    sceneColor.rgb = BioShockTonemap(sceneColor.rgb, forceVanillaSDR, false, displayGamma, true, false); // Note: ideally we'd apply "displayGamma" after LUT but whatever!!!
     displayMapped = true;
 #if TONEMAP_TYPE == 0
     forceVanillaSDR = true;

@@ -36,4 +36,5 @@ void main(
   o0.xyz = globalScale * r0.xyz;
   r0.x = globalOpacity * v1.w;
   o0.w = v3.w * r0.x;
+  // Note: "DISABLE_BLACK_BARS" isn't implemented as this is used as black background for the pause menu too
 }

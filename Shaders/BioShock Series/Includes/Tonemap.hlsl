@@ -73,24 +73,32 @@ float3 BioShockTonemap(float3 o0, bool forceVanillaSDR, bool linearInOut = false
 #if TONEMAP_TYPE == 1
     else if (LumaSettings.DisplayMode == 1) // TODO: unify SDR and HDR tonemappers?
     {
+#if 1
+      float3 sdrOutput = Reinhard::ReinhardAdvanced(o0.rgb, 0.5, FLT_MAX, relativePeak); // Fake SDR tonemap
+#else
+      float3 sdrOutput = saturate(o0.rgb);
+#endif
+
       bool perChannel = true;
       DICESettings settings = DefaultDICESettings(perChannel ? DICE_TYPE_BY_CHANNEL_PQ : DICE_TYPE_BY_LUMINANCE_PQ_CORRECT_CHANNELS_BEYOND_PEAK_WHITE); // In BT.2020
       o0.rgb = DICETonemap(o0.rgb, relativePeak, settings);
 
+#if 0 // Doesn't look good given SDR was raw clipped. Bad gradients. Even with the fake tonemap to SDR it's unnecessary.
       // Restore part of the SDR clipped hue, highlights can have weird colors otherwise
       float restoration = 1.0 - rcp(relativePeak);
+      //restoration *= DVS1;
       if (restoration > 0.0)
       {
-        float3 sdrOutput = saturate(o0.rgb);
         // Fade both weights before Spectre skips hue and chroma restoration on grays, which would break gradients.
         const float sdrMax = max3(sdrOutput);
         const float sdrSaturation = (sdrMax - min3(sdrOutput)) / max(sdrMax, 1e-6);
         const float restorationWeight = smoothstep(0.005, 0.05, sdrSaturation);
         restoration *= restorationWeight;
-        static const float hueRestore = 0.333; // Not too much given it was raw clipped!
+        static const float hueRestore = 0.333; // Breaks highlights due to clipping
         static const float chromaRestore = 0.2;
         o0.rgb = Spectre::RestoreHueChromaLuminanceRGB(0, sdrOutput, o0.rgb, true, hueRestore * restoration, chromaRestore * restoration, 0.0);
       }
+#endif
     }
     else
     {
