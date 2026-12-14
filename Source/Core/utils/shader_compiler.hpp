@@ -529,7 +529,7 @@ namespace Shader
       return file_loaded;
    }
 
-   void CompileShaderFromFileFXC(std::vector<uint8_t>& output, const CComPtr<ID3DBlob>& optional_uncompiled_code_input, LPCWSTR file_read_path, LPCSTR shader_target, const D3D_SHADER_MACRO* defines = nullptr, bool save_to_disk = false, bool& error = dummy_bool, std::string* out_error = nullptr, LPCWSTR file_write_path = nullptr, LPCSTR func_name = nullptr)
+   bool CompileShaderFromFileFXC(std::vector<uint8_t>& output, const CComPtr<ID3DBlob>& optional_uncompiled_code_input, LPCWSTR file_read_path, LPCSTR shader_target, const D3D_SHADER_MACRO* defines = nullptr, bool save_to_disk = false, bool& error = dummy_bool, std::string* out_error = nullptr, LPCWSTR file_write_path = nullptr, LPCSTR func_name = nullptr)
    {
       UINT flags1 = 0;
       constexpr bool force_backwards_compatibility = false; // Expose if needed, so far no games really needed it
@@ -601,6 +601,7 @@ namespace Shader
             &error_blob);
       }
 
+      bool saved_to_disk = false;
       if (SUCCEEDED(result))
       {
          output.assign(
@@ -620,8 +621,8 @@ namespace Shader
             {
                file_path_cso += L".cso";
             }
-            HRESULT result2 = d3d_writeBlobToFile(out_blob, file_path_cso.c_str(), overwrite);
-            assert(SUCCEEDED(result2));
+            saved_to_disk = SUCCEEDED(d3d_writeBlobToFile(out_blob, file_path_cso.c_str(), overwrite));
+            assert(saved_to_disk);
          }
       }
 
@@ -659,6 +660,7 @@ namespace Shader
       {
          out_error->clear();
       }
+      return saved_to_disk;
    }
 
 #define IFR(x)                \
@@ -909,16 +911,17 @@ namespace Shader
    }
 
    // Note: apparently FXC isn't thread safe so ideally we should only ever access it from one thread at any given time
-   void CompileShaderFromFile(std::vector<uint8_t>& output, const CComPtr<ID3DBlob>& optional_uncompiled_code_input, LPCWSTR file_path, LPCSTR shader_target, const std::vector<std::string>& defines = {}, bool save_to_disk = false, bool& error = dummy_bool, std::string* out_error = nullptr, LPCWSTR file_write_path = nullptr, LPCSTR func_name = nullptr)
+   // Returns whether the compiled shader was saved to disk.
+   bool CompileShaderFromFile(std::vector<uint8_t>& output, const CComPtr<ID3DBlob>& optional_uncompiled_code_input, LPCWSTR file_path, LPCSTR shader_target, const std::vector<std::string>& defines = {}, bool save_to_disk = false, bool& error = dummy_bool, std::string* out_error = nullptr, LPCWSTR file_write_path = nullptr, LPCSTR func_name = nullptr)
    {
       std::vector<D3D_SHADER_MACRO> local_defines;
       FillDefines(defines, local_defines);
 
       if (shader_target[3] < '6')
       {
-         CompileShaderFromFileFXC(output, optional_uncompiled_code_input, file_path, shader_target, local_defines.data(), save_to_disk, error, out_error, file_write_path, func_name);
-         return;
+         return CompileShaderFromFileFXC(output, optional_uncompiled_code_input, file_path, shader_target, local_defines.data(), save_to_disk, error, out_error, file_write_path, func_name);
       }
       CompileShaderFromFileDXC(output, file_path, shader_target, local_defines.data(), error, func_name, out_error);
+      return false;
    }
 }

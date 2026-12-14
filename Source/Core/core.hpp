@@ -2017,7 +2017,7 @@ namespace
                }
 
                bool error = false;
-               Shader::CompileShaderFromFile(
+               const bool saved_to_disk = Shader::CompileShaderFromFile(
                   custom_shader->code,
                   uncompiled_code_blob,
                   entry_path.c_str(),
@@ -2057,7 +2057,7 @@ namespace
                   continue;
                }
                // Save the matching the pre-compiled shader hash in the config, so we can skip re-compilation on the next boot
-               else if (!prevent_shader_cache_saving)
+               else if (saved_to_disk)
                {
                   reshade::set_config_value(nullptr, NAME_ADVANCED_SETTINGS.c_str(), &config_name[0], custom_shader->preprocessed_hash);
                }
