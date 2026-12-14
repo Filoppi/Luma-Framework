@@ -3044,20 +3044,17 @@ public:
             reshade::set_config_value(runtime, NAME, "DisplayMode", display_mode_i);
             cb_luma_global_settings.DisplayMode = display_mode;
             OnDisplayModeChanged();
+            if (display_mode >= DisplayModeType::HDR && enable_hdr_on_display)
+            {
+               Display::SetHDREnabled(game_window);
+               bool dummy_bool;
+               Display::IsHDRSupportedAndEnabled(game_window, dummy_bool, hdr_enabled_display, swapchain); // This should always succeed, so we don't fallback to SDR in case it didn't
+            }
+#if ENABLE_NVAPI
+            Display::NVAPI::UpdateHDR10Plus(game_window, hdr_enabled_display, display_mode >= DisplayModeType::HDR);
+#endif
             if (display_mode >= DisplayModeType::HDR)
             {
-               if (enable_hdr_on_display)
-               {
-                  Display::SetHDREnabled(game_window);
-                  bool dummy_bool;
-                  Display::IsHDRSupportedAndEnabled(game_window, dummy_bool, hdr_enabled_display, swapchain); // This should always succeed, so we don't fallback to SDR in case it didn't
-
-#if ENABLE_NVAPI
-                  // Enable HDR10+ GAMING if supported, it generally makes Samsung displays more accurate, so there's no reason to not enable it really.
-                  // For now we only do this if we are also enforcing HDR enabled on the display.
-                  Display::NVAPI::SetDisplayOutputMode(game_window, NV_DISPLAY_OUTPUT_MODE_HDR10PLUS_GAMING, false, false);
-#endif
-               }
                if (!reshade::get_config_value(runtime, NAME, "ScenePeakWhite", cb_luma_global_settings.ScenePeakWhite) || cb_luma_global_settings.ScenePeakWhite <= 0.f)
                {
                   cb_luma_global_settings.ScenePeakWhite = device_data.default_user_peak_white;

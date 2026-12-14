@@ -2794,6 +2794,12 @@ namespace
       }
 
 #if ENABLE_NVAPI
+      if (IsWindow(game_window))
+      {
+         bool supported, enabled;
+         Display::IsHDRSupportedAndEnabled(game_window, supported, enabled);
+         Display::NVAPI::UpdateHDR10Plus(game_window, supported ? enabled : hdr_enabled_display, false);
+      }
       Display::NVAPI::DeInit();
 #endif
 
@@ -3046,11 +3052,7 @@ namespace
          Display::GetHDRMaxLuminance(native_swapchain3, device_data.default_user_peak_white, srgb_white_level); // TODO: detect when the display changes and update peak brightness calibration, and set HDR10+ on the new display too etc
          Display::IsHDRSupportedAndEnabled(swapchain_desc.OutputWindow, hdr_supported_display, hdr_enabled_display, native_swapchain3);
 #if ENABLE_NVAPI
-         if (hdr_enabled_display)
-         {
-            // Enable HDR10+ GAMING if supported, it generally makes Samsung displays more accurate, so there's no reason to not enable it really.
-            Display::NVAPI::SetDisplayOutputMode(game_window, NV_DISPLAY_OUTPUT_MODE_HDR10PLUS_GAMING, false, false);
-         }
+         Display::NVAPI::UpdateHDR10Plus(swapchain_desc.OutputWindow, hdr_enabled_display, cb_luma_global_settings.DisplayMode >= DisplayModeType::HDR);
 #endif
          const bool window_changed = game_window != swapchain_desc.OutputWindow;
          if (window_changed)
@@ -10710,20 +10712,18 @@ namespace
                   reshade::set_config_value(runtime, NAME, "DisplayMode", display_mode_i);
                   cb_luma_global_settings.DisplayMode = display_mode;
                   OnDisplayModeChanged();
+                  if (display_mode >= DisplayModeType::HDR && enable_hdr_on_display)
+                  {
+                     Display::SetHDREnabled(game_window);
+                     bool dummy_bool;
+                     Display::IsHDRSupportedAndEnabled(game_window, dummy_bool, hdr_enabled_display, swapchain); // This should always succeed, so we don't fallback to SDR in case it didn't
+                  }
+#if ENABLE_NVAPI
+                  // Enable HDR10+ GAMING if supported, it generally makes Samsung displays more accurate, so there's no reason to not enable it really.
+                  Display::NVAPI::UpdateHDR10Plus(game_window, hdr_enabled_display, display_mode >= DisplayModeType::HDR);
+#endif
                   if (display_mode >= DisplayModeType::HDR)
                   {
-                     if (enable_hdr_on_display)
-                     {
-                        Display::SetHDREnabled(game_window);
-                        bool dummy_bool;
-                        Display::IsHDRSupportedAndEnabled(game_window, dummy_bool, hdr_enabled_display, swapchain); // This should always succeed, so we don't fallback to SDR in case it didn't
-
-#if ENABLE_NVAPI
-                        // Enable HDR10+ GAMING if supported, it generally makes Samsung displays more accurate, so there's no reason to not enable it really.
-                        // For now we only do this if we are also enforcing HDR enabled on the display.
-                        Display::NVAPI::SetDisplayOutputMode(game_window, NV_DISPLAY_OUTPUT_MODE_HDR10PLUS_GAMING, false, false);
-#endif
-                     }
                      if (!reshade::get_config_value(runtime, NAME, "ScenePeakWhite", cb_luma_global_settings.ScenePeakWhite) || cb_luma_global_settings.ScenePeakWhite <= 0.f)
                      {
                         cb_luma_global_settings.ScenePeakWhite = device_data.default_user_peak_white;
@@ -10858,7 +10858,16 @@ namespace
 
             {
                // Note: this is fast enough that we can check it every frame.
+#if ENABLE_NVAPI
+               const bool was_hdr_enabled_display = hdr_enabled_display;
+#endif
                Display::IsHDRSupportedAndEnabled(game_window, hdr_supported_display, hdr_enabled_display, device_data.GetMainNativeSwapchain().get());
+#if ENABLE_NVAPI
+               if (was_hdr_enabled_display != hdr_enabled_display)
+               {
+                  Display::NVAPI::UpdateHDR10Plus(game_window, hdr_enabled_display, cb_luma_global_settings.DisplayMode >= DisplayModeType::HDR);
+               }
+#endif
             }
 
             if (!force_disable_display_composition)
