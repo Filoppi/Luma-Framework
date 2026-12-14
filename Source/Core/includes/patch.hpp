@@ -99,6 +99,9 @@
 // True when any DXP recipe provider is enabled (shared recipe code gate).
 #define LUMA_HAS_RECIPE_PROVIDERS (LUMA_PATCH_RECIPE_SYNC || LUMA_PATCH_RECIPE_ASYNC)
 
+// Only cloned patches can be disabled or unloaded.
+#define LUMA_HAS_PATCH_CLONES (LUMA_HAS_RECIPE_PROVIDERS || LUMA_PATCH_BYTECODE_ASYNC || (LUMA_PATCH_BYTECODE_SYNC && LUMA_PATCH_SYNC_MODE_CLONE))
+
 // Library availability: defined by the Luma props when UseLumaDXP=true, which
 // also adds the dxp include/link paths.
 #ifndef LUMA_USE_DXP
@@ -177,6 +180,7 @@ namespace Patch
    {
       std::vector<uint8_t> code;
       Method method = Method::Bytecode;
+      bool CanClone() const { return method != Method::Bytecode || !LUMA_PATCH_BYTECODE_SYNC || LUMA_PATCH_SYNC_MODE_CLONE; }
       std::optional<Hash::MD5::Digest> md5; // Bytecode method: MD5 of the patched container (debug)
 #if LUMA_USE_DXP
       // Recipe method: one report per recipe that modified the shader, in execution order.

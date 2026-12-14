@@ -1791,6 +1791,9 @@ namespace UI
                                     }
                                  }
 
+                                 if (pipeline->patch_application_mode == Shader::PatchApplicationMode::Inplace)
+                                    ImGui::TextDisabled("Patched in place. Only file replacements can be unloaded.");
+
                                  if (pipeline->cloned && ImGui::Button("Unload"))
                                  {
                                     pipeline->manually_unloaded = true;

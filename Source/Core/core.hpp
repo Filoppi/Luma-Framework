@@ -2192,11 +2192,12 @@ namespace
          }
       }
 
-#if LUMA_PATCH_PROVIDERS != 0
+#if LUMA_HAS_PATCH_CLONES
       {
          const std::shared_lock lock_device(device_data.mutex);
-         Patch::ForEachPatchedShader(device_data, [&](const uint32_t shader_hash, const Patch::PatchedShaderData&)
+         Patch::ForEachPatchedShader(device_data, [&](const uint32_t shader_hash, const Patch::PatchedShaderData& patch)
          {
+            if (!patch.CanClone()) return;
             auto pipelines_pair = device_data.pipeline_caches_by_shader_hash.find(shader_hash);
             if (pipelines_pair == device_data.pipeline_caches_by_shader_hash.end())
             {
@@ -2307,8 +2308,8 @@ namespace
                 }
 
                 // Check for DXP/bytecode patched shader
-#if LUMA_PATCH_PROVIDERS != 0
-                if (auto patched = Patch::GetShaderData(device_data, shader_hash); !patches_unloaded && patched)
+#if LUMA_HAS_PATCH_CLONES
+                if (auto patched = Patch::GetShaderData(device_data, shader_hash); !patches_unloaded && patched && patched->CanClone())
                 {
                    if (cached_pipeline->clone_origin != Shader::CloneOrigin::File) cached_pipeline->clone_origin = Shader::CloneOrigin::Patch;
                    Shader::RecordCloneShader(cached_pipeline->custom_pipeline_data, type, patched);
@@ -2362,7 +2363,9 @@ namespace
 #endif
          cached_pipeline->cloned = true;
          // Clones registered here come from the background AutoLoadShaders thread (async).
-         cached_pipeline->patch_application_mode = Shader::PatchApplicationMode::Async;
+         if (cached_pipeline->patch_application_mode != Shader::PatchApplicationMode::Inplace)
+            cached_pipeline->patch_application_mode = cached_pipeline->clone_origin == Shader::CloneOrigin::Patch && LUMA_PATCH_SYNC_MODE_CLONE
+               ? Shader::PatchApplicationMode::Sync : Shader::PatchApplicationMode::Async;
          // TODO: make sure the pixel shaders have the same signature (through reflections) unless the vertex shader was also changed and has a different output signature? Just to make sure random hashes didn't end up replacing an accidentally equal hash (however unlikely)
          device_data.pipeline_cache_by_pipeline_clone_handle[pipeline_clone.handle] = cached_pipeline;
          device_data.cloned_pipeline_count++;
@@ -9832,7 +9835,7 @@ namespace
       ImGui::EndDisabled();
 #endif
 #if DEVELOPMENT || TEST
-#if LUMA_PATCH_PROVIDERS != 0
+#if LUMA_HAS_PATCH_CLONES
       // Patch-specific unload/reload: reload reads the recipes again and rebuilds their clones.
       SameLineIfFits("Unload Patches (000)");
       if (ImGui::Button(std::format("Unload Patches ({})", Patch::CountPatchedClones(device_data)).c_str()))
@@ -9853,7 +9856,7 @@ namespace
       {
          ImGui::SetTooltip("Reloads recipes from disk; their pipeline clones rebuild the next time each pipeline is bound. Re-enables bytecode patches.");
       }
-#endif // LUMA_PATCH_PROVIDERS != 0
+#endif // LUMA_HAS_PATCH_CLONES
 
       SameLineIfFits("Clean Shaders Cache");
       if (ImGui::Button("Clean Shaders Cache"))
@@ -9897,14 +9900,14 @@ namespace
       {
          ImGui::SetTooltip("Toggles all the mods custom shaders from applying (without unloading them).\nNote that this might break rendering, only use for testing or vanilla comparison.");
       }
-#if LUMA_PATCH_PROVIDERS != 0
+#if LUMA_HAS_PATCH_CLONES
       SameLineIfFits("Allow Patches", true);
       ImGui::Checkbox("Allow Patches", &allow_patches);
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
       {
          ImGui::SetTooltip("Toggles all patched shaders from applying (without unloading them).\nCustom shader files are unaffected.");
       }
-#endif // LUMA_PATCH_PROVIDERS != 0
+#endif // LUMA_HAS_PATCH_CLONES
 #endif // DEVELOPMENT || TEST
 #if DEVELOPMENT
       SameLineIfFits("Compile/Clear All Shaders", true);

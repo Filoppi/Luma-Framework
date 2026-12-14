@@ -899,7 +899,9 @@ namespace Patch
          const auto pipeline = device_data.pipeline_cache_by_pipeline_handle.find(pipeline_handle);
          if (pipeline == device_data.pipeline_cache_by_pipeline_handle.end()) return;
          cached_pipeline = pipeline->second;
-         if (!cached_pipeline || cached_pipeline->manually_unloaded || patches_unloaded || cached_pipeline->cloned || cached_pipeline->pipeline_clone.handle != 0
+         // Keep collecting sync bytecode patches while unloaded so Reload Patches can pick them up.
+         if (patches_unloaded && !(LUMA_PATCH_BYTECODE_SYNC && LUMA_PATCH_SYNC_MODE_CLONE && !LUMA_HAS_RECIPE_PROVIDERS)) return;
+         if (!cached_pipeline || cached_pipeline->manually_unloaded || cached_pipeline->cloned || cached_pipeline->pipeline_clone.handle != 0
              || cached_pipeline->patch_application_mode == Shader::PatchApplicationMode::Inplace) return;
       }
 
@@ -951,7 +953,7 @@ namespace Patch
          }
          // Clone pipeline with injected sync patches (if any found). A pipeline whose
          // providers just ran may also need its file clone back (e.g. after a recipe reload).
-         if (found_sync_patch_this_pipeline || (auto_load && !last_pressed_unload && HasCustomShaderFile(*cached_pipeline)))
+         if (!patches_unloaded && (found_sync_patch_this_pipeline || (auto_load && !last_pressed_unload && HasCustomShaderFile(*cached_pipeline))))
          {
             LoadCustomShaders(device_data, {cached_pipeline->pipeline.handle}, false);
             const auto pipeline_clone = cached_pipeline->pipeline_clone;
@@ -1275,7 +1277,7 @@ namespace Patch
             device_data.cloned_pipelines_changed = true;
          }
       }
-#if !LUMA_HAS_RECIPE_PROVIDERS && (LUMA_PATCH_PROVIDERS & LUMA_PATCH_PROVIDER_BYTECODE_ASYNC)
+#if !LUMA_HAS_RECIPE_PROVIDERS && LUMA_HAS_PATCH_CLONES
       // Stored-but-uncloned pipelines go through the async worker (providers may
       // not have run while unloaded, hence the same predicate as the queue gate).
       {
@@ -1295,12 +1297,16 @@ namespace Patch
          }
          if (!to_reload.empty())
          {
+#if LUMA_PATCH_BYTECODE_ASYNC
             const std::unique_lock lock_loading(s_mutex_loading);
             for (uint64_t handle : to_reload)
             {
                device_data.pipelines_to_reload.emplace(handle);
             }
             NotifyAsyncCloneQueue(device_data);
+#else
+            LoadCustomShaders(device_data, to_reload, false);
+#endif
          }
       }
 #endif
@@ -1516,7 +1522,7 @@ namespace Patch
 
                   // Recipe / bytecode patches (only exist when patch providers
                   // are enabled; other games have no patch_context).
-                  if (auto patched = Patch::GetShaderData(device_data, shader_hash); !patches_unloaded && patched)
+                  if (auto patched = Patch::GetShaderData(device_data, shader_hash); !patches_unloaded && patched && patched->CanClone())
                   {
                      if (clone_origin != Shader::CloneOrigin::File) clone_origin = Shader::CloneOrigin::Patch;
                      Shader::RecordCloneShader(custom_pipeline_data, type, patched);
@@ -1685,7 +1691,8 @@ namespace Patch
             }
             cached_pipeline->pipeline_clone = clone;
             cached_pipeline->cloned = true;
-            cached_pipeline->patch_application_mode = Shader::PatchApplicationMode::Async;
+            if (cached_pipeline->patch_application_mode != Shader::PatchApplicationMode::Inplace)
+               cached_pipeline->patch_application_mode = Shader::PatchApplicationMode::Async;
             cached_pipeline->clone_origin = entry.clone_origin;
             cached_pipeline->custom_pipeline_data = entry.custom_pipeline_data;
 #if LUMA_USE_DXP
