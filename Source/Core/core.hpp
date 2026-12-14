@@ -1618,6 +1618,7 @@ namespace
             size_t hash_pos = filename_no_extension_string.find("0x");
             if (hash_pos != 0)
             {
+               // Now that we cache shaders in "Compiled", we only need "!" to tell pre-built CSOs apart from old cache files.
                // If this is named CSO without exclamation mark, it's not user pre-built which needs to be skipped
                if (filename_no_extension_string.find("!") == std::string::npos)
                {
@@ -12209,8 +12210,8 @@ void Init(bool async)
 
       reshade::api::effect_runtime* runtime = nullptr;
       uint32_t config_version = Globals::VERSION;
-      reshade::get_config_value(runtime, NAME, "Version", config_version);
-      if (config_version != Globals::VERSION)
+      // Save the version on first launch too, so we can detect the next upgrade.
+      if (!reshade::get_config_value(runtime, NAME, "Version", config_version) || config_version != Globals::VERSION)
       {
          if (config_version < Globals::VERSION)
          {
