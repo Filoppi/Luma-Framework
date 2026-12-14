@@ -23,11 +23,9 @@ void main(
   r2.x = dot(r1.zw, r1.zw);
   r2.x = sqrt(r2.x);
   r2.x = 0.5 * r2.x;
-  r1.xyzw = r1.xyzw / r2.x;
-  r2.y = sqrt(r2.x);
-  r2.y = 0.5 * r2.y;
-  r2.x = min(r2.y, r2.x);
-  r1.xyzw = r2.x * r1.xyzw;
+  // Luma: Keep the 16:9 radial falloff on ultrawide. Avoid dividing by zero at the light origin.
+  r2.x *= max(1.0, cb0[11].y * (9.0 / 16.0));
+  r1.xyzw *= rsqrt(max(1.0, 4.0 * r2.x));
   r2.x = (1.0 / SAMPLES_NUM) * cb0[12].z;
   r1.xyzw = r2.x * r1.xyzw;
   r0.xyzw = r1.zwzw * float4(0,0,1,1) + r0.xyzw;

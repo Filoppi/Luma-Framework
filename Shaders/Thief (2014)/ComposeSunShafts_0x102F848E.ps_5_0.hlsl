@@ -21,6 +21,7 @@ void main(
   r0.x = dot(r0.xy, r0.xy);
   r0.x = sqrt(r0.x);
   r0.x = 0.5 * r0.x;
+  r0.x *= max(1.0, cb0[11].y * (9.0 / 16.0)); // Luma: Match the radial blur on ultrawide displays.
   r0.x = min(1, r0.x);
   r0.y = -cb0[12].w * 0.5 + 1.5;
   r0.y = -cb0[12].w + r0.y;
@@ -67,7 +68,10 @@ void main(
   }
 #endif
 
-#if 1 // Luma: make them completely additive, without darkening the background (it made sense in SDR)
+#if 0 // Luma: make them completely additive, without darkening the background (it made sense in SDR)
   o0.w = 1;
+#else
+  // Luma: The background darkening is art-driven, so keep it in HDR too.
+  o0.w = saturate(o0.w);
 #endif
 }

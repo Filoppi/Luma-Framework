@@ -17,6 +17,57 @@ cbuffer cb0 : register(b0)
   float4 cb0[17];
 }
 
+// Luma: Keep the horizontal fade the same width at a given height for all light types.
+float GetShaftEdgeMask(float2 uv)
+{
+  float2 size;
+  t0.GetDimensions(size.x, size.y);
+  float2 p = (uv - cb0[10].xy) / cb0[10].zw;
+  float aspectScale = size.x / size.y * (9.0 / 16.0);
+  if (aspectScale > 1.0)
+    p.x = min(min(p.x, 1.0 - p.x) * aspectScale, 0.5);
+  float edge = 1.0 - 8.0 * (p.x * (1.0 - p.x) * p.y * (1.0 - p.y));
+  return (edge * edge) * (edge * edge);
+}
+
+#if _148046D1 || _871C6B82 // Luma: Point and spot lights use world-space attenuation.
+void main(float2 uv : TEXCOORD0, float3 viewRay : TEXCOORD1, out float4 o0 : SV_Target0)
+{
+  float2 taps[4] = { uv, uv - cb0[15].zw, uv - cb0[16].xy, uv - cb0[16].zw };
+  float3 color = 0.0;
+  float4 depth, distances, cone;
+  [unroll]
+  for (int i = 0; i < 4; ++i)
+  {
+    color += t0.Sample(s0_s, taps[i]).rgb;
+    float z = t1.Sample(s1_s, taps[i]).x;
+    depth[i] = -cb2[2].x / min(z - (1.0 - cb2[2].y), -1e-12);
+    float3 toPixel = viewRay * depth[i] + cb0[9].xyz - cb0[6].xyz;
+    distances[i] = length(toPixel);
+#if _871C6B82
+    cone[i] = dot(toPixel, cb0[7].xyz) / distances[i];
+#endif
+  }
+  color *= 0.25;
+  float luminance = max(dot(color, float3(0.30, 0.59, 0.11)), 6.10351999e-5);
+  color = color * cb0[12].y / luminance * max(luminance - cb0[13].w, 0.0);
+  float edge = GetShaftEdgeMask(uv);
+  color = (color + color) * (1.0 - edge) * (1.0 - cb0[14].x);
+
+  float4 radius = distances / cb0[6].w;
+  float foreground = 1.0 - saturate((cb0[9].w - length(viewRay * depth.x)) / cb0[6].w);
+  float occlusion = max(foreground, dot(saturate(radius), 0.25.xxxx));
+  occlusion *= occlusion;
+  float falloff = 1.0 - dot(saturate(3.0 * radius), 0.25.xxxx);
+  o0.rgb = color * (falloff * falloff);
+  o0.a = max(max(edge, occlusion * occlusion), cb0[14].x * cb0[14].x);
+#if _871C6B82
+  float spot = dot(saturate((cone - cb0[8].x) * cb0[8].y), 0.25.xxxx);
+  o0.rgb *= spot * spot;
+  o0.a = max(o0.a, 1.0 - spot * spot);
+#endif
+}
+#else // Directional light
 void main(
   float4 v0 : TEXCOORD0,
   float3 v1 : TEXCOORD1,
@@ -65,22 +116,14 @@ void main(
   r1.xyzw = saturate(cb0[12].xxxx * r1.xyzw);
   r1.x = dot(r1.xyzw, float4(0.25,0.25,0.25,0.25));
   r0.xyz = r1.xxx * r0.xyz;
-  r1.xy = -cb0[10].xy + v0.xy;
-  r1.xy = r1.xy / cb0[10].zw;
-  r1.zw = float2(1,1) + -r1.xy;
-  r1.x = r1.x * r1.z;
-  r1.x = r1.x * r1.y;
-  r1.x = r1.x * r1.w;
-  r1.x = -r1.x * 8 + 1;
-  r1.x = r1.x * r1.x;
-  r1.y = -r1.x * r1.x + 1;
-  r1.x = r1.x * r1.x;
-  o0.w = max(r1.x, r0.w);
-  r0.xyz = r1.yyy * r0.xyz;
+  float edge = GetShaftEdgeMask(v0.xy);
+  o0.w = max(edge, r0.w);
+  r0.xyz *= 1.0 - edge;
   r1.xy = -v0.xy * cb0[11].zw + cb0[5].xy;
   r0.w = dot(r1.xy, r1.xy);
   r0.w = sqrt(r0.w);
-  r0.w = 5 * r0.w;
+  // Luma: Match the radius used by the radial blur.
+  r0.w *= 5.0 * max(1.0, cb0[11].y * (9.0 / 16.0));
   r0.w = min(1, r0.w);
   r0.w = 1 + -r0.w;
   r0.w = r0.w * r0.w;
@@ -89,3 +132,4 @@ void main(
   // Luma:
   //o0.rgb = Reinhard::ReinhardAdvanced(o0.rgb, 0.5, FLT_MAX, 1.0);
 }
+#endif
