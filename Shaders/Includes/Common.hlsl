@@ -258,6 +258,10 @@ bool ShouldForceSDR(float2 UV, bool FlipY /*= false*/, out bool blackBar, float 
 	static const uint numberOfBars = 3;
 #endif
 
+#if TEST_SDR_HDR_SPLIT_VIEW_MODE >= 5 // Add Vanilla
+  return true;
+#endif
+
 #if TEST_SDR_HDR_SPLIT_VIEW_MODE <= 2 // Horizontal
 	float targetUV = UV.x;
 	barLength /= aspectRatio; // Scale by the usually wider side to match the thickness on both axes
