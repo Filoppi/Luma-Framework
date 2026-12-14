@@ -11,6 +11,12 @@ cbuffer _Globals : register(b0)
     float g_fTanHalfV : packoffset(c5.y);
 }
 
+// Luma: VS 0x963A773F multiplies the position by these four vectors to produce clip space.
+cbuffer SceneProjection : register(b1)
+{
+    float4 ViewProjectionRows[4];
+}
+
 #include "Includes/Settings.hlsl"
 
 #if XE_GTAO_QUALITY == 0 // Low
@@ -37,7 +43,7 @@ cbuffer _Globals : register(b0)
 #endif
 
 #ifndef EFFECT_FALLOFF_RANGE
-#define EFFECT_FALLOFF_RANGE 0.005 // Default 0.615
+#define EFFECT_FALLOFF_RANGE 0.615 // Default 0.615
 #endif
 
 #ifndef SAMPLE_DISTRIBUTION_POWER
@@ -80,9 +86,19 @@ cbuffer _Globals : register(b0)
 
 #define VIEWPORT_PIXEL_SIZE g_f4RTSize.zw
 
-#define NDC_TO_VIEW_MUL float2(g_fTanHalfH * 2.0, g_fTanHalfV * -2.0)
-#define NDC_TO_VIEW_ADD float2(-g_fTanHalfH, g_fTanHalfV)
-#define NDC_TO_VIEW_MUL_X_PIXEL_SIZE (NDC_TO_VIEW_MUL * VIEWPORT_PIXEL_SIZE)
+float2 XeGTAO_GetTanHalfFov()
+{
+    // Luma: The lengths of the clip X and Y axes remove the view rotation.
+    float3 x = float3(ViewProjectionRows[0].x, ViewProjectionRows[1].x, ViewProjectionRows[2].x);
+    float3 y = float3(ViewProjectionRows[0].y, ViewProjectionRows[1].y, ViewProjectionRows[2].y);
+    float2 scale = float2(length(x), length(y));
+    float aspect = g_f4RTSize.x * g_f4RTSize.w;
+    if (scale.x > 0.0 && abs(scale.y - scale.x * aspect) < 0.01 * scale.y)
+        return rcp(scale);
+
+    // Luma: Without an occlusion query this frame, derive horizontal FOV from vertical FOV.
+    return g_fTanHalfV * float2(aspect, 1.0);
+}
 
 #define XE_GTAO_DEPTH_MIP_LEVELS 5.0
 #define XE_GTAO_OCCLUSION_TERM_SCALE 1.5
@@ -92,6 +108,13 @@ cbuffer _Globals : register(b0)
 
 float XeGTAO_ScreenSpaceToViewSpaceDepth(const float screenDepth)
 {
+    // Luma: Use Infinite's depth coefficients, scaling the game's near plane of 10 to XeGTAO's 0.1.
+    if (OcclusionFadeoutParameters.z < 0.0 && OcclusionFadeoutParameters.w < 0.0)
+    {
+        float invDepth = min(screenDepth, 0.999) * OcclusionFadeoutParameters.z - OcclusionFadeoutParameters.w;
+        return 0.01 / max(invDepth, 0.01 / CAMERA_CLIP_FAR);
+    }
+
     float depthLinearizeMul = CAMERA_CLIP_FAR * CAMERA_CLIP_NEAR / (CAMERA_CLIP_FAR - CAMERA_CLIP_NEAR);
     float depthLinearizeAdd = CAMERA_CLIP_FAR / (CAMERA_CLIP_FAR - CAMERA_CLIP_NEAR);
 
@@ -111,13 +134,20 @@ float XeGTAO_ClampDepth(float depth)
     return clamp(depth, 0.0, 3.402823466e+38);
 }
 
+// Luma: Scale the radius with distance like Prey and MGS4, using MGS4's 25 to 100 m ramp.
+float GetEffectRadius(float viewspaceZ)
+{
+    float scalingProgress = saturate((viewspaceZ - 25.0) / 75.0);
+    return EFFECT_RADIUS * RADIUS_MULTIPLIER * lerp(1.0, 5.0, scalingProgress);
+}
+
 // weighted average depth filter
 float XeGTAO_DepthMIPFilter(float depth0, float depth1, float depth2, float depth3)
 {
     float maxDepth = max(max(depth0, depth1), max(depth2, depth3));
 
     const float depthRangeScaleFactor = 0.75; // found empirically :)
-    const float effectRadius = depthRangeScaleFactor * EFFECT_RADIUS * RADIUS_MULTIPLIER;
+    const float effectRadius = depthRangeScaleFactor * GetEffectRadius(maxDepth);
     const float falloffRange = EFFECT_FALLOFF_RANGE * effectRadius;
     const float falloffFrom = effectRadius * (1.0 - EFFECT_FALLOFF_RANGE);
 
@@ -225,10 +255,10 @@ float XeGTAO_PackEdges(float4 edgesLRTB)
 }
 
 // Inputs are screen XY and viewspace depth, output is viewspace position
-float3 XeGTAO_ComputeViewspacePosition(float2 screenPos, float viewspaceDepth)
+float3 XeGTAO_ComputeViewspacePosition(float2 screenPos, float viewspaceDepth, float2 ndcToViewMul)
 {
     float3 ret;
-    ret.xy = (NDC_TO_VIEW_MUL * screenPos.xy + NDC_TO_VIEW_ADD) * viewspaceDepth;
+    ret.xy = ((screenPos - 0.5) * ndcToViewMul) * viewspaceDepth;
     ret.z = viewspaceDepth;
     return ret;
 }
@@ -269,16 +299,24 @@ void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, 
     float4 edgesLRTB = XeGTAO_CalculateEdges(viewspaceZ, pixLZ, pixRZ, pixTZ, pixBZ);
     const float edges = XeGTAO_PackEdges(edgesLRTB);
 
+    // Luma: The far plane has no surface to occlude.
+    if (viewspaceZ >= CAMERA_CLIP_FAR)
+    {
+        outWorkingAOTermAndEdges[pixCoord] = float2(1.0 / XE_GTAO_OCCLUSION_TERM_SCALE, edges);
+        return;
+    }
+
     // Move center pixel slightly towards camera to avoid imprecision artifacts due to depth buffer imprecision; offset depends on depth texture format used
     viewspaceZ *= 0.99999; // this is good for FP32 depth buffer
 
-    const float3 pixCenterPos = XeGTAO_ComputeViewspacePosition(normalizedScreenPos, viewspaceZ);
+    const float2 ndcToViewMul = XeGTAO_GetTanHalfFov() * float2(2.0, -2.0);
+    const float3 pixCenterPos = XeGTAO_ComputeViewspacePosition(normalizedScreenPos, viewspaceZ, ndcToViewMul);
     const float3 viewVec = normalize(-pixCenterPos);
 
     // prevents normals that are facing away from the view vector - xeGTAO struggles with extreme cases, but in Vanilla it seems rare so it's disabled by default
     viewspaceNormal = normalize(viewspaceNormal + max(0, -dot(viewspaceNormal, viewVec)) * viewVec);
 
-    const float effectRadius = EFFECT_RADIUS * RADIUS_MULTIPLIER;
+    const float effectRadius = GetEffectRadius(viewspaceZ);
     const float sampleDistributionPower = SAMPLE_DISTRIBUTION_POWER;
     const float thinOccluderCompensation = THIN_OCCLUDER_COMPENSATION;
     const float falloffRange = EFFECT_FALLOFF_RANGE * effectRadius;
@@ -299,7 +337,7 @@ void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, 
         const float pixelTooCloseThreshold = 1.3; // if the offset is under approx pixel size (pixelTooCloseThreshold), push it out to the minimum distance
 
         // approx viewspace pixel size at pixCoord; approximation of NDCToViewspace( normalizedScreenPos.xy + consts.ViewportPixelSize.xy, pixCenterPos.z ).xy - pixCenterPos.xy;
-        const float2 pixelDirRBViewspaceSizeAtCenterZ = viewspaceZ.xx * NDC_TO_VIEW_MUL_X_PIXEL_SIZE;
+        const float2 pixelDirRBViewspaceSizeAtCenterZ = viewspaceZ.xx * ndcToViewMul * VIEWPORT_PIXEL_SIZE;
 
         float screenspaceRadius = effectRadius * rcp(pixelDirRBViewspaceSizeAtCenterZ.x);
 
@@ -376,7 +414,7 @@ void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, 
                 float sampleOffsetLength = length(sampleOffset);
 
                 // note: when sampling, using point_point_point or point_point_linear sampler works, but linear_linear_linear will cause unwanted interpolation between neighbouring depth values on the same MIP level!
-                const float mipLevel = clamp(log2(sampleOffsetLength) - DEPTH_MIP_SAMPLING_OFFSET, 0.0, XE_GTAO_DEPTH_MIP_LEVELS);
+                const float mipLevel = clamp(log2(sampleOffsetLength) - DEPTH_MIP_SAMPLING_OFFSET, 0.0, XE_GTAO_DEPTH_MIP_LEVELS - 1.0);
 
                 // Snap to pixel center (more correct direction math, avoids artifacts due to sampling pos not matching depth texel center - messes up slope - but adds other 
                 // artifacts due to them being pushed off the slice). Also use full precision for high res cases.
@@ -384,11 +422,11 @@ void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, 
 
                 float2 sampleScreenPos0 = normalizedScreenPos + sampleOffset;
                 float SZ0 = sourceViewspaceDepth.SampleLevel(depthSampler, sampleScreenPos0, mipLevel).x;
-                float3 samplePos0 = XeGTAO_ComputeViewspacePosition(sampleScreenPos0, SZ0);
+                float3 samplePos0 = XeGTAO_ComputeViewspacePosition(sampleScreenPos0, SZ0, ndcToViewMul);
 
                 float2 sampleScreenPos1 = normalizedScreenPos - sampleOffset;
                 float SZ1 = sourceViewspaceDepth.SampleLevel(depthSampler, sampleScreenPos1, mipLevel).x;
-                float3 samplePos1 = XeGTAO_ComputeViewspacePosition(sampleScreenPos1, SZ1);
+                float3 samplePos1 = XeGTAO_ComputeViewspacePosition(sampleScreenPos1, SZ1, ndcToViewMul);
 
                 float3 sampleDelta0 = samplePos0 - pixCenterPos; // using lpfloat for sampleDelta causes precision issues
                 float3 sampleDelta1 = samplePos1 - pixCenterPos; // using lpfloat for sampleDelta causes precision issues

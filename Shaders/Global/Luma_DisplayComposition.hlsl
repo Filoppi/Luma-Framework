@@ -631,5 +631,8 @@ float4 main(float4 pos : SV_Position) : SV_Target0
 // 	color.rgb = min(PeakWhiteNits / sRGB_WhiteLevelNits, color.rgb);
 // #endif
 
+	// Pre-round for scRGB
+	color = ApplyFP16StoreRoundingCorrection(color);
+
 	return float4(color.rgb, color.a);
 }

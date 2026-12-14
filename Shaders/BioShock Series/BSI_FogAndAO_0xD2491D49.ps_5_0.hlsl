@@ -32,6 +32,7 @@ Texture2D<float4> sceneTexture : register(t2);
 
 #define cmp
 
+// Adds distance based 2D fog and AO
 void main(
   float2 v0 : TEXCOORD0,
   float2 w0 : TEXCOORD1,

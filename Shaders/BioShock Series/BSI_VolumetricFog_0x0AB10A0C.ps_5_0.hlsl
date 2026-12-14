@@ -1,4 +1,6 @@
-cbuffer _Globals : register(b0)
+#include "Includes/Common.hlsl"
+
+cbuffer _Globa1ls : register(b0)
 {
   float4x4 LocalToWorld : packoffset(c0);
   float4x4 InvViewProjectionMatrix : packoffset(c4);
@@ -39,6 +41,10 @@ SamplerState Texture2D_0_s : register(s1);
 Texture2D<float4> Texture2D_0 : register(t0);
 Texture2D<float4> SceneDepthTexture : register(t1);
 
+#ifndef ALLOW_DISABLING_VOLUMETRIC_FOG
+#define ALLOW_DISABLING_VOLUMETRIC_FOG 0
+#endif
+
 void main(
   float4 v0 : TEXCOORD0,
   float4 v1 : TEXCOORD1,
@@ -62,9 +68,9 @@ void main(
   r0.yzw = OcclusionPercentage * r0.yzw;
   r0.yzw = v1.xyz * r0.yzw;
   r0.xyz = r0.xxx * r0.yzw + UniformPixelVector_1.xyz;
-  o0.xyz = v3.www * r0.xyz;
+  o0.xyz = v3.w * r0.xyz;
   o0.w = 0;
-#if 0 // Disable some kind of fog (sun)
-  o0.xyz = 0;
+#if ALLOW_DISABLING_VOLUMETRIC_FOG // Link the user fog intensity to volumetric fog too. However this is part of the visual identity of the game, unlike the flat screenspace 2D fog
+  o0.xyz *= LumaSettings.GameSettings.FogIntensity;
 #endif
 }

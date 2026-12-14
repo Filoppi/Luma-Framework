@@ -83,7 +83,11 @@ void main(
     r0.xyz = r3.xyz + r0.xyz;
     r0.xyz = 0.25 * r0.xyz;
     r0.xyz = r1.yzw * 0.25 + r0.xyz;
+#if ENABLE_LUMA // Fix bad luminance calc
+    r0.w = linear_to_gamma1(max(GetLuminance(gamma_to_linear(r0.xyz, GCT_MIRROR)), 0.0));
+#else
     r0.w = dot(r0.xyz, r1.xxx);
+#endif
     r1.x = (r0.w < r2.y);
     r0.w = (r2.z < r0.w);
     r0.w = asfloat(asint(r0.w) | asint(r1.x));
@@ -95,10 +99,35 @@ void main(
 
   // Always decode with 2.2, even if the tonemap pass encoded with 2.4 ("FIX_BLOOM_BLUR"), as 2.2 is what the image will be displayed with,
   // so we tonemap the same linear values the tonemap pass would have tonemapped if FXAA was off.
-  float gamma = 2.2;
+  float gamma = DefaultGamma;
+
+#if GAME_BIOSHOCK == 2
+
+#if TONEMAP_TYPE == 1
+  // BioShock 2 maps to the display in its tonemap pass (before grading), so here the passes in between are only kept within the peak.
+  // Nothing that runs in between tonemap and FXAA should have much affected the peak, or anyway suffered from running in a space that was scaled by the UI level.
+  // Decode with 2.2, as that's what the image will be displayed with.
+  float relativePeak = LumaSettings.PeakWhiteNits / LumaSettings.GamePaperWhiteNits;
+#if UI_DRAW_TYPE == 2 // The tonemap pass scaled the scene for the UI brightness
+  if (!LumaSettings.GameSettings.FXAAActive)
+    relativePeak *= LumaSettings.GamePaperWhiteNits / LumaSettings.UIPaperWhiteNits;
+#endif
+  o0.rgb = CompressToPeakByMaxChannel(o0.rgb, relativePeak, 1.0, gamma);
+#endif // TONEMAP_TYPE == 1
+  
+#if UI_DRAW_TYPE == 2 // Scale by the inverse of the relative UI brightness so we can draw the UI at brightness 1x and then multiply it back to its intended range
+  if (LumaSettings.GameSettings.FXAAActive)
+    o0.rgb *= pow(LumaSettings.GamePaperWhiteNits / LumaSettings.UIPaperWhiteNits, 1.0 / DefaultGamma);
+#endif
+
+#else // GAME_BIOSHOCK == 1
 
   // Check in case the variable was one frame late (avoids skipping TM or double TM in a frame)
   const bool forceVanillaSDR = LumaSettings.DisplayMode == 1 && ShouldForceSDR(v1.xy);
   if (LumaSettings.GameSettings.FXAAActive)
     o0.rgb = BioShockTonemap(o0.rgb, forceVanillaSDR, false, gamma);
+
+#endif
+
+  o0.rgb = ApplyFP16StoreRoundingCorrection(o0.rgb);
 }

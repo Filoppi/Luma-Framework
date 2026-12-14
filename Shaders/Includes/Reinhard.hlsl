@@ -64,8 +64,9 @@ namespace Reinhard
     float3 T = saturate(rcp(rcp(NormalizedColorBeyondShoulderStart) + 1.0 - InvWhiteRatio));
 
     // Bend the Reinhard output, preserving its value and slope at the shoulder, and its peak.
+    // The bend fades out as the input range approaches the output one: with nothing left to compress, the curve is linear, and bending it would change colors instead of leaving them as they are.
     float MidPoint = 1.0 - pow(1.0 + rcp(ShoulderStrength), -ShoulderStrength);
-    float K = 4.0 * (0.5 / MidPoint - 1.0);
+    float3 K = 4.0 * (0.5 / MidPoint - 1.0) * saturate(1.0 - InvWhiteRatio);
     float3 NormalizedCompressedBeyondShoulderStart = T / (1.0 + K * T * (1.0 - T));
 
     return ColorBelowShoulderStart + NormalizedCompressedBeyondShoulderStart * RangeOut;

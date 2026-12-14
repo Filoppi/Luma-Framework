@@ -21,10 +21,10 @@ void main(
   r0.xyz = linear_to_gamma(BT601_To_BT709(gamma_to_linear(r0.xyz)));
 #endif
   // TODO: fix the plasmids introduction tutorial video being stretched in UW? Is it still after the Legacy 2026 patch?
-  // TODO: add AutoHDR? "ENABLE_HDR_BOOST"
+  // TODO: add AutoHDR to all 3 games's videos? See "ENABLE_HDR_BOOST"
 
 #if ENABLE_LUMA
-  o0.xyz = pow(abs(r0.xyz), 1.0 - Brightness) * sign(r0.xyz);
+  o0.xyz = pow(abs(r0.xyz), 1.0 - Brightness) * Sign_Fast(r0.xyz);
 #else
   o0.xyz = saturate(r0.xyz + Brightness);
 #endif

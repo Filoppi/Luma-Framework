@@ -25,7 +25,7 @@ void main(
   r0.xyzw = ColorSelect * r1.xyzw + r0.xyzw;
   r0.xyzw = r0.xyzw * v2.xyzw + v3.xyzw;
 #if ENABLE_LUMA // Luma: shift the brightness to act as gamma, and remove the saturate
-  o0.xyz = pow(abs(r0.xyz), 1.0 - (Brightness * 1.0)) * sign(r0.xyz);
+  o0.xyz = pow(abs(r0.xyz), 1.0 - (Brightness * 1.0)) * Sign_Fast(r0.xyz);
 #else
   o0.xyz = saturate(Brightness + r0.xyz);
 #endif

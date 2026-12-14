@@ -1284,7 +1284,7 @@ struct alignas(16) CBLumaBloomData
    float sigma;
 };
 
-void DrawBloom(ID3D11Device* device, ID3D11DeviceContext* device_context, DeviceData& device_data, ID3D11ShaderResourceView* srv_scene, int nmips, const float* sigmas, ID3D11ShaderResourceView** srv_bloom, UINT reference_height = 0)
+void DrawBloom(ID3D11Device* device, ID3D11DeviceContext* device_context, DeviceData& device_data, ID3D11ShaderResourceView* srv_scene, int nmips, const float* sigmas, ID3D11ShaderResourceView** srv_bloom, UINT reference_height = 0, int output_mip = 0)
 {
    auto& bloom = device_data.bloom;
    auto& rtv_mips_x = bloom.rtv_mips_x;
@@ -1320,6 +1320,7 @@ void DrawBloom(ID3D11Device* device, ID3D11DeviceContext* device_context, Device
    const auto x_mip_height = [&](UINT i) { return i == 0 ? x_mip0_height : max(1u, y_mip0_height >> (i - 1)); };
    const UINT limit_dimension = reference_height ? min(y_mip0_width, y_mip0_height) : max(y_mip0_width, y_mip0_height);
    nmips = std::clamp(nmips, 1, static_cast<int>(std::bit_width(limit_dimension)));
+   output_mip = std::clamp(output_mip, 0, nmips - 1);
 
    if (nmips != bloom.mip_count || scene_width != bloom.width || scene_height != bloom.height)
    {
@@ -1546,7 +1547,7 @@ void DrawBloom(ID3D11Device* device, ID3D11DeviceContext* device_context, Device
       ensure(device->CreateBlendState(&blend_desc, bloom.blend.put()), >= 0);
    }
    
-   for (int i = nmips - 1; i > 0; --i)
+   for (int i = nmips - 1; i > output_mip; --i)
    {
       // If both dst and src are D3D10_BLEND_BLEND_FACTOR
       // factor of 0.5 will be enegrgy preserving.
@@ -1569,7 +1570,7 @@ void DrawBloom(ID3D11Device* device, ID3D11DeviceContext* device_context, Device
    //
 
    // Return the final bloom.
-   *srv_bloom = srv_mips_y[0].get();
+   *srv_bloom = srv_mips_y[output_mip].get();
    (*srv_bloom)->AddRef();
 
    // Restore.

@@ -64,5 +64,7 @@ void main(
     sceneColor.rgb = BioShockTonemap(sceneColor.rgb, forceVanillaSDR, false, gamma / (1.0 / 2.2)); // Acknowledge custom gamma in peak calculations
   }
 
-  outColor = float4(pow(abs(sceneColor.rgb), gamma) * sign(sceneColor.rgb), sceneColor.a); // Linear to gamma (the game used 2.2)
+  outColor = float4(pow(abs(sceneColor.rgb), gamma) * Sign_Fast(sceneColor.rgb), sceneColor.a); // Linear to gamma (the game used 2.2)
+
+  outColor.rgb = ApplyFP16StoreRoundingCorrection(outColor.rgb);
 }

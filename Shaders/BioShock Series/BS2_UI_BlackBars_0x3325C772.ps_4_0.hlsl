@@ -26,7 +26,7 @@ void main(
   }
 #endif
 #if ENABLE_LUMA
-  o0.xyz = pow(abs(v1.xyz), 1.0 - Brightness) * sign(v1.xyz);
+  o0.xyz = pow(abs(v1.xyz), 1.0 - Brightness) * Sign_Fast(v1.xyz);
 #else
   o0.xyz = saturate(v1.xyz + Brightness);
 #endif

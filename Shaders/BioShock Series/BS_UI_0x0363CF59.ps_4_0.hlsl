@@ -13,7 +13,7 @@ void main(
   out float4 o0 : SV_Target0)
 {
 #if ENABLE_LUMA // Luma: shift the brightness to act as gamma, and remove the saturate
-  o0.xyz = pow(abs(v1.xyz), 1.0 - (Brightness * 1.0)) * sign(v1.xyz);
+  o0.xyz = pow(abs(v1.xyz), 1.0 - (Brightness * 1.0)) * Sign_Fast(v1.xyz);
 #else
   o0.xyz = saturate(Brightness + v1.xyz);
 #endif

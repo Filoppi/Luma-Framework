@@ -65,6 +65,13 @@ void main(
   float4 fogIntensity : COLOR0,
   out float4 outColor : SV_Target0)
 {
+  // Luma: Zero intensity means transparent fog. We don't bind the background in this case.
+  [branch] if (LumaSettings.GameSettings.FogIntensity == 0.0)
+  {
+    outColor = 0.0;
+    return;
+  }
+
   const float2 depthUV = v0.xy / v0.ww;
   const float depth = s_sceneDepth.Sample(s_sceneDepth_s, depthUV).x;
   float4 additiveFog = GetAdditiveFogByDepth(depth, depthUV, fogOpacity, fogIntensity);
@@ -86,17 +93,7 @@ void main(
   float4 sceneWithFog = float4(lerp(backgroundColor.rgb, additiveFog.rgb, additiveFog.a), 1.0);
 
   // Luma: Correct the fog before writing the pre-blended scene.
-#if 1
   sceneWithFog.rgb = CorrectFog(backgroundColor, sceneWithFog.rgb, additiveFog, depth);
-#else // Alternative older version, it's not as accurate to the vanilla fog not as good looking as the oklab version
-  float3 correctedColor = RestoreLuminance(sceneWithFog.rgb, backgroundColor.rgb, true);
-  float correctionRatio = 1.0 - saturate(GetLuminance(correctedColor) / GetLuminance(sceneWithFog.rgb));
-  // Re-tint the fog by adding the additive color again, and the restoring the luminance again (there might be a way to do it with simpler math but whatever)
-  correctedColor = RestoreLuminance(correctedColor + (additiveFog.rgb * additiveFog.a * pow(correctionRatio, 0.333) * 3.333), correctedColor, true);
-  correctedColor = lerp(sceneWithFog.rgb, correctedColor, LumaSettings.GameSettings.FogCorrectionIntensity);
-  sceneWithFog.rgb = lerp(correctedColor, sceneWithFog.rgb, pow(depth, 66.666)); // Heuristically found value (hopefully the depth far plane is consistent through the game)
-  //sceneWithFog.rgb = lerp(GetLuminance(sceneWithFog.rgb), sceneWithFog.rgb, 1.0 + (1.0 - pow(depth, 33.333)));
-#endif
 
   outColor = sceneWithFog;
 

@@ -1,4 +1,4 @@
-#include "Includes/Common.hlsl"
+#include "Includes/Tonemap.hlsl"
 
 cbuffer _Globals : register(b0)
 {
@@ -174,12 +174,20 @@ void main(
     o0.xyzw = r0.xyzw;
   }
 
-  // Note: theoretically we'd tonemap here given there's a few passes that run between tonemap/grade/encode and FXAA, however it doesn't really matter
-
-#if UI_DRAW_TYPE == 2
-  const float gamePaperWhite = LumaSettings.GamePaperWhiteNits / sRGB_WhiteLevelNits;
-  const float UIPaperWhite = LumaSettings.UIPaperWhiteNits / sRGB_WhiteLevelNits;
-  o0.rgb /= pow(UIPaperWhite, 1.0 / DefaultGamma);
-  o0.rgb *= pow(gamePaperWhite, 1.0 / DefaultGamma);
+  // Note: theoretically we'd tonemap here given there's a few passes that run between tonemap/grade/encode and FXAA, however it doesn't really matter, we already tonemapped before and here we can compress to display peak properly.
+#if TONEMAP_TYPE == 1
+  float relativePeak = LumaSettings.PeakWhiteNits / LumaSettings.GamePaperWhiteNits;
+#if UI_DRAW_TYPE == 2 // The tonemap pass scaled the scene for the UI brightness
+  if (!LumaSettings.GameSettings.FXAAActive)
+    relativePeak *= LumaSettings.GamePaperWhiteNits / LumaSettings.UIPaperWhiteNits;
 #endif
+  o0.rgb = CompressToPeakByMaxChannel(o0.rgb, relativePeak, 1.0, DefaultGamma);
+#endif // TONEMAP_TYPE == 1
+
+#if UI_DRAW_TYPE == 2 // Scale by the inverse of the relative UI brightness so we can draw the UI at brightness 1x and then multiply it back to its intended range
+  if (LumaSettings.GameSettings.FXAAActive)
+    o0.rgb *= pow(LumaSettings.GamePaperWhiteNits / LumaSettings.UIPaperWhiteNits, 1.0 / DefaultGamma);
+#endif
+
+  o0.rgb = ApplyFP16StoreRoundingCorrection(o0.rgb);
 }

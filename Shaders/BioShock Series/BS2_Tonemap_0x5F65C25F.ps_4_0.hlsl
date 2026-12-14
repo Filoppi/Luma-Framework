@@ -43,103 +43,17 @@ void main(
   float2 w1 : TEXCOORD1,
   out float4 outColor : SV_Target0)
 {
-  const bool forceVanillaSDR = LumaSettings.DisplayMode == 1 && ShouldForceSDR(v1.xy);
-  float4 r0,r1;
+  bool forceVanillaSDR = LumaSettings.DisplayMode == 1 && ShouldForceSDR(v1.xy);
   
-  r1.xyzw = s_framebuffer.Sample(s_framebuffer_s, v1.xy).xyzw;
-
-  r0.xyzw = s_bloom.Sample(s_bloom_s, w1.xy).xyzw;
-  r1.xyz += r0.xyz * bloomAlpha * LumaSettings.GameSettings.BloomIntensity;
+  float4 sceneColor = s_framebuffer.Sample(s_framebuffer_s, v1.xy).xyzw;
+  float4 bloomColor = s_bloom.Sample(s_bloom_s, w1.xy).xyzw;
+  sceneColor.xyz += bloomColor.xyz * bloomAlpha * LumaSettings.GameSettings.BloomIntensity;
   
-  outColor.w = saturate(r1.w); // Keep the saturate on alpha, it's probably pointless anyway
-  r0.xyz = r1.xyz * sceneBias; // Exposure // Luma: removed a saturate from here
+  outColor.w = saturate(sceneColor.w); // Keep the saturate on alpha, it's probably pointless anyway
+  sceneColor.xyz *= sceneBias; // Exposure // Luma: removed a saturate from here
 #if !ENABLE_LUMA
-  r0.xyz += brightness;
+  sceneColor.xyz += brightness;
 #endif
-
-  if (forceVanillaSDR)
-    r0.rgb = saturate(r0.rgb);
-
-#if ENABLE_COLOR_GRADING
-  if (!ENABLE_LUMA || forceVanillaSDR)
-  {
-
-    r0.xyz = pow(abs(r0.xyz), 1.0 / 2.2) * sign(r0.xyz); // Linear to gamma
-    outColor.xyz = s_toneMapTable.Sample(s_toneMapTable_s, saturate(r0.xyz)).xyz; // Broken sampling math, here we have not corrected this, it clips!
-    outColor.xyz = pow(abs(outColor.xyz), 2.2) * sign(outColor.xyz); // Gamma to linear
-  }
-  else
-#endif
-  {
-
-  // LUTs were clipped around the first and half texel due to bad sampling math. This will emulate the shadow darkening and highlight brightening from it (contrast boost), without causing clipping.
-  // The original error applied in gamma space but we do it in linear.
-#if ENABLE_LUMA && LUT_SAMPLING_ERROR_EMULATION_MODE > 0
-    float clippedAmount = 0.5 / 16.0; // The first and last half texels of the LUT were clipped away (in gamma space)
-
-    float3 previousColor = r0.rgb;
-  
-    // Adjust params for shadows
-    // Empyrically found values that look good
-    float adjustmentScale = 0.333; // Basically the added contrast curve strength
-    float adjustmentRange = 1.0 / 3.0; // Theoretically the added shadow crush would have happened until 0.5 (in gamma space, and ~0.218 in linear), by then it would have faded out (and highlights clipping would have begun, but we don't simulate that)
-    float adjustmentPow = 1.0; // Values > 1 might look good too, this kinda controls the "smoothness" of the contrast curve
-#if LUT_SAMPLING_ERROR_EMULATION_MODE != 2 // Per channel (it looks nicer)
-    r0.rgb *= lerp(adjustmentScale, 1.0, saturate(pow(linear_to_gamma(previousColor, GCT_POSITIVE) / adjustmentRange, adjustmentPow)));
-#else // LUT_SAMPLING_ERROR_EMULATION_MODE == 2 // By luminance
-    r0.rgb *= lerp(adjustmentScale, 1.0, saturate(pow(linear_to_gamma1(max(GetLuminance(previousColor), 0.0)) / adjustmentRange, adjustmentPow)));
-#endif // LUT_SAMPLING_ERROR_EMULATION_MODE != 2
-
-#if LUT_SAMPLING_ERROR_EMULATION_MODE != 3
-    // Adjust params for highlights
-    adjustmentScale = 1.0 - adjustmentScale; // Flip it because it looks good like this
-    adjustmentRange = 1.0 - adjustmentRange; // Do the remaining range
-    float3 highlightsPerChannelScale = lerp(1.0 / adjustmentScale, 1.0, saturate(pow((1.0 - linear_to_gamma(previousColor, GCT_SATURATE)) / adjustmentRange, adjustmentPow)));
-    float highlightsByLuminanceScale = lerp(1.0 / adjustmentScale, 1.0, saturate(pow((1.0 - linear_to_gamma1(saturate(GetLuminance(previousColor)))) / adjustmentRange, adjustmentPow)));
-#if 0 // Per channel (looks deep fried)
-    r0.rgb *= highlightsPerChannelScale;
-#elif 0 // By luminance (looks like AutoHDR)
-    r0.rgb *= highlightsByLuminanceScale;
-#else // Mixed (looks best on highlights)
-    r0.rgb *= lerp(highlightsPerChannelScale, highlightsByLuminanceScale, 0.75);
-#endif
-#endif // LUT_SAMPLING_ERROR_EMULATION_MODE != 3
-#endif // ENABLE_LUMA && LUT_SAMPLING_ERROR_EMULATION_MODE > 0
-
-#if ENABLE_COLOR_GRADING && ENABLE_LUT_EXTRAPOLATION // HDR LUT Extrapolation (most LUTs seem to be neutral in this game) // TODO: review/modernize
-
-    LUTExtrapolationData extrapolationData = DefaultLUTExtrapolationData();
-    extrapolationData.inputColor = r0.rgb;
-    extrapolationData.vanillaInputColor = saturate(r0.rgb); // An estimate of the SDR value
-
-    LUTExtrapolationSettings extrapolationSettings = DefaultLUTExtrapolationSettings();
-    extrapolationSettings.enableExtrapolation = bool(ENABLE_LUT_EXTRAPOLATION);
-    extrapolationSettings.extrapolationQuality = 2;
-    extrapolationSettings.samplingQuality = 2;
-    extrapolationSettings.lutSize = 0; // Automatically determine it
-    
-    extrapolationSettings.inputLinear = true;
-    extrapolationSettings.lutInputLinear = false;
-    extrapolationSettings.lutOutputLinear = false;
-    extrapolationSettings.outputLinear = true;
-  
-    // Basically a highlights desaturation setting. Expose if needed, but highlights look good saturated in this game, as that was seemengly the artistic intent.
-    extrapolationSettings.vanillaLUTRestorationAmount = 0.0;
-
-    // Intermediary gamma correction through LUT
-    extrapolationSettings.transferFunctionIn = LUT_EXTRAPOLATION_TRANSFER_FUNCTION_GAMMA_2_2;
-    extrapolationSettings.transferFunctionOut = LUT_EXTRAPOLATION_TRANSFER_FUNCTION_GAMMA_2_2;
-
-    outColor.rgb = SampleLUTWithExtrapolation(s_toneMapTable, s_toneMapTable_s, extrapolationData, extrapolationSettings);
-  
-#else // !ENABLE_COLOR_GRADING || !ENABLE_LUT_EXTRAPOLATION // Skip LUT
-
-    // Nothing to do, game was already in linear
-    outColor.rgb = r0.xyz;
-
-#endif // ENABLE_COLOR_GRADING && ENABLE_LUT_EXTRAPOLATION
-
-  }
 
   float gamma = 1.0 / 2.2;
 #if FIX_BLOOM_BLUR
@@ -150,11 +64,94 @@ void main(
   // Adjust the exponent instead of raising the black level.
   gamma -= brightness * 5.0;
 #endif
+  // The image is encoded with "gamma" and displayed with 2.2, so display mapping acknowledges the custom gamma in its peak calculations
+  const float displayGamma = gamma / (1.0 / 2.2);
+  bool displayMapped = false;
 
-  if (!LumaSettings.GameSettings.FXAAActive)
+#if LUT_SAMPLING_ERROR_EMULATION_MODE // Do this even if "ENABLE_COLOR_GRADING" is false given the neutral LUT always applied with the error
+  // Vanilla LUT sampling already applies the half-texel error, so ignore the correction here.
+  if (!ENABLE_COLOR_GRADING || (TONEMAP_TYPE != 0 && !forceVanillaSDR))
   {
-    outColor.rgb = BioShockTonemap(outColor.rgb, forceVanillaSDR, false, gamma / (1.0 / 2.2)); // Acknowledge custom gamma in peak calculations
+    // The vanilla LUT was sampled with the gamma 2.2 color as coordinates
+    uint3 lutSize;
+    s_toneMapTable.GetDimensions(lutSize.x, lutSize.y, lutSize.z);
+    sceneColor.rgb = EmulateLUTHalfTexelError(sceneColor.rgb, lutSize, true, 2.2);
+  }
+#endif // LUT_SAMPLING_ERROR_EMULATION_MODE
+
+  // Tonemap and grade
+  {
+    // Map the color to the display before grading (as opposed to after it), so the LUT grades colors as they will be displayed,
+    // and highlights keep the hue grading gives them (tonemapping by channel after grading would shift them).
+    sceneColor.rgb = BioShockTonemap(sceneColor.rgb, forceVanillaSDR, false, displayGamma, true, false);
+    displayMapped = true;
+#if TONEMAP_TYPE == 0
+    forceVanillaSDR = true;
+#endif
+
+#if ENABLE_COLOR_GRADING
+    if (forceVanillaSDR)
+    {
+      sceneColor.xyz = pow(sceneColor.xyz, 1.0 / 2.2); // Linear to gamma
+      outColor.xyz = s_toneMapTable.Sample(s_toneMapTable_s, sceneColor.xyz).xyz; // Broken sampling math, here we have not corrected this, it clips!
+      outColor.xyz = pow(outColor.xyz, 2.2); // Gamma to linear
+    }
+    else if (LumaSettings.DisplayMode == 1) // HDR LUT Extrapolation (most LUTs seem to be neutral in this game)
+    {
+      // Grade an SDR version of the (display mapped) color, compressed by its max channel (keeping its hue) to the LUT's white,
+      // then re-apply the LUT's change on the color in linear space, per channel from the LUT's black output.
+      // As the SDR color is proportional to the HDR one, highlights keep the hue the LUT gives to the SDR color, only their brightness is extended.
+      const float relativePeak = max(LumaSettings.PeakWhiteNits / LumaSettings.GamePaperWhiteNits, 1.0);
+      const float colorPeak = pow(relativePeak, 1.0 / displayGamma); // The peak in the color's space
+      // Where the SDR version of the color, graded through the LUT, starts being compressed (by max channel) to fit in it
+      static const float GradingSDRShoulderStart = 0.5;
+      const float colorMax = max(max3(sceneColor.rgb), GradingSDRShoulderStart);
+      // A harder shoulder keeps the SDR color closer to the original one below the peak (at a peak of 1, the SDR range is left untouched)
+      const float sdrRatio = Reinhard::ReinhardAdvanced(colorMax, GradingSDRShoulderStart, colorPeak, 1.0, 2.0).x / colorMax; // Note: the color max might actually be beyond "colorPeak" as we might have graded in BT.2020 for HDR output, however it's fine here, it will just clip it.
+      const float3 sdr = saturate(CorrectOutOfRangeColor(sceneColor.rgb * sdrRatio, true, false)); // Desaturate negative channels back into the gamut
+
+      uint3 lutSize;
+      s_toneMapTable.GetDimensions(lutSize.x, lutSize.y, lutSize.z);
+      const float3 black = s_toneMapTable.Load(int4(0, 0, 0, 0)).rgb;
+#if 0 // Note: this is likely useless in BS2 as there's no inverted LUTs, but we never know.
+      const float3 gray = SampleLUT(s_toneMapTable, s_toneMapTable_s, 0.5, lutSize, true);
+      const float3 white = s_toneMapTable.Load(int4(lutSize - 1, 0)).rgb;
+      // Inverted or flattened LUTs can't be extrapolated (e.g. a bright color would map to a negative one), so they clip like in vanilla.
+      if (any(white <= gray) || any(gray <= black))
+      {
+        outColor.rgb = gamma_to_linear(SampleLUT(s_toneMapTable, s_toneMapTable_s, linear_to_gamma(saturate(sceneColor.rgb), GCT_NONE, 2.2), lutSize, true), GCT_NONE, 2.2);
+      }
+      else
+#endif
+      {
+        const float3 gradedSDR = gamma_to_linear(SampleLUT(s_toneMapTable, s_toneMapTable_s, linear_to_gamma(sdr, GCT_NONE, 2.2), lutSize, true), GCT_NONE, 2.2);
+        const float3 gradedBlack = gamma_to_linear(black, GCT_NONE, 2.2);
+        const float raisedBlacksReduction = 0.0; // 0 to 1, 0 matches vanilla. We didn't change this as it's likely unnecessary in BS2 (until proven otherwise)
+        outColor.rgb = RestorePostProcessFromBlack(sceneColor.rgb, sdr, gradedSDR, gradedBlack, raisedBlacksReduction);
+#if TONEMAP_TYPE == 1
+        outColor.rgb = CompressToPeakByMaxChannel(outColor.rgb, relativePeak, 1.0, displayGamma);
+#endif
+      }
+    }
+    else
+    {
+      sceneColor.rgb = CorrectOutOfRangeColor(sceneColor.rgb, true, true); // Desaturate negative channels back into the gamut (there was potentially some BT.2020 in SDR too)
+
+      uint3 lutSize;
+      s_toneMapTable.GetDimensions(lutSize.x, lutSize.y, lutSize.z);
+      outColor.rgb = gamma_to_linear(SampleLUT(s_toneMapTable, s_toneMapTable_s, linear_to_gamma(saturate(sceneColor.rgb), GCT_NONE, 2.2), lutSize, true), GCT_NONE, 2.2);
+    }
+#else // !ENABLE_COLOR_GRADING // Skip LUT
+    // Nothing to do, game was already in linear
+    outColor.rgb = sceneColor.xyz;
+#endif // ENABLE_COLOR_GRADING
   }
 
-  outColor.xyz = pow(abs(outColor.xyz), gamma) * sign(outColor.xyz); // Linear to gamma (the game used 2.2)
+  // Display map now if it wasn't done before grading, and scale for the UI
+  bool applyUIScaling = !LumaSettings.GameSettings.FXAAActive; //Delay UI scaling to FXAA if we know it's running, it will be better as intermediary passes won't run at a lower quality
+  outColor.rgb = BioShockTonemap(outColor.rgb, forceVanillaSDR, false, displayGamma, !displayMapped, applyUIScaling);
+
+  outColor.xyz = pow(abs(outColor.xyz), gamma) * Sign_Fast(outColor.xyz); // Linear to gamma (the game used 2.2)
+
+  outColor.rgb = ApplyFP16StoreRoundingCorrection(outColor.rgb);
 }

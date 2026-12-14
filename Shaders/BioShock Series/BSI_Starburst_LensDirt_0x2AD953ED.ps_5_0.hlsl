@@ -1,3 +1,5 @@
+#include "Includes/Common.hlsl"
+
 cbuffer _Globals : register(b0)
 {
   float4x4 LocalToWorld : packoffset(c0);
@@ -52,9 +54,6 @@ Texture2D<float4> Texture2D_3 : register(t3); // Lens dirt.
 #define DISABLE_LENS_DIRT 0
 #endif
 
-// 3Dmigoto declarations
-#define cmp -
-
 void main(
   float4 v0 : TEXCOORD0,
   float4 v1 : TEXCOORD1,
@@ -67,8 +66,6 @@ void main(
   out float4 o0 : SV_Target0)
 {
   float4 r0,r1;
-  uint4 bitmask, uiDest;
-  float4 fDest;
 
   r0.xyzw = v4.xyxy / v4.wwww;
   r0.xyzw = r0.xyzw * ScreenPositionScaleBias.xyxy + ScreenPositionScaleBias.wzwz;
@@ -134,5 +131,4 @@ void main(
   r0.xyz = UniformPixelVector_3.xyz + r0.xyz;
   o0.xyz = v3.www * r0.xyz;
   o0.w = 0;
-  return;
 }

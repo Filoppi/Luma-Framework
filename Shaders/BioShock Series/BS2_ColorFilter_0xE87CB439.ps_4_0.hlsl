@@ -66,7 +66,7 @@ void main(
   // Weird desaturation + color filter formula. For now we do this even if "ENABLE_COLOR_GRADING" as it's essential for gameplay feedback.
 #if ENABLE_LUMA && 0 // Do it in linear for higher quality (seems broken)
   sceneColor.rgb = gamma_to_linear(sceneColor.rgb, GCT_MIRROR);
-  o0.xyz = ((colorLuminance - sceneColor.rgb - gamma_to_linear(DesaturationColor.xyz, GCT_MIRROR)) * DepthSaturationLevel * Alpha * distanceDesaturation) + sceneColor.rgb;
+  o0.xyz = ((colorLuminance - sceneColor.rgb - gamma_to_linear(DesaturationColor.xyz, GCT_MIRROR)) * DepthSaturationLevel * Alpha * distanceDesaturation) + sceneColor.rgb; // TODO: move this to use pow instead? To avoid invalid colors
   o0.xyz = linear_to_gamma(o0.xyz, GCT_MIRROR);
 #else
   colorLuminance = linear_to_gamma1(max(colorLuminance, 0.0));

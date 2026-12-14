@@ -1,3 +1,5 @@
+#include "Includes/Common.hlsl"
+
 cbuffer _Globals : register(b0)
 {
   float Brightness : packoffset(c0);
@@ -13,6 +15,14 @@ void main(
 {
   float4 r0;
   r0.xyzw = Tex0.Sample(TextureSampler_s, v1.xy).xyzw;
-  o0.xyz = (Brightness + r0.xyz); // Luma: removed saturate!
+#if ENABLE_LUMA // Luma: removed saturate!
+  o0.xyz = pow(abs(r0.xyz), 1.0 - Brightness) * Sign_Fast(r0.xyz);
+#else
+  o0.xyz = saturate(r0.xyz + Brightness);
+#endif
   o0.w = r0.w;
+
+#if UI_DRAW_TYPE == 2 // Luma: Use game paper white for videos drawn during the UI pass.
+  o0.rgb *= pow(LumaSettings.GamePaperWhiteNits / LumaSettings.UIPaperWhiteNits, 1.0 / DefaultGamma);
+#endif
 }

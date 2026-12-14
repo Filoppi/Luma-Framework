@@ -16,12 +16,14 @@ namespace
 {
    ShaderHashesList pixel_shader_hashes_Bloom;
    ShaderHashesList pixel_shader_hashes_BSI_BloomPrefilter;
+   ShaderHashesList pixel_shader_hashes_BSI_LUTBuilder;
    ShaderHashesList pixel_shader_hashes_Tonemap;
    ShaderHashesList pixel_shader_hashes_AA;
    ShaderHashesList pixel_shader_hashes_depth_copy;
    ShaderHashesList pixel_shader_hashes_depth_input;
    ShaderHashesList pixel_shader_hashes_lens_flare;
    ShaderHashesList shader_hashes_Fog;
+   ShaderHashesList vertex_shader_hashes_BSI_occlusion_query;
    ShaderHashesList compute_shader_hashes_AO_main_pass;
    ShaderHashesList compute_shader_hashes_AO_denoise_pass1;
    ShaderHashesList compute_shader_hashes_AO_denoise_pass2;
@@ -41,19 +43,12 @@ namespace
    constexpr UINT XE_GTAO_NUMTHREADS_Y = 8;
    bool g_xegtao_enable = true;
 
-   bool g_luma_bloom_enable = false; // Disabled by default as the bloom radius changes when the player is hurt and the replacement bloom fails to follow that // TODO: BSI needs more testing
+   bool g_luma_bloom_enable = false; // Disabled by default as the bloom radius changes when the player is hurt and the replacement bloom fails to follow that
    bool g_lens_flare_enable = true;
    int g_bloom_nmips;
    std::vector<float> g_bloom_sigmas;
 
-   // User settings:
-   bool enable_luts_normalization = true; // TODO: try it (in BS2 luts are written on the CPU, they might be raised? Usually not)
-
-#if DEVELOPMENT
-   bool fix_bloom_samplers = true;
-#else
-   constexpr bool fix_bloom_samplers = true;
-#endif
+   PUBLISHING_CONSTEXPR bool fix_bloom_samplers = true;
 
    bool crash_fix_applied = false;
 
@@ -265,10 +260,536 @@ namespace
          bs1_world_fov_hook_installed = false;
       }
    }
+
+   // BioShock Infinite scales its Scaleform UIs from a 1280x720 base, but most of them (the HUD, subtitles, etc) can only grow up to "1 + MaxResolutionUpScale" (from "XUI.ini", 0 by default),
+   // so they stay at their 720p pixel size and get smaller on screen as the resolution goes up. Menus ignore the limit and always fit the screen.
+   // The limit is a global float, that we set from the vertical resolution, so the limited UIs keep the same size on screen at any resolution and aspect ratio (the one they had at 1080p, where they were drawn at their base size).
+   // The game's own fit to the screen still applies on top of the limit, so the UI can't grow past the screen edges (e.g. at 4:3 with a high scale).
+   // Pattern: "addss xmm0, dword ptr [1.0]", "movss dword ptr [limit], xmm0", "mov dword ptr [edi+0x340], 1", right after the config value is read.
+   const std::vector<System::BytePattern> bsi_ui_max_scale_pattern = {
+      0xF3, 0x0F, 0x58, 0x05, System::ANY, System::ANY, System::ANY, System::ANY,
+      0xF3, 0x0F, 0x11, 0x05, System::ANY, System::ANY, System::ANY, System::ANY,
+      0xC7, 0x87, 0x40, 0x03, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00 };
+   constexpr size_t bsi_ui_max_scale_address_offset = 12;
+   float* bsi_ui_max_scale = nullptr;
+   bool bsi_ui_max_scale_search_attempted = false;
+   float bsi_ui_scale = 1.f; // User setting, 1 is the size the UI had on screen at 1080p, 1.5 the one at 720p
+   bool bsi_ui_max_scale_initialized = false;
+
+   float GetBSIUIMaxScale(float height)
+   {
+      // The UI is drawn at its base pixel size when the limit is 1, so this matches the screen proportion it had at the reference vertical resolution
+      constexpr float reference_height = 1080.f;
+      return (height / reference_height) * bsi_ui_scale;
+   }
+
+   // The limit is only read when the game updates the viewports of its UIs, which sets their pixel to stage units scale ("Viewport.Scale").
+   // UIs that anchor their elements to the screen edges ("gfx.layout.StagePanel", e.g. the HUD) do it from a safe rect that is set separately, converted from pixels with the limit of that moment,
+   // so a limit that changes in between (or a resize the safe rect isn't updated for) moves the anchored elements away from the screen edges, or out of the screen.
+   // The limit is thus updated on the game thread right before the viewports are, and the last safe rect of each UI is set again right after, with their new scale.
+   // Pattern: the start of the function that updates the viewport of every UI from the render target size ("thiscall" on the UI manager, with one argument).
+   const std::vector<System::BytePattern> bsi_update_viewports_pattern = {
+      0x81, 0xEC, 0x84, 0x00, 0x00, 0x00, // "sub esp, 0x84"
+      0x56, // "push esi"
+      0x8B, 0xF1, // "mov esi, ecx"
+      0x89, 0x74, 0x24, 0x7C, // "mov dword ptr [esp+0x7C], esi"
+      0x83, 0xBE, 0x18, 0x01, 0x00, 0x00, 0x00, // "cmp dword ptr [esi+0x118], 0" (render target)
+      0x0F, 0x84, System::ANY, System::ANY, System::ANY, System::ANY, // "je"
+      0xA1, System::ANY, System::ANY, System::ANY, System::ANY, // "mov eax, dword ptr [UI manager]"
+      0x85, 0xC0, // "test eax, eax"
+      0x0F, 0x84, System::ANY, System::ANY, System::ANY, System::ANY, // "je"
+      0x83, 0xB8, 0x40, 0x03, 0x00, 0x00, 0x00 }; // "cmp dword ptr [eax+0x340], 0" (initialized)
+   constexpr size_t bsi_update_viewports_patch_size = 6; // "sub esp, 0x84"
+   constexpr size_t bsi_ui_manager_address_offset = 27;
+   // Pattern: the start of the function that sets the safe rect of a UI from pixels, converted to stage units with the scale of the UI's current viewport
+   // ("thiscall" with the left, top, right and bottom floats, the object only holds the UI).
+   const std::vector<System::BytePattern> bsi_set_safe_rect_pattern = {
+      0x83, 0xEC, 0x44, // "sub esp, 0x44"
+      0x56, // "push esi"
+      0x57, // "push edi"
+      0x8B, 0xF9, // "mov edi, ecx"
+      0x8B, 0x77, 0x28, // "mov esi, dword ptr [edi+0x28]" (UI)
+      0x85, 0xF6, // "test esi, esi"
+      0x0F, 0x84, System::ANY, System::ANY, System::ANY, System::ANY, // "je"
+      0x8D, 0x4C, 0x24, 0x08, // "lea ecx, [esp+8]"
+      0xE8, System::ANY, System::ANY, System::ANY, System::ANY, // "call" (viewport constructor)
+      0x8B, 0x4E, 0x34, // "mov ecx, dword ptr [esi+0x34]" (Scaleform movie)
+      0x8D, 0x54, 0x24, 0x08, // "lea edx, [esp+8]"
+      0x52, // "push edx"
+      0x8B, 0x01, // "mov eax, dword ptr [ecx]"
+      0xFF, 0x50, 0x68 }; // "call dword ptr [eax+0x68]" (get viewport)
+   constexpr size_t bsi_set_safe_rect_patch_size = 7; // "sub esp, 0x44", "push esi", "push edi", "mov edi, ecx"
+   // The game only updates the viewports on some events (e.g. when a new UI opens), so they are also updated from the per frame UI tick whenever the limit (e.g. the user setting) or the render target size changes.
+   // Pattern: the start of the UI manager tick ("thiscall" with the delta time).
+   const std::vector<System::BytePattern> bsi_ui_tick_pattern = {
+      0x83, 0xEC, 0x10, // "sub esp, 0x10"
+      0x53, // "push ebx"
+      0x8B, 0xD9, // "mov ebx, ecx"
+      0x0F, 0x57, 0xC0, // "xorps xmm0, xmm0"
+      0x55, // "push ebp"
+      0x56, // "push esi"
+      0x57, // "push edi"
+      0x83, 0x7B, 0x18, 0x00, // "cmp dword ptr [ebx+0x18], 0"
+      0xF3, 0x0F, 0x11, 0x44, 0x24, 0x10, // "movss dword ptr [esp+0x10], xmm0"
+      0x75, System::ANY, // "jne"
+      0x8B, 0x0D, System::ANY, System::ANY, System::ANY, System::ANY, // "mov ecx, dword ptr [...]"
+      0x85, 0xC9, // "test ecx, ecx"
+      0x74, System::ANY, // "je"
+      0xE8 }; // "call"
+   constexpr size_t bsi_ui_tick_patch_size = 6; // "sub esp, 0x10", "push ebx", "mov ebx, ecx"
+
+   // Every frame, right before drawing them, the game sets every UI except the HUD (and a few others drawn with it) to fit the screen ("showAll"), overriding their own scripts, which ask for no scaling ("noScale").
+   // These UIs are drawn over gameplay, so they are kept at no scaling, to be drawn at the same limited scale as the HUD (their safe rect is already converted with it).
+   // They are matched by the name of their movie info.
+   // Pattern: the game's function that sets the scale mode of a UI ("thiscall" on its movie player, with the mode), which calls the Scaleform movie's own virtual.
+   const std::vector<System::BytePattern> bsi_set_view_scale_mode_pattern = {
+      0x8B, 0x49, 0x28, // "mov ecx, dword ptr [ecx+0x28]" (UI)
+      0x85, 0xC9, // "test ecx, ecx"
+      0x74, System::ANY, // "je"
+      0x8B, 0x49, 0x34, // "mov ecx, dword ptr [ecx+0x34]" (Scaleform movie)
+      0x0F, 0xB6, 0x44, 0x24, 0x04, // "movzx eax, byte ptr [esp+4]" (scale mode)
+      0x89, 0x44, 0x24, 0x04, // "mov dword ptr [esp+4], eax"
+      0x8B, 0x11, // "mov edx, dword ptr [ecx]"
+      0xFF, 0x62, 0x6C }; // "jmp dword ptr [edx+0x6C]" (set view scale mode)
+   constexpr size_t bsi_set_view_scale_mode_patch_size = 5; // "mov ecx, dword ptr [ecx+0x28]", "test ecx, ecx"
+   const wchar_t* const bsi_no_scale_uis[] = {
+      L"XContainerSearchScreen", // Looting
+      L"GearPickupScreen",
+      L"ModalTrainingTextScreen", // Tutorial popups
+   };
+
+   // Offsets in the game's UI structures
+   constexpr size_t bsi_ui_manager_render_target_offset = 0x118;
+   constexpr size_t bsi_ui_manager_uis_offset = 0x124;
+   constexpr size_t bsi_ui_manager_uis_count_offset = 0x128;
+   constexpr size_t bsi_ui_manager_initialized_offset = 0x340;
+   constexpr size_t bsi_ui_name_offset = 0x0; // The movie info name string
+   constexpr size_t bsi_ui_movie_offset = 0x34;
+   constexpr size_t bsi_safe_rect_owner_ui_offset = 0x28;
+   constexpr size_t bsi_movie_player_ui_offset = 0x28;
+   constexpr uint32_t bsi_view_scale_mode_no_scale = 0;
+
+   std::byte* bsi_update_viewports_address = nullptr;
+   std::byte* bsi_set_safe_rect_address = nullptr;
+   uint8_t bsi_update_viewports_original_bytes[bsi_update_viewports_patch_size] = {};
+   uint8_t bsi_set_safe_rect_original_bytes[bsi_set_safe_rect_patch_size] = {};
+   DWORD bsi_update_viewports_resume = 0;
+   DWORD bsi_set_safe_rect_resume = 0;
+   std::byte* bsi_ui_tick_address = nullptr;
+   uint8_t bsi_ui_tick_original_bytes[bsi_ui_tick_patch_size] = {};
+   DWORD bsi_ui_tick_resume = 0;
+   std::byte* bsi_set_view_scale_mode_address = nullptr;
+   uint8_t bsi_set_view_scale_mode_original_bytes[bsi_set_view_scale_mode_patch_size] = {};
+   DWORD bsi_set_view_scale_mode_resume = 0;
+   void** bsi_ui_manager = nullptr; // The address of the global UI manager pointer
+   bool bsi_update_viewports_hook_installed = false;
+   bool bsi_set_safe_rect_hook_installed = false;
+   bool bsi_ui_tick_hook_installed = false;
+   bool bsi_set_view_scale_mode_hook_installed = false;
+   bool bsi_ui_hooks_attempted = false;
+   int bsi_ui_viewports_render_target_size[2] = {}; // The render target size the viewports were last updated for
+
+   // The last safe rect set for a UI. Both detours run on the game thread.
+   struct BSISafeRect
+   {
+      void* ui = nullptr;
+      void* movie = nullptr;
+      float rect[4] = {}; // Left, top, right and bottom, in pixels
+      int render_target_size[2] = {}; // At the time the safe rect was set, 0 if unknown
+   };
+   std::vector<BSISafeRect> bsi_safe_rects;
+
+   template <typename T>
+   T& GetBSIMember(void* object, size_t offset)
+   {
+      return *reinterpret_cast<T*>(static_cast<std::byte*>(object) + offset);
+   }
+
+   bool GetBSIRenderTargetSize(void* manager, int (&size)[2])
+   {
+      void* render_target = manager ? GetBSIMember<void*>(manager, bsi_ui_manager_render_target_offset) : nullptr;
+      if (!render_target)
+      {
+         return false;
+      }
+      // "GetSizeX()" and "GetSizeY()" virtuals ("thiscall", with a dummy "edx")
+      using GetSizeFn = int(__fastcall*)(void* render_target, void* edx);
+      void** vtable = *static_cast<void***>(render_target);
+      size[0] = reinterpret_cast<GetSizeFn>(vtable[2])(render_target, nullptr);
+      size[1] = reinterpret_cast<GetSizeFn>(vtable[3])(render_target, nullptr);
+      return size[0] > 0 && size[1] > 0;
+   }
+
+   bool IsBSINoScaleUI(void* ui)
+   {
+      const wchar_t* name = GetBSIMember<const wchar_t*>(ui, bsi_ui_name_offset);
+      if (!name)
+      {
+         return false;
+      }
+      const std::wstring_view name_view(name);
+      return std::any_of(std::begin(bsi_no_scale_uis), std::end(bsi_no_scale_uis), [&name_view](const wchar_t* no_scale_ui) { return name_view.find(no_scale_ui) != std::wstring_view::npos; });
+   }
+
+   // Run the instructions replaced by the detours, then continue in the original functions
+   __declspec(naked) void BSIUpdateViewportsOriginal()
+   {
+      __asm
+      {
+         sub esp, 0x84
+         jmp dword ptr [bsi_update_viewports_resume]
+      }
+   }
+
+   __declspec(naked) void BSISetSafeRectOriginal()
+   {
+      __asm
+      {
+         sub esp, 0x44
+         push esi
+         push edi
+         mov edi, ecx
+         jmp dword ptr [bsi_set_safe_rect_resume]
+      }
+   }
+
+   __declspec(naked) void BSIUITickOriginal()
+   {
+      __asm
+      {
+         sub esp, 0x10
+         push ebx
+         mov ebx, ecx
+         jmp dword ptr [bsi_ui_tick_resume]
+      }
+   }
+
+   __declspec(naked) void BSISetViewScaleModeOriginal()
+   {
+      __asm
+      {
+         mov ecx, dword ptr [ecx + 0x28]
+         test ecx, ecx
+         jmp dword ptr [bsi_set_view_scale_mode_resume]
+      }
+   }
+
+   // "fastcall" with a dummy "edx" matches "thiscall"
+   using BSIUpdateViewportsFn = void(__fastcall*)(void* manager, void* edx, int argument);
+   using BSISetSafeRectFn = void(__fastcall*)(void* owner, void* edx, float left, float top, float right, float bottom);
+   using BSIUITickFn = void(__fastcall*)(void* manager, void* edx, float delta_time);
+   using BSISetViewScaleModeFn = void(__fastcall*)(void* movie_player, void* edx, uint32_t scale_mode);
+
+   void __fastcall BSISetViewScaleModeHook(void* movie_player, void* edx, uint32_t scale_mode)
+   {
+      void* ui = GetBSIMember<void*>(movie_player, bsi_movie_player_ui_offset);
+      if (ui && IsBSINoScaleUI(ui))
+      {
+         scale_mode = bsi_view_scale_mode_no_scale;
+      }
+      reinterpret_cast<BSISetViewScaleModeFn>(&BSISetViewScaleModeOriginal)(movie_player, edx, scale_mode);
+   }
+
+   void __fastcall BSISetSafeRectHook(void* owner, void* edx, float left, float top, float right, float bottom)
+   {
+      if (void* ui = GetBSIMember<void*>(owner, bsi_safe_rect_owner_ui_offset))
+      {
+         auto it = std::find_if(bsi_safe_rects.begin(), bsi_safe_rects.end(), [ui](const BSISafeRect& safe_rect) { return safe_rect.ui == ui; });
+         BSISafeRect& safe_rect = it != bsi_safe_rects.end() ? *it : bsi_safe_rects.emplace_back();
+         safe_rect.ui = ui;
+         safe_rect.movie = GetBSIMember<void*>(ui, bsi_ui_movie_offset);
+         safe_rect.rect[0] = left;
+         safe_rect.rect[1] = top;
+         safe_rect.rect[2] = right;
+         safe_rect.rect[3] = bottom;
+         if (!GetBSIRenderTargetSize(*bsi_ui_manager, safe_rect.render_target_size))
+         {
+            safe_rect.render_target_size[0] = 0;
+            safe_rect.render_target_size[1] = 0;
+         }
+      }
+      reinterpret_cast<BSISetSafeRectFn>(&BSISetSafeRectOriginal)(owner, edx, left, top, right, bottom);
+   }
+
+   void __fastcall BSIUpdateViewportsHook(void* manager, void* edx, int argument)
+   {
+      int render_target_size[2] = {};
+      const bool has_render_target = GetBSIRenderTargetSize(manager, render_target_size);
+      if (has_render_target)
+      {
+         *bsi_ui_max_scale = GetBSIUIMaxScale(static_cast<float>(render_target_size[1]));
+      }
+      // The original function doesn't update any viewport otherwise
+      void* global_manager = *bsi_ui_manager;
+      const bool updates_viewports = has_render_target && global_manager && GetBSIMember<int>(global_manager, bsi_ui_manager_initialized_offset) != 0;
+      if (updates_viewports)
+      {
+         bsi_ui_viewports_render_target_size[0] = render_target_size[0];
+         bsi_ui_viewports_render_target_size[1] = render_target_size[1];
+      }
+
+      reinterpret_cast<BSIUpdateViewportsFn>(&BSIUpdateViewportsOriginal)(manager, edx, argument);
+
+      if (!bsi_set_safe_rect_hook_installed || bsi_safe_rects.empty())
+      {
+         return;
+      }
+
+      // Forget the UIs that were closed, as their memory could be re-used
+      void** uis = GetBSIMember<void**>(manager, bsi_ui_manager_uis_offset);
+      const int uis_count = GetBSIMember<int>(manager, bsi_ui_manager_uis_count_offset);
+      void** uis_end = uis + (uis && uis_count > 0 ? uis_count : 0);
+      std::erase_if(bsi_safe_rects, [uis, uis_end](const BSISafeRect& safe_rect) { return std::find(uis, uis_end, safe_rect.ui) == uis_end; });
+
+      if (!updates_viewports)
+      {
+         return;
+      }
+
+      for (const BSISafeRect& safe_rect : bsi_safe_rects)
+      {
+         if (GetBSIMember<void*>(safe_rect.ui, bsi_ui_movie_offset) != safe_rect.movie)
+         {
+            continue;
+         }
+
+         float rect[4] = { safe_rect.rect[0], safe_rect.rect[1], safe_rect.rect[2], safe_rect.rect[3] };
+         // Keep the safe rect at the same place relative to the screen if the game didn't set it again after a resize (e.g. after moving to a display with a different aspect ratio)
+         if (safe_rect.render_target_size[0] > 0 && safe_rect.render_target_size[1] > 0
+            && (safe_rect.render_target_size[0] != render_target_size[0] || safe_rect.render_target_size[1] != render_target_size[1]))
+         {
+            const float x_scale = static_cast<float>(render_target_size[0]) / static_cast<float>(safe_rect.render_target_size[0]);
+            const float y_scale = static_cast<float>(render_target_size[1]) / static_cast<float>(safe_rect.render_target_size[1]);
+            rect[0] *= x_scale;
+            rect[1] *= y_scale;
+            rect[2] *= x_scale;
+            rect[3] *= y_scale;
+         }
+
+         // The function only reads the UI from its object
+         void* owner[bsi_safe_rect_owner_ui_offset / sizeof(void*) + 1] = {};
+         owner[bsi_safe_rect_owner_ui_offset / sizeof(void*)] = safe_rect.ui;
+         reinterpret_cast<BSISetSafeRectFn>(&BSISetSafeRectOriginal)(owner, nullptr, rect[0], rect[1], rect[2], rect[3]);
+      }
+   }
+
+   void __fastcall BSIUITickHook(void* manager, void* edx, float delta_time)
+   {
+      int render_target_size[2] = {};
+      if (manager == *bsi_ui_manager && GetBSIMember<int>(manager, bsi_ui_manager_initialized_offset) != 0 && GetBSIRenderTargetSize(manager, render_target_size))
+      {
+         const float max_scale = GetBSIUIMaxScale(static_cast<float>(render_target_size[1]));
+         if (std::abs(*bsi_ui_max_scale - max_scale) > max_scale * 0.0001f
+            || render_target_size[0] != bsi_ui_viewports_render_target_size[0] || render_target_size[1] != bsi_ui_viewports_render_target_size[1])
+         {
+            BSIUpdateViewportsHook(manager, nullptr, 0); // The same argument the game uses when the render target is set
+         }
+      }
+      reinterpret_cast<BSIUITickFn>(&BSIUITickOriginal)(manager, edx, delta_time);
+   }
+
+   bool WriteBSIJump(std::byte* address, const void* target, size_t size)
+   {
+      // Jump to the detour, and fill the rest of the replaced instructions (nothing branches into them)
+      uint8_t jump[8] = { 0xE9, 0x00, 0x00, 0x00, 0x00, 0x90, 0x90, 0x90 };
+      ASSERT_ONCE(size >= 5 && size <= std::size(jump));
+      const int32_t jump_offset = static_cast<int32_t>(reinterpret_cast<intptr_t>(target) - reinterpret_cast<intptr_t>(address + 5));
+      std::memcpy(&jump[1], &jump_offset, sizeof(jump_offset));
+      return System::PatchMemory(address, jump, size);
+   }
+
+   void PatchBSIUIScale()
+   {
+      if (bsi_ui_hooks_attempted)
+      {
+         return;
+      }
+      bsi_ui_hooks_attempted = true;
+
+      const std::vector<std::byte*> set_view_scale_mode_matches = System::ScanModuleForPattern(bsi_set_view_scale_mode_pattern);
+      if (set_view_scale_mode_matches.size() == 1)
+      {
+         bsi_set_view_scale_mode_address = set_view_scale_mode_matches[0];
+         std::memcpy(bsi_set_view_scale_mode_original_bytes, bsi_set_view_scale_mode_address, bsi_set_view_scale_mode_patch_size);
+         bsi_set_view_scale_mode_resume = reinterpret_cast<DWORD>(bsi_set_view_scale_mode_address + bsi_set_view_scale_mode_patch_size);
+         bsi_set_view_scale_mode_hook_installed = WriteBSIJump(bsi_set_view_scale_mode_address, reinterpret_cast<const void*>(&BSISetViewScaleModeHook), bsi_set_view_scale_mode_patch_size);
+         ASSERT_ONCE(bsi_set_view_scale_mode_hook_installed);
+      }
+      else
+      {
+         reshade::log::message(reshade::log::level::warning, "BioShock Infinite Luma failed to find the UI scale mode function, the looting menu won't follow the UI Scale");
+      }
+
+      const std::vector<std::byte*> update_viewports_matches = System::ScanModuleForPattern(bsi_update_viewports_pattern);
+      const std::vector<std::byte*> set_safe_rect_matches = System::ScanModuleForPattern(bsi_set_safe_rect_pattern);
+      if (update_viewports_matches.size() != 1)
+      {
+         reshade::log::message(reshade::log::level::warning, "BioShock Infinite Luma failed to find the UI viewports update, UI Scale changes might misplace the HUD");
+         return;
+      }
+      bsi_update_viewports_address = update_viewports_matches[0];
+      std::memcpy(&bsi_ui_manager, bsi_update_viewports_address + bsi_ui_manager_address_offset, sizeof(bsi_ui_manager));
+      std::memcpy(bsi_update_viewports_original_bytes, bsi_update_viewports_address, bsi_update_viewports_patch_size);
+      // Set before the jumps are written, as the game could run them immediately
+      bsi_update_viewports_resume = reinterpret_cast<DWORD>(bsi_update_viewports_address + bsi_update_viewports_patch_size);
+
+      // Installed first, as the viewports detour re-applies the safe rects it collects
+      if (set_safe_rect_matches.size() == 1)
+      {
+         bsi_set_safe_rect_address = set_safe_rect_matches[0];
+         std::memcpy(bsi_set_safe_rect_original_bytes, bsi_set_safe_rect_address, bsi_set_safe_rect_patch_size);
+         bsi_set_safe_rect_resume = reinterpret_cast<DWORD>(bsi_set_safe_rect_address + bsi_set_safe_rect_patch_size);
+         bsi_set_safe_rect_hook_installed = WriteBSIJump(bsi_set_safe_rect_address, reinterpret_cast<const void*>(&BSISetSafeRectHook), bsi_set_safe_rect_patch_size);
+         ASSERT_ONCE(bsi_set_safe_rect_hook_installed);
+      }
+      else
+      {
+         reshade::log::message(reshade::log::level::warning, "BioShock Infinite Luma failed to find the UI safe rect function, UI Scale changes might misplace the HUD");
+      }
+
+      bsi_update_viewports_hook_installed = WriteBSIJump(bsi_update_viewports_address, reinterpret_cast<const void*>(&BSIUpdateViewportsHook), bsi_update_viewports_patch_size);
+      ASSERT_ONCE(bsi_update_viewports_hook_installed);
+      if (!bsi_update_viewports_hook_installed)
+      {
+         return;
+      }
+
+      const std::vector<std::byte*> ui_tick_matches = System::ScanModuleForPattern(bsi_ui_tick_pattern);
+      if (ui_tick_matches.size() == 1)
+      {
+         bsi_ui_tick_address = ui_tick_matches[0];
+         std::memcpy(bsi_ui_tick_original_bytes, bsi_ui_tick_address, bsi_ui_tick_patch_size);
+         bsi_ui_tick_resume = reinterpret_cast<DWORD>(bsi_ui_tick_address + bsi_ui_tick_patch_size);
+         bsi_ui_tick_hook_installed = WriteBSIJump(bsi_ui_tick_address, reinterpret_cast<const void*>(&BSIUITickHook), bsi_ui_tick_patch_size);
+         ASSERT_ONCE(bsi_ui_tick_hook_installed);
+      }
+      else
+      {
+         reshade::log::message(reshade::log::level::warning, "BioShock Infinite Luma failed to find the UI tick, UI Scale changes will only apply when the game updates its UI layout");
+      }
+   }
+
+   // The detours jump into this dll, so the original code needs to be restored before it's unloaded
+   void UnpatchBSIUIScale()
+   {
+      if (bsi_set_view_scale_mode_hook_installed)
+      {
+         System::PatchMemory(bsi_set_view_scale_mode_address, bsi_set_view_scale_mode_original_bytes, bsi_set_view_scale_mode_patch_size);
+         bsi_set_view_scale_mode_hook_installed = false;
+      }
+      if (bsi_ui_tick_hook_installed)
+      {
+         System::PatchMemory(bsi_ui_tick_address, bsi_ui_tick_original_bytes, bsi_ui_tick_patch_size);
+         bsi_ui_tick_hook_installed = false;
+      }
+      if (bsi_update_viewports_hook_installed)
+      {
+         System::PatchMemory(bsi_update_viewports_address, bsi_update_viewports_original_bytes, bsi_update_viewports_patch_size);
+         bsi_update_viewports_hook_installed = false;
+      }
+      if (bsi_set_safe_rect_hook_installed)
+      {
+         System::PatchMemory(bsi_set_safe_rect_address, bsi_set_safe_rect_original_bytes, bsi_set_safe_rect_patch_size);
+         bsi_set_safe_rect_hook_installed = false;
+      }
+   }
+
+   // Called on present
+   void UpdateBSIUIScale(float height)
+   {
+      if (!bsi_ui_max_scale_search_attempted)
+      {
+         bsi_ui_max_scale_search_attempted = true;
+         const std::vector<std::byte*> matches = System::ScanModuleForPattern(bsi_ui_max_scale_pattern);
+         if (matches.size() == 1)
+         {
+            std::memcpy(&bsi_ui_max_scale, matches[0] + bsi_ui_max_scale_address_offset, sizeof(bsi_ui_max_scale));
+            PatchBSIUIScale();
+         }
+         else
+         {
+            reshade::log::message(reshade::log::level::warning, "BioShock Infinite Luma failed to find the UI scale limit, the UI won't scale with the resolution");
+         }
+      }
+      if (!bsi_ui_max_scale || !(height > 0.f))
+      {
+         return;
+      }
+
+      // With the viewports detour, the limit is only set here once, for the UIs that start before the viewports are next updated
+      if (bsi_update_viewports_hook_installed && bsi_ui_max_scale_initialized)
+      {
+         return;
+      }
+      bsi_ui_max_scale_initialized = true;
+      *bsi_ui_max_scale = GetBSIUIMaxScale(height);
+   }
+}
+
+// XeGTAO's intermediate textures, kept across frames
+struct XeGTAOPassData
+{
+   std::array<ComPtr<ID3D11UnorderedAccessView>, XE_GTAO_DEPTH_MIP_LEVELS> prefilter_depths_uavs;
+   ComPtr<ID3D11ShaderResourceView> prefilter_depths_srv;
+   ComPtr<ID3D11UnorderedAccessView> main_pass_uav;
+   ComPtr<ID3D11ShaderResourceView> main_pass_srv;
+   ComPtr<ID3D11UnorderedAccessView> denoise_pass1_uav;
+   ComPtr<ID3D11ShaderResourceView> denoise_pass1_srv;
+   UINT width = 0;
+   UINT height = 0;
+};
+
+// (Re)creates the textures if their size changed. Returns false if they couldn't be created.
+bool UpdateXeGTAOResources(ID3D11Device* device, XeGTAOPassData& data, UINT width, UINT height)
+{
+   if (data.width == width && data.height == height)
+      return true;
+
+   XeGTAOPassData next;
+   D3D11_TEXTURE2D_DESC tex_desc = {};
+   tex_desc.Width = width;
+   tex_desc.Height = height;
+   tex_desc.MipLevels = XE_GTAO_DEPTH_MIP_LEVELS;
+   tex_desc.ArraySize = 1;
+   tex_desc.Format = DXGI_FORMAT_R32_FLOAT;
+   tex_desc.SampleDesc.Count = 1;
+   tex_desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+
+   // Prefiltered depth mips
+   ComPtr<ID3D11Texture2D> tex;
+   if (FAILED(device->CreateTexture2D(&tex_desc, nullptr, tex.put())) || FAILED(device->CreateShaderResourceView(tex.get(), nullptr, next.prefilter_depths_srv.put())))
+      return false;
+   D3D11_UNORDERED_ACCESS_VIEW_DESC uav_desc = {};
+   uav_desc.Format = tex_desc.Format;
+   uav_desc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+   for (size_t i = 0; i < next.prefilter_depths_uavs.size(); ++i)
+   {
+      uav_desc.Texture2D.MipSlice = UINT(i);
+      if (FAILED(device->CreateUnorderedAccessView(tex.get(), &uav_desc, next.prefilter_depths_uavs[i].put())))
+         return false;
+   }
+
+   // AO term and edges, of the main pass and of the first denoise pass (the second one writes into the game's AO texture)
+   tex_desc.Format = DXGI_FORMAT_R8G8_UNORM;
+   tex_desc.MipLevels = 1;
+   if (FAILED(device->CreateTexture2D(&tex_desc, nullptr, tex.put())) ||
+       FAILED(device->CreateUnorderedAccessView(tex.get(), nullptr, next.main_pass_uav.put())) ||
+       FAILED(device->CreateShaderResourceView(tex.get(), nullptr, next.main_pass_srv.put())))
+      return false;
+   if (FAILED(device->CreateTexture2D(&tex_desc, nullptr, tex.put())) ||
+       FAILED(device->CreateUnorderedAccessView(tex.get(), nullptr, next.denoise_pass1_uav.put())) ||
+       FAILED(device->CreateShaderResourceView(tex.get(), nullptr, next.denoise_pass1_srv.put())))
+      return false;
+
+   next.width = width;
+   next.height = height;
+   data = std::move(next);
+   return true;
 }
 
 struct GameDeviceDataBioshockSeries final : public GameDeviceData
 {
+   bool set_luma_settings_cbuffer = false; // This frame
    bool drew_tonemap = false;
    bool drew_fxaa = false;
    bool drew_fxaa_prev = false;
@@ -277,6 +798,13 @@ struct GameDeviceDataBioshockSeries final : public GameDeviceData
    bool copied_fog_background = false;
    com_ptr<ID3D11Texture2D> scene_texture;
    com_ptr<ID3D11ShaderResourceView> scene_texture_srv;
+
+   XeGTAOPassData xegtao;
+   ComPtr<ID3D11Buffer> xegtao_view_projection;
+   bool copied_xegtao_view_projection = false;
+   bool drew_xegtao = false;
+   bool xegtao_lacked_view_projection = false; // This frame
+   bool xegtao_view_projection_missing = false; // In the last frame that drew the tonemapper
 
    SMAAOutputPassData smaa;
    bool drew_smaa = false;
@@ -302,14 +830,13 @@ public:
          {"ENABLE_IMPROVED_BLOOM", '1', true, false, "BS2: Reduces pixelation when downsampling bloom.", 1},
          {"ENABLE_HDR_BOOST", '1', true, false, "Enable a faint HDR boosting effect", 1},
          {"FIX_BLOOM_BLUR", '1', true, false, "BS1/BS2: Reduces bloom in shadows and midtones while compensating through brightness to retain shadow visibility.", 1},
-         {"ENABLE_LUT_EXTRAPOLATION", '1', true, false, "Use Luma's signature technique for expanding Color Grading LUTs from SDR to HDR", 1},
          {"ENABLE_COLOR_GRADING", '1', true, false, "Allows disabling the color grading LUT (some other color filters might still get applied)", 1},
          {"DISABLE_BLACK_BARS", '0', true, false,
          "Disable broken black bars in UltraWide in BioShock 2, given that they only cover an horizontal part of the screen, leaving the vertical view visible.\nThis will remove them from 16:9 too.\nIt will also remove some other black UI elements, but it may not be a significant issue", 1},
          {"LUT_SAMPLING_ERROR_EMULATION_MODE", '1', true, false,
          "BioShock 2 Remastered had a bug in the color grading shader that accidentally boosted contrast and clipped both shadow and highlight."
          "\nLuma fixes that, however without the bug shadows are fairly raised, so this attempts to emulate the error without clipping detail."
-         "\nMode 2 and 3 are alternative looks, use them if you prefer.", 3},
+         "\nThe emulation matches the original contrast in gamma space, softening it near black.", 1},
          {"DEFAULT_GAMMA_RAMP_EMULATION_MODE", '0', true, false,
          "BioShock 2 Remastered uses a deprecated Windows XP API (the display gamma ramp) to change the display brightness, and its default gamma is not neutral but a power of 1.2, which made everything brighter."
          "\nCurrent versions of Windows 11 ignore the gamma ramp (in SDR too), so the game now looks darker than it originally did. The 2026 Legacy Patch didn't replace that default brightening either."
@@ -336,11 +863,11 @@ public:
 
       shader_defines_data.append_range(game_shader_defines_data);
 
-      // Other games don't need this. BS2 uses "SetDeviceGammaRamp" and defaults to 1.2 (current Windows 11 ignores it). BS1 uses "IDXGIOutput::SetGammaControl" but defaults to a neutral value. BSI doesn't seem to use either.
+      // Other games don't need these. BS2 uses "SetDeviceGammaRamp" and defaults to 1.2 (current Windows 11 ignores it). BS1 uses "IDXGIOutput::SetGammaControl" but defaults to a neutral value. BSI doesn't seem to use either.
       if (bioshock_game != BioShockGame::BioShock_2_Remastered)
       {
-         GetShaderDefineData(char_ptr_crc32("LUT_SAMPLING_ERROR_EMULATION_MODE")).SetDefaultValue('0');
          GetShaderDefineData(char_ptr_crc32("LUT_SAMPLING_ERROR_EMULATION_MODE")).SetValueFixed(true);
+         GetShaderDefineData(char_ptr_crc32("DEFAULT_GAMMA_RAMP_EMULATION_MODE")).SetValueFixed(true);
       }
       GetShaderDefineData(POST_PROCESS_SPACE_TYPE_HASH).SetDefaultValue('0');
       GetShaderDefineData(VANILLA_ENCODING_TYPE_HASH).SetDefaultValue('1');
@@ -383,8 +910,9 @@ public:
       {
          g_bloom_nmips = 6;
          g_bloom_sigmas.resize(g_bloom_nmips);
+         // Luma: Keep mip 0 narrow so small highlights survive the threshold. Start the glow at mip 1 (sigma 6 at 1440p).
          g_bloom_sigmas[0] = 1.5f;
-         g_bloom_sigmas[1] = 2.0f;
+         g_bloom_sigmas[1] = 3.0f;
          g_bloom_sigmas[2] = 2.0f;
          g_bloom_sigmas[3] = 2.0f;
          g_bloom_sigmas[4] = 1.0f;
@@ -503,7 +1031,9 @@ public:
       reshade::api::effect_runtime* runtime = nullptr;
       reshade::get_config_value(runtime, NAME, "FogCorrectionIntensity", cb_luma_global_settings.GameSettings.FogCorrectionIntensity);
       reshade::get_config_value(runtime, NAME, "FogIntensity", cb_luma_global_settings.GameSettings.FogIntensity);
-      reshade::get_config_value(runtime, NAME, "SMAAEnable", cb_luma_global_settings.GameSettings.SMAAEnabled);
+      bool smaa_enabled;
+      if (reshade::get_config_value(runtime, NAME, "SMAAEnable", smaa_enabled))
+         cb_luma_global_settings.GameSettings.SMAAEnabled = smaa_enabled;
       reshade::get_config_value(runtime, NAME, "BloomIntensity", cb_luma_global_settings.GameSettings.BloomIntensity);
       reshade::get_config_value(runtime, NAME, "BloomRadius", cb_luma_global_settings.GameSettings.BloomRadius);
       reshade::get_config_value(runtime, NAME, "LumaBloomEnable", g_luma_bloom_enable);
@@ -512,6 +1042,7 @@ public:
       {
          reshade::get_config_value(runtime, NAME, "XeGTAOEnable", g_xegtao_enable);
          reshade::get_config_value(runtime, NAME, "LensFlareEnable", g_lens_flare_enable);
+         reshade::get_config_value(runtime, NAME, "UIScale", bsi_ui_scale);
       }
 
       // "device_data.cb_luma_global_settings_dirty" should already be true at this point
@@ -535,35 +1066,13 @@ public:
          ImGui::SetTooltip("You can decrease or increase fog to your liking.");
       DrawResetButton(cb_luma_global_settings.GameSettings.FogIntensity, default_luma_global_game_settings.FogIntensity, "FogIntensity", runtime);
 
-      if (bioshock_game == BioShockGame::BioShock_Infinite)
-      {
-         if (ImGui::Checkbox("XeGTAO", &g_xegtao_enable))
-           reshade::set_config_value(runtime, NAME, "XeGTAOEnable", g_xegtao_enable);
-
-         if (ImGui::Checkbox("Lens Flare", &g_lens_flare_enable))
-           reshade::set_config_value(runtime, NAME, "LensFlareEnable", g_lens_flare_enable);
-      }
-
-      if (ImGui::Checkbox("SMAA", &cb_luma_global_settings.GameSettings.SMAAEnabled))
+      if (ImGui::CheckboxFlags("SMAA", &cb_luma_global_settings.GameSettings.SMAAEnabled, 1u))
          reshade::set_config_value(runtime, NAME, "SMAAEnable", cb_luma_global_settings.GameSettings.SMAAEnabled);
+      DrawResetButton(cb_luma_global_settings.GameSettings.SMAAEnabled, default_luma_global_game_settings.SMAAEnabled, "SMAAEnable", runtime);
 
       if (ImGui::Checkbox("Luma Bloom", &g_luma_bloom_enable))
          reshade::set_config_value(runtime, NAME, "LumaBloomEnable", g_luma_bloom_enable);
-
-#if DEVELOPMENT
-      if (g_luma_bloom_enable && ImGui::TreeNode("Bloom kernel tuning"))
-      {
-         if (ImGui::SliderInt("Luma Bloom mips at 1440p", &g_bloom_nmips, 1, 10, "%d", ImGuiSliderFlags_AlwaysClamp))
-            g_bloom_sigmas.resize(g_bloom_nmips, g_bloom_sigmas.back());
-
-         for (int i = 0; i < g_bloom_nmips; ++i)
-         {
-            const std::string name = "Blur sigma, mip " + std::to_string(i);
-            ImGui::SliderFloat(name.c_str(), &g_bloom_sigmas[i], 0.0f, 15.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
-         }
-         ImGui::TreePop();
-      }
-#endif
+      DrawResetButton(g_luma_bloom_enable, false, "LumaBloomEnable", runtime);
 
       if (ImGui::SliderFloat("Bloom Intensity", &cb_luma_global_settings.GameSettings.BloomIntensity, 0.f, 2.f))
          reshade::set_config_value(runtime, NAME, "BloomIntensity", cb_luma_global_settings.GameSettings.BloomIntensity);
@@ -576,6 +1085,38 @@ public:
          if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
             ImGui::SetTooltip("The bloom radius is arguably too wide for modern resolutions, customize it to your liking. 1 is the Vanilla value.");
          DrawResetButton(cb_luma_global_settings.GameSettings.BloomRadius, default_luma_global_game_settings.BloomRadius, "BloomRadius", runtime);
+      }
+
+      if (bioshock_game == BioShockGame::BioShock_Infinite)
+      {
+         if (ImGui::Checkbox("XeGTAO", &g_xegtao_enable))
+           reshade::set_config_value(runtime, NAME, "XeGTAOEnable", g_xegtao_enable);
+         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("Requires the game's Ambient Occlusion enabled.");
+         if (g_xegtao_enable && GetGameDeviceData(device_data).xegtao_view_projection_missing)
+         {
+            ImGui::SameLine();
+            ImGui::PushID("XeGTAO View Projection Warning");
+            ImGui::BeginDisabled();
+            ImGui::SmallButton(ICON_FK_WARNING);
+            ImGui::EndDisabled();
+            ImGui::PopID();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+               ImGui::SetTooltip("XeGTAO couldn't find the camera projection this frame, so it estimated the field of view from the game's AO parameters.\nAO might be slightly off, especially towards the screen edges.");
+         }
+         DrawResetButton(g_xegtao_enable, false, "XeGTAOEnable", runtime);
+
+         if (ImGui::Checkbox("Lens Flare", &g_lens_flare_enable))
+           reshade::set_config_value(runtime, NAME, "LensFlareEnable", g_lens_flare_enable);
+         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("Allows disabling the game's lens flare effect.");
+         DrawResetButton(g_lens_flare_enable, true, "LensFlareEnable", runtime);
+
+         if (ImGui::SliderFloat("UI Scale", &bsi_ui_scale, 0.5f, 1.5f, "%.2f", ImGuiSliderFlags_AlwaysClamp))
+            reshade::set_config_value(runtime, NAME, "UIScale", bsi_ui_scale);
+         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("The game's HUD and subtitles were drawn at a fixed pixel size, so they got smaller on screen as the resolution went up.\nLuma scales them with the vertical resolution instead, so they keep the same size on screen at any resolution.\nThe looting menu, which the game scaled to fit the screen, follows the same scale.\n1 is the size they had at 1080p, 1.5 the one they had at 720p (the same proportion as the other menus).");
+         DrawResetButton(bsi_ui_scale, 1.f, "UIScale", runtime);
       }
 
 #if 0 // TODO
@@ -620,6 +1161,19 @@ public:
    void DrawImGuiDevSettings(DeviceData& device_data) override
    {
       if (ImGui::Checkbox("Fix Bloom Samplers", &fix_bloom_samplers));
+
+      if (g_luma_bloom_enable && ImGui::TreeNode("Bloom kernel tuning"))
+      {
+         if (ImGui::SliderInt("Luma Bloom mips at 1440p", &g_bloom_nmips, 1, 10, "%d", ImGuiSliderFlags_AlwaysClamp))
+            g_bloom_sigmas.resize(g_bloom_nmips, g_bloom_sigmas.back());
+
+         for (int i = 0; i < g_bloom_nmips; ++i)
+         {
+            const std::string name = "Blur sigma, mip " + std::to_string(i);
+            ImGui::SliderFloat(name.c_str(), &g_bloom_sigmas[i], 0.0f, 15.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+         }
+         ImGui::TreePop();
+      }
    }
 #endif
 
@@ -715,6 +1269,14 @@ public:
    {
       auto& game_device_data = GetGameDeviceData(device_data);
 
+      // Shaders patched in place (e.g. fog) read the Luma settings, but only custom passes set them, so set them on the first draw of each frame.
+      // The game doesn't use their slot, so they stay bound for the following draws.
+      if (!game_device_data.set_luma_settings_cbuffer && cmd_list_data.is_primary)
+      {
+         SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, reshade::api::shader_stage::pixel, LumaConstantBufferType::LumaSettings);
+         game_device_data.set_luma_settings_cbuffer = true;
+      }
+
       if (cb_luma_global_settings.GameSettings.SMAAEnabled && original_shader_hashes.Contains(pixel_shader_hashes_depth_input))
          native_device_context->PSGetShaderResources(0, 1, game_device_data.srv_depth.put());
 
@@ -733,133 +1295,153 @@ public:
          }
       }
 
+      // The occlusion queries use the scene's view-projection matrix. UE3 overwrites VS b1 before AO runs.
+      if (g_xegtao_enable && !game_device_data.copied_xegtao_view_projection && original_shader_hashes.Contains(vertex_shader_hashes_BSI_occlusion_query))
+      {
+         ComPtr<ID3D11Buffer> view_projection;
+         native_device_context->VSGetConstantBuffers(1, 1, view_projection.put());
+         if (view_projection)
+         {
+            auto& copy = game_device_data.xegtao_view_projection;
+            D3D11_BUFFER_DESC desc = {}, copy_desc = {};
+            view_projection->GetDesc(&desc);
+            if (copy)
+               copy->GetDesc(&copy_desc);
+            if (desc.ByteWidth != copy_desc.ByteWidth)
+            {
+               copy_desc = {};
+               copy_desc.ByteWidth = desc.ByteWidth;
+               copy_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+               native_device->CreateBuffer(&copy_desc, nullptr, copy.put());
+            }
+            if (copy)
+            {
+               native_device_context->CopyResource(copy.get(), view_projection.get());
+               game_device_data.copied_xegtao_view_projection = true;
+            }
+         }
+      }
+
       if (original_shader_hashes.Contains(compute_shader_hashes_AO_main_pass))
       {
          if (g_xegtao_enable)
          {
-            // Original binds:
-            // t0 - depth - r32f
-            // t1 - normal - rgba8unorm
-            // u0 - out - rgba8unorm
-            // s0 - point wrap
-
-            // Backup the Out UAV and the Normal SRV since we will overide them,
-            // before we will need them. 
-            ComPtr<ID3D11UnorderedAccessView> uav_original;
-            native_device_context->CSGetUnorderedAccessViews(0, 1, uav_original.put());
-            ComPtr<ID3D11ShaderResourceView> srv_normal;
-            native_device_context->CSGetShaderResources(1, 1, srv_normal.put());
-
-            // XeGTAOPrefilterDepths16x16 pass
-            //
-
-            D3D11_TEXTURE2D_DESC tex_desc = {};
-            tex_desc.Width = device_data.output_resolution.x;
-            tex_desc.Height = device_data.output_resolution.y;
-            tex_desc.MipLevels = XE_GTAO_DEPTH_MIP_LEVELS;
-            tex_desc.ArraySize = 1;
-            tex_desc.Format = DXGI_FORMAT_R32_FLOAT;
-            tex_desc.SampleDesc.Count = 1;
-            tex_desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
-
-            // Create prefilter depths views.
-            ComPtr<ID3D11Texture2D> tex;
-            ensure(native_device->CreateTexture2D(&tex_desc, nullptr, tex.put()), >= 0);
-            std::array<ID3D11UnorderedAccessView*, XE_GTAO_DEPTH_MIP_LEVELS> uav_prefilter_depths;
-            D3D11_UNORDERED_ACCESS_VIEW_DESC uav_desc = {};
-            uav_desc.Format = tex_desc.Format;
-            uav_desc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
-            for (int i = 0; i < uav_prefilter_depths.size(); ++i)
+            const auto get_compute_shader = [&](uint32_t hash) -> ID3D11ComputeShader*
             {
-               uav_desc.Texture2D.MipSlice = i;
-               ensure(native_device->CreateUnorderedAccessView(tex.get(), &uav_desc, &uav_prefilter_depths[i]), >= 0);
-            }
-            ComPtr<ID3D11ShaderResourceView> srv_prefilter_depths;
-            ensure(native_device->CreateShaderResourceView(tex.get(), nullptr, srv_prefilter_depths.put()), >= 0);
-
-            // Bindings.
-            native_device_context->CSSetUnorderedAccessViews(0, uav_prefilter_depths.size(), uav_prefilter_depths.data(), nullptr);
-            native_device_context->CSSetShader(device_data.native_compute_shaders.at(CompileTimeStringHash("BSI XeGTAO Prefilter Depths CS")).get(), nullptr, 0);
-
-            native_device_context->Dispatch((tex_desc.Width + 16 - 1) / 16, (tex_desc.Height + 16 - 1) / 16, 1);
-
-            // Unbind UAVs and release uav_prefilter_depths.
-            static constexpr std::array<ID3D11UnorderedAccessView*, uav_prefilter_depths.size()> uav_nulls_prefilter_depths_pass = {};
-            native_device_context->CSSetUnorderedAccessViews(0, uav_nulls_prefilter_depths_pass.size(), uav_nulls_prefilter_depths_pass.data(), nullptr);
-            for (int i = 0; i < uav_prefilter_depths.size(); ++i)
+               const auto it = device_data.native_compute_shaders.find(hash);
+               return it != device_data.native_compute_shaders.end() ? it->second.get() : nullptr;
+            };
+            ID3D11ComputeShader* const cs_prefilter_depths = get_compute_shader(CompileTimeStringHash("BSI XeGTAO Prefilter Depths CS"));
+            ID3D11ComputeShader* const cs_main_pass = get_compute_shader(CompileTimeStringHash("BSI XeGTAO Main Pass CS"));
+            ID3D11ComputeShader* const cs_denoise_pass1 = get_compute_shader(CompileTimeStringHash("BSI XeGTAO Denoise Pass 1 CS"));
+            ID3D11ComputeShader* const cs_denoise_pass2 = get_compute_shader(CompileTimeStringHash("BSI XeGTAO Denoise Pass 2 CS"));
+            const UINT width = UINT(device_data.output_resolution.x);
+            const UINT height = UINT(device_data.output_resolution.y);
+            auto& xegtao = game_device_data.xegtao;
+            // The shaders compile asynchronously: until they are ready (or if the textures can't be created), the vanilla AO runs, its denoise passes included
+            if (cs_prefilter_depths && cs_main_pass && cs_denoise_pass1 && cs_denoise_pass2 && device_data.sampler_state_point && UpdateXeGTAOResources(native_device, xegtao, width, height))
             {
-               uav_prefilter_depths[i]->Release();
+               // Original binds:
+               // t0 - depth - r32f
+               // t1 - normal - rgba8unorm
+               // u0 - out - rgba8unorm
+               // s0 - point wrap
+
+               // Backup the Out UAV and the Normal SRV since we will override them,
+               // before we will need them.
+               ComPtr<ID3D11UnorderedAccessView> uav_original;
+               native_device_context->CSGetUnorderedAccessViews(0, 1, uav_original.put());
+               ComPtr<ID3D11ShaderResourceView> srv_normal;
+               native_device_context->CSGetShaderResources(1, 1, srv_normal.put());
+
+               // Luma: Clamp the depth taps at screen edges without interpolating across depth discontinuities.
+               ComPtr<ID3D11SamplerState> original_sampler;
+               native_device_context->CSGetSamplers(0, 1, original_sampler.put());
+               ID3D11SamplerState* const point_clamp = device_data.sampler_state_point.get();
+               native_device_context->CSSetSamplers(0, 1, &point_clamp);
+
+               // XeGTAOPrefilterDepths16x16 pass
+               //
+
+               std::array<ID3D11UnorderedAccessView*, XE_GTAO_DEPTH_MIP_LEVELS> uav_prefilter_depths;
+               for (size_t i = 0; i < uav_prefilter_depths.size(); ++i)
+               {
+                  uav_prefilter_depths[i] = xegtao.prefilter_depths_uavs[i].get();
+               }
+               native_device_context->CSSetUnorderedAccessViews(0, uav_prefilter_depths.size(), uav_prefilter_depths.data(), nullptr);
+               native_device_context->CSSetShader(cs_prefilter_depths, nullptr, 0);
+
+               native_device_context->Dispatch((width + 16 - 1) / 16, (height + 16 - 1) / 16, 1);
+
+               // Unbind the depth mips, as the next pass reads them.
+               static constexpr std::array<ID3D11UnorderedAccessView*, XE_GTAO_DEPTH_MIP_LEVELS> uav_nulls_prefilter_depths_pass = {};
+               native_device_context->CSSetUnorderedAccessViews(0, uav_nulls_prefilter_depths_pass.size(), uav_nulls_prefilter_depths_pass.data(), nullptr);
+
+               //
+
+               // XeGTAOMainPass pass
+               //
+
+               // Bindings.
+               ID3D11UnorderedAccessView* const uav_main_pass = xegtao.main_pass_uav.get();
+               native_device_context->CSSetUnorderedAccessViews(0, 1, &uav_main_pass, nullptr);
+               native_device_context->CSSetShader(cs_main_pass, nullptr, 0);
+               ComPtr<ID3D11Buffer> original_cb1;
+               native_device_context->CSGetConstantBuffers(1, 1, original_cb1.put());
+               ID3D11Buffer* const view_projection = game_device_data.copied_xegtao_view_projection ? game_device_data.xegtao_view_projection.get() : nullptr;
+               native_device_context->CSSetConstantBuffers(1, 1, &view_projection);
+               const std::array srvs_main_pass = { xegtao.prefilter_depths_srv.get(), srv_normal.get() };
+               native_device_context->CSSetShaderResources(0, srvs_main_pass.size(), srvs_main_pass.data());
+
+               native_device_context->Dispatch((width + XE_GTAO_NUMTHREADS_X - 1) / XE_GTAO_NUMTHREADS_X, (height + XE_GTAO_NUMTHREADS_Y - 1) / XE_GTAO_NUMTHREADS_Y, 1);
+
+               //
+
+               // Doing 2 XeGTAODenoisePass passes correspond to "Denoising level: Medium" from the XeGTAO demo.
+
+               // XeGTAODenoisePass1 pass
+               //
+
+               // Bindings.
+               ID3D11UnorderedAccessView* const uav_denoise_pass1 = xegtao.denoise_pass1_uav.get();
+               native_device_context->CSSetUnorderedAccessViews(0, 1, &uav_denoise_pass1, nullptr);
+               native_device_context->CSSetShader(cs_denoise_pass1, nullptr, 0);
+               ID3D11ShaderResourceView* const srv_main_pass = xegtao.main_pass_srv.get();
+               native_device_context->CSSetShaderResources(0, 1, &srv_main_pass);
+
+               native_device_context->Dispatch((width + (XE_GTAO_NUMTHREADS_X * 2) - 1) / (XE_GTAO_NUMTHREADS_X * 2), (height + XE_GTAO_NUMTHREADS_Y - 1) / XE_GTAO_NUMTHREADS_Y, 1);
+
+               //
+
+               // XeGTAODenoisePass2 pass
+               //
+
+               // Bindings.
+               native_device_context->CSSetUnorderedAccessViews(0, 1, &uav_original, nullptr);
+               native_device_context->CSSetShader(cs_denoise_pass2, nullptr, 0);
+               ID3D11ShaderResourceView* const srv_denoise_pass1 = xegtao.denoise_pass1_srv.get();
+               native_device_context->CSSetShaderResources(0, 1, &srv_denoise_pass1);
+
+               native_device_context->Dispatch((width + (XE_GTAO_NUMTHREADS_X * 2) - 1) / (XE_GTAO_NUMTHREADS_X * 2), (height + XE_GTAO_NUMTHREADS_Y - 1) / XE_GTAO_NUMTHREADS_Y, 1);
+
+               //
+
+               native_device_context->CSSetConstantBuffers(1, 1, &original_cb1);
+               native_device_context->CSSetSamplers(0, 1, &original_sampler);
+
+               Trace::Marker(native_device_context, "GTAO");
+
+               game_device_data.drew_xegtao = true;
+               game_device_data.xegtao_lacked_view_projection |= !game_device_data.copied_xegtao_view_projection;
+               return DrawOrDispatchOverrideType::Replaced;
             }
-
-            //
-
-            // XeGTAOMainPass pass
-            //
-
-            // Create AO term and Edges views.
-            tex_desc.Format = DXGI_FORMAT_R8G8_UNORM;
-            tex_desc.MipLevels = 1;
-            ensure(native_device->CreateTexture2D(&tex_desc, nullptr, tex.put()), >= 0);
-            ComPtr<ID3D11UnorderedAccessView> uav_main_pass;
-            ensure(native_device->CreateUnorderedAccessView(tex.get(), nullptr, uav_main_pass.put()), >= 0);
-            ComPtr<ID3D11ShaderResourceView> srv_main_pass;
-            ensure(native_device->CreateShaderResourceView(tex.get(), nullptr, srv_main_pass.put()), >= 0);
-
-            // Bindings.
-            native_device_context->CSSetUnorderedAccessViews(0, 1, &uav_main_pass, nullptr);
-            native_device_context->CSSetShader(device_data.native_compute_shaders.at(CompileTimeStringHash("BSI XeGTAO Main Pass CS")).get(), nullptr, 0);
-            const std::array srvs_main_pass = { srv_prefilter_depths.get(), srv_normal.get() };
-            native_device_context->CSSetShaderResources(0, srvs_main_pass.size(), srvs_main_pass.data());
-
-            native_device_context->Dispatch((tex_desc.Width + XE_GTAO_NUMTHREADS_X - 1) / XE_GTAO_NUMTHREADS_X, (tex_desc.Height + XE_GTAO_NUMTHREADS_Y - 1) / XE_GTAO_NUMTHREADS_Y, 1);
-
-            //
-
-            // Doing 2 XeGTAODenoisePass passes correspond to "Denoising level: Medium" from the XeGTAO demo.
-
-            // XeGTAODenoisePass1 pass
-            //
-
-            // Create AO term and Edges views.
-            ensure(native_device->CreateTexture2D(&tex_desc, nullptr, tex.put()), >= 0);
-            ComPtr<ID3D11UnorderedAccessView> uav_denoise_pass1;
-            ensure(native_device->CreateUnorderedAccessView(tex.get(), nullptr, uav_denoise_pass1.put()), >= 0);
-            ComPtr<ID3D11ShaderResourceView> srv_denoise_pass1;
-            ensure(native_device->CreateShaderResourceView(tex.get(), nullptr, srv_denoise_pass1.put()), >= 0);
-
-            // Bindings.
-            native_device_context->CSSetUnorderedAccessViews(0, 1, &uav_denoise_pass1, nullptr);
-            native_device_context->CSSetShader(device_data.native_compute_shaders.at(CompileTimeStringHash("BSI XeGTAO Denoise Pass 1 CS")).get(), nullptr, 0);
-            native_device_context->CSSetShaderResources(0, 1, &srv_main_pass);
-
-            native_device_context->Dispatch((tex_desc.Width + (XE_GTAO_NUMTHREADS_X * 2) - 1) / (XE_GTAO_NUMTHREADS_X * 2), (tex_desc.Height + XE_GTAO_NUMTHREADS_Y - 1) / XE_GTAO_NUMTHREADS_Y,1);
-
-            //
-
-            // XeGTAODenoisePass2 pass
-            //
-
-            // Bindings.
-            native_device_context->CSSetUnorderedAccessViews(0, 1, &uav_original, nullptr);
-            native_device_context->CSSetShader(device_data.native_compute_shaders.at(CompileTimeStringHash("BSI XeGTAO Denoise Pass 2 CS")).get(), nullptr, 0);
-            native_device_context->CSSetShaderResources(0, 1, &srv_denoise_pass1);
-
-            native_device_context->Dispatch((tex_desc.Width + (XE_GTAO_NUMTHREADS_X * 2) - 1) / (XE_GTAO_NUMTHREADS_X * 2), (tex_desc.Height + XE_GTAO_NUMTHREADS_Y - 1) / XE_GTAO_NUMTHREADS_Y, 1);
-
-            //
-
-            return DrawOrDispatchOverrideType::Replaced;
          }
 
          return DrawOrDispatchOverrideType::None;
       }
 
-      if (g_xegtao_enable && original_shader_hashes.Contains(compute_shader_hashes_AO_denoise_pass1))
-      {
-         return DrawOrDispatchOverrideType::Skip;
-      }
-
-      if (g_xegtao_enable && original_shader_hashes.Contains(compute_shader_hashes_AO_denoise_pass2))
+      // The vanilla denoise passes are replaced by XeGTAO's, unless the vanilla AO ran
+      if (game_device_data.drew_xegtao && (original_shader_hashes.Contains(compute_shader_hashes_AO_denoise_pass1) || original_shader_hashes.Contains(compute_shader_hashes_AO_denoise_pass2)))
       {
          return DrawOrDispatchOverrideType::Skip;
       }
@@ -890,25 +1472,10 @@ public:
                return use_original_fog();
          }
 
-         const bool is_infinite = bioshock_game == BioShockGame::BioShock_Infinite;
-         if (is_infinite)
-         {
-            // Infinite blends premultiplied fog with the scene attenuated by transmission and ambient shadow.
-            com_ptr<ID3D11BlendState> blend;
-            native_device_context->OMGetBlendState(&blend, nullptr, nullptr);
-            if (!blend)
-               return use_original_fog();
-            D3D11_BLEND_DESC desc;
-            blend->GetDesc(&desc);
-            const auto& rt = desc.RenderTarget[0];
-            if (!rt.BlendEnable || rt.BlendOp != D3D11_BLEND_OP_ADD || rt.SrcBlend != D3D11_BLEND_ONE || rt.DestBlend != D3D11_BLEND_SRC_ALPHA) // TODO: likely useless?
-               return use_original_fog();
-
-            // No need to copy the scene background if we won't be correcting it
-            if (cb_luma_global_settings.GameSettings.FogCorrectionIntensity == 0.f || cb_luma_global_settings.GameSettings.FogIntensity == 0.f || !GetShaderDefineCompiledNumericalValue(char_ptr_crc32("ENABLE_LUMA")))
-               return DrawOrDispatchOverrideType::None;
-         }
-         else if (cb_luma_global_settings.GameSettings.FogCorrectionIntensity == 0.f)
+         // No need to copy the scene background if we won't be correcting it
+         if (cb_luma_global_settings.GameSettings.FogCorrectionIntensity == 0.f ||
+             cb_luma_global_settings.GameSettings.FogIntensity == 0.f ||
+             !GetShaderDefineCompiledNumericalValue(char_ptr_crc32("ENABLE_LUMA")))
             return DrawOrDispatchOverrideType::None;
 
          com_ptr<ID3D11RenderTargetView> rtv;
@@ -935,6 +1502,7 @@ public:
          Trace::Marker(native_device_context, "Copy Fog Background", game_device_data.scene_texture.get());
 
          // Infinite already uses t1 for scene depth.
+         const bool is_infinite = bioshock_game == BioShockGame::BioShock_Infinite;
          ID3D11ShaderResourceView* const scene_srv = game_device_data.scene_texture_srv.get();
          native_device_context->PSSetShaderResources(is_infinite ? 2 : 1, 1, &scene_srv);
 
@@ -993,7 +1561,8 @@ public:
             native_device_context->PSSetConstantBuffers(0, 1, &game_device_data.cb_bloom);
 
             ComPtr<ID3D11ShaderResourceView> srv_bloom;
-            DrawBloom(native_device, native_device_context, device_data, scene.get(), g_bloom_nmips, g_bloom_sigmas.data(), srv_bloom.put(), 1440);
+            const int output_mip = bioshock_game == BioShockGame::BioShock_Infinite ? 1 : 0;
+            DrawBloom(native_device, native_device_context, device_data, scene.get(), g_bloom_nmips, g_bloom_sigmas.data(), srv_bloom.put(), 1440, output_mip);
 
             // Restore the og state:
             native_device_context->PSSetConstantBuffers(0, 1, &cb_original);
@@ -1037,6 +1606,8 @@ public:
    {
       auto& game_device_data = GetGameDeviceData(device_data);
 
+      game_device_data.set_luma_settings_cbuffer = false;
+
       if (!game_device_data.copied_fog_background && game_device_data.scene_texture)
       {
          game_device_data.scene_texture_srv = nullptr;
@@ -1044,7 +1615,19 @@ public:
       }
       game_device_data.copied_fog_background = false;
 
-      if (!game_device_data.drew_smaa || !cb_luma_global_settings.GameSettings.SMAAEnabled)
+      // Drop XeGTAO's textures once AO stops being drawn (e.g. in menus, or if disabled). They are recreated on the next draw.
+      if (!game_device_data.drew_xegtao && (game_device_data.xegtao.width || game_device_data.xegtao_view_projection))
+      {
+         game_device_data.xegtao = {};
+         game_device_data.xegtao_view_projection.reset();
+      }
+      game_device_data.copied_xegtao_view_projection = false;
+      // Only judged in gameplay frames, as menus and loading screens might not draw the scene
+      if (game_device_data.drew_tonemap)
+         game_device_data.xegtao_view_projection_missing = game_device_data.drew_xegtao && game_device_data.xegtao_lacked_view_projection;
+      game_device_data.xegtao_lacked_view_projection = false;
+
+      if (!cb_luma_global_settings.GameSettings.SMAAEnabled)
       {
          if (game_device_data.smaa.srv)
          {
@@ -1054,7 +1637,7 @@ public:
          game_device_data.depth_copy_rtv.reset();
          game_device_data.srv_depth.reset();
       }
-      if ((!g_luma_bloom_enable || !game_device_data.drew_tonemap) && device_data.bloom.mip_count)
+      if (!g_luma_bloom_enable && device_data.bloom.mip_count)
          device_data.bloom = {};
 
       if (game_device_data.drew_fxaa != game_device_data.drew_fxaa_prev)
@@ -1063,6 +1646,7 @@ public:
          device_data.cb_luma_global_settings_dirty = true;
       }
 
+      game_device_data.drew_xegtao = false;
       game_device_data.drew_smaa = false;
       game_device_data.drew_tonemap = false;
       game_device_data.drew_fxaa_prev = game_device_data.drew_fxaa;
@@ -1076,6 +1660,10 @@ public:
          // ReShade addons are loaded and unloaded multiple times on boot by the game, but present is only called after the final load.
          float target_aspect_ratio = device_data.output_resolution.x / device_data.output_resolution.y;
          PatchBS2Ultrawide(target_aspect_ratio);
+      }
+      else if (bioshock_game == BioShockGame::BioShock_Infinite)
+      {
+         UpdateBSIUIScale(device_data.output_resolution.y);
       }
 
       if (!crash_fix_applied)
@@ -1181,7 +1769,6 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       swapchain_format_upgrade_type = TextureFormatUpgradesType::AllowedEnabled;
       swapchain_upgrade_type = SwapchainUpgradeType::scRGB;
       texture_format_upgrades_type = TextureFormatUpgradesType::AllowedEnabled;
-      // TODO: check if BSI need R11G11B10F to R16G16B16A16F upgrades. BS(1) needs 8bit etc?. Mix the mods in BFI? UseLowPrecisionColorBuffer=False FloatingPointRenderTargets=True
       texture_upgrade_formats = {
             reshade::api::format::r8g8b8a8_unorm,
             reshade::api::format::r8g8b8a8_unorm_srgb,
@@ -1195,25 +1782,36 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             reshade::api::format::b8g8r8x8_unorm_srgb,
             reshade::api::format::b8g8r8x8_typeless,
 
-            reshade::api::format::r11g11b10_float, // Used by Bloom and maybe lens flare stuff, possibly by the whole game in BS1
+            reshade::api::format::r11g11b10_float, // Used by Bloom and maybe lens flare stuff, possibly by the whole game in BS1. Used by default in everything in BSI (see UseLowPrecisionColorBuffer=False FloatingPointRenderTargets=True to change them through config but it's useless)
 
-            reshade::api::format::r32g32b32a32_float, // BSI uses 32bpc render targets for the scene and it's insane! So we restore them to 16bpc // TODO: verify it's not due to config edits
+            reshade::api::format::r32g32b32a32_float, // BSI uses 32bpc render targets for the scene and it's insane! So we restore them to 16bpc (note: this was likely due to config changes, it doesn't happen out of the box)
+
+            reshade::api::format::r16g16b16a16_unorm, // BSI, like Thief 2014, use it for light shafts to avoid quantization, however they are linear space so they should be upgraded too
       };
       if (bioshock_game == BioShockGame::BioShock_Infinite)
       {
-         enable_indirect_texture_format_upgrades = true; // TODO: try
+         enable_indirect_texture_format_upgrades = true; // Indirect is probably unnecessary but generally safer in BSI
          enable_chain_indirect_texture_format_upgrades = ChainTextureFormatUpgradesType::DirectDependencies;
-         // The 256x16 grading atlas falls outside the swapchain-size filters.
-         auto_texture_format_upgrade_shader_hashes.try_emplace(0xD7DD02C1, std::vector<uint8_t>{0}, std::vector<uint8_t>{});
+         // The 256x16 grading atlas falls outside the swapchain-size filters, though we could use the classic 2D size filters for it, which might be faster. This is safer though.
+         for (const uint32_t lut_builder_hash : { 0xD7DD02C1u, 0x11D99DB6u, 0x8589CB63u, 0x8BAF7857u, 0x293B954Du }) // See "pixel_shader_hashes_BSI_LUTBuilder"
+         {
+            auto_texture_format_upgrade_shader_hashes.try_emplace(lut_builder_hash, std::vector<uint8_t>{0}, std::vector<uint8_t>{});
+         }
+
+         // See "BIOSHOCK_INFINITE_UPGRADE_ALL_TEXTURE_FORMATS" in shaders. Set it to off if we exclusively moved to upgrades by hash (e.g. the tonemapping shader would be the only required one, with bloom and light shafts as optional quality boosts)
+         //
+         // R8G8B8A8_TYPELESS textures are used on some GBuffers for light attenuation and toggle between SRGB and non SRGB views, if we upgrade them to FLOAT, we can't replicate the same behaviour,
+         // so unless we patch ~100 lighting shaders from the game to manually do sRGB conversions, this is just easier (8bit is enough for shadow!).
+         texture_upgrade_formats.erase(reshade::api::format::r8g8b8a8_typeless);
       }
       texture_format_upgrades_2d_size_filters = 0 | (uint32_t)TextureFormatUpgrades2DSizeFilters::SwapchainResolution | (uint32_t)TextureFormatUpgrades2DSizeFilters::SwapchainAspectRatio;
-      enable_upgraded_texture_resource_copy_redirection = true; // TODO: investigate more if it happens (thus disabled in dev mode)
+      enable_upgraded_texture_resource_copy_redirection = true; // Re-applied the default value. Not sure this is needed anyway.
 
       // The game does very funky stuff when trying to go FSE, even if we block it (it re-creates a lot of shaders and textures)
       force_borderless = true;
 
       // Default values
-      default_luma_global_game_settings.FogCorrectionIntensity = 1.f; // 0 is vanilla. Values between 0.75 and 1 as great defaults.
+      default_luma_global_game_settings.FogCorrectionIntensity = (bioshock_game == BioShockGame::BioShock_Infinite) ? 0.5f : 1.f; // 0 is vanilla. Values between 0.75 and 1 as great defaults.
       default_luma_global_game_settings.FogIntensity = 1.f;
       default_luma_global_game_settings.BloomIntensity = 1.0;
       default_luma_global_game_settings.BloomRadius = 0.75f; // 1 is vanilla, however it was too big and looks too blurry
@@ -1222,8 +1820,29 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       cb_luma_global_settings.GameSettings = default_luma_global_game_settings;
 
 #if DEVELOPMENT
-      forced_shader_names.emplace(std::stoul("752E4518", nullptr, 16), "Clear");
+      forced_shader_names.emplace(std::stoul("752E4518", nullptr, 16), "BS2_Clear");
       forced_shader_names.emplace(std::stoul("CDC5E7F5", nullptr, 16), "BS2_Bloom"); // Defined here as we don't override the PS
+      forced_shader_names.emplace(std::stoul("97C3A15A", nullptr, 16), "BSI_LowHealthDarkFog");
+      forced_shader_names.emplace(std::stoul("A7C57B99", nullptr, 16), "BSI_AdditiveOverlay");
+      forced_shader_names.emplace(std::stoul("128F7767", nullptr, 16), "BSI_LowHealthOverlay");
+      forced_shader_names.emplace(std::stoul("2AB84C9C", nullptr, 16), "BSI_ShieldOverlay");
+      forced_shader_names.emplace(std::stoul("31335CB2", nullptr, 16), "BSI_ShieldOverlay");
+      forced_shader_names.emplace(std::stoul("3F591B1A", nullptr, 16), "BSI_Vignette");
+      forced_shader_names.emplace(std::stoul("AB4720F9", nullptr, 16), "BSI_Sepia");
+      forced_shader_names.emplace(std::stoul("8C214B5B", nullptr, 16), "BSI_FullscreenSprite"); // Lens dirt and fake bloom
+      forced_shader_names.emplace(std::stoul("14916827", nullptr, 16), "BSI_Cloud");
+      forced_shader_names.emplace(std::stoul("3C1B9C22", nullptr, 16), "BSI_Cloud");
+      forced_shader_names.emplace(std::stoul("030A954E", nullptr, 16), "BSI_UI_FixedColor");
+      forced_shader_names.emplace(std::stoul("1DDEC583", nullptr, 16), "BSI_DecodeGBuffer");
+      forced_shader_names.emplace(std::stoul("82625F73", nullptr, 16), "BSI_DirectionalLight");
+      forced_shader_names.emplace(std::stoul("AD6F3F78", nullptr, 16), "BSI_SpotLight");
+      forced_shader_names.emplace(std::stoul("669F2232", nullptr, 16), "BSI_SpotLight_LightFunction");
+      forced_shader_names.emplace(std::stoul("6E30FF1B", nullptr, 16), "BSI_SpotLight_Unshadowed");
+      forced_shader_names.emplace(std::stoul("D0DC2E58", nullptr, 16), "BSI_Bloom_Downscale1");
+      forced_shader_names.emplace(std::stoul("C39285AF", nullptr, 16), "BSI_Bloom_Downscale2");
+      forced_shader_names.emplace(std::stoul("6F4F1E8F", nullptr, 16), "BSI_Bloom_Downscale2");
+      forced_shader_names.emplace(std::stoul("9113DE68", nullptr, 16), "BSI_Bloom_Downscale2");
+      forced_shader_names.emplace(std::stoul("AD03A911", nullptr, 16), "BSI_Bloom_Downscale2");
 #endif
 
       if (bioshock_game == BioShockGame::BioShock_Remastered)
@@ -1237,17 +1856,22 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       {
          pixel_shader_hashes_Bloom.pixel_shaders = { Shader::Hash_StrToNum("E90CDB15"), Shader::Hash_StrToNum("45250713"), Shader::Hash_StrToNum("6AEAF802"), Shader::Hash_StrToNum("CDC5E7F5") };
          pixel_shader_hashes_Tonemap.pixel_shaders = { Shader::Hash_StrToNum("5F65C25F") };
-         pixel_shader_hashes_depth_input.pixel_shaders = { 0xDC625C72, 0x2CDCC7FA };
+         pixel_shader_hashes_depth_input.pixel_shaders = { 0xDC625C72, 0x91DC76F6, 0x2CDCC7FA };
          shader_hashes_Fog.pixel_shaders.emplace(std::stoul("DC625C72", nullptr, 16));
+         shader_hashes_Fog.pixel_shaders.emplace(std::stoul("91DC76F6", nullptr, 16)); // Identical code
       }
       else if (bioshock_game == BioShockGame::BioShock_Infinite)
       {
          pixel_shader_hashes_BSI_BloomPrefilter.pixel_shaders = { 0xC39285AF, 0x6F4F1E8F, 0x9113DE68, 0xAD03A911 };
+         // Blending 0 to 4 LUT textures (from post process volumes) on top of the neutral LUT
+         // Note: these run in 16 draw calls as it draws slice by slice.
+         pixel_shader_hashes_BSI_LUTBuilder.pixel_shaders = { 0xD7DD02C1, 0x11D99DB6, 0x8589CB63, 0x8BAF7857, 0x293B954D };
          shader_hashes_Fog.pixel_shaders.emplace(Shader::Hash_StrToNum("D2491D49"));
-         pixel_shader_hashes_Tonemap.pixel_shaders = { Shader::Hash_StrToNum("29D570D8") };
+         pixel_shader_hashes_Tonemap.pixel_shaders = { Shader::Hash_StrToNum("29D570D8"), Shader::Hash_StrToNum("B60484B2") }; // With and without grading LUT
          pixel_shader_hashes_AA.pixel_shaders = { Shader::Hash_StrToNum("27BD2A2E"), Shader::Hash_StrToNum("5CDD5AB1") }; // Different qualities
          pixel_shader_hashes_depth_copy.pixel_shaders = { Shader::Hash_StrToNum("496E549B") };
          pixel_shader_hashes_lens_flare.pixel_shaders = { 0xE5427265 };
+         vertex_shader_hashes_BSI_occlusion_query.vertex_shaders = { 0x963A773F };
          compute_shader_hashes_AO_main_pass.compute_shaders = { Shader::Hash_StrToNum("1E7B9941"), Shader::Hash_StrToNum("348372D0") }; // High and Ultra quality
          compute_shader_hashes_AO_denoise_pass1.compute_shaders = { Shader::Hash_StrToNum("F6ED18D8") };
          compute_shader_hashes_AO_denoise_pass2.compute_shaders = { Shader::Hash_StrToNum("BA9A4DB1") };
@@ -1270,6 +1894,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 
       UnpatchBS2Ultrawide();
       UnpatchBS1Ultrawide();
+      UnpatchBSIUIScale();
 
       if (bioshock_game == BioShockGame::BioShock_Remastered || bioshock_game == BioShockGame::BioShock_2_Remastered)
       {

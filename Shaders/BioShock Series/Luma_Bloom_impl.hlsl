@@ -134,6 +134,6 @@
     }
 
     #define LUMA_BLOOM_THRESHOLD_FUNCTION(color) threshold(color)
-    #define LUMA_BLOOM_SCALE BloomScaleAndThreshold.x
+    #define LUMA_BLOOM_SCALE (BloomScaleAndThreshold.x * 1.25) // Luma: Boost the wider glow while keeping the game scale.
 #endif
 #include "../Includes/Bloom.hlsl"

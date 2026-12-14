@@ -4,7 +4,7 @@
 // Include this after the global "Settings.hlsl" file
 
 /////////////////////////////////////////
-// Mafia III LUMA advanced settings
+// BioShock Series LUMA advanced settings
 // (note that the defaults might be mirrored in c++, the shader values will be overridden anyway)
 /////////////////////////////////////////
 
@@ -32,10 +32,6 @@
 #define ENABLE_HDR_BOOST 1
 #endif
 
-#if !defined(ENABLE_LUT_EXTRAPOLATION)
-#define ENABLE_LUT_EXTRAPOLATION 1
-#endif
-
 #ifndef ENABLE_COLOR_GRADING
 #define ENABLE_COLOR_GRADING 1
 #endif
@@ -53,6 +49,13 @@
 // it's better to keep this disabled by default, given that in the game's calibration menu, the image would end up telling that it's calibrated at a gamma of ~1 (two steps down from the default of 1.2)
 #ifndef DEFAULT_GAMMA_RAMP_EMULATION_MODE
 #define DEFAULT_GAMMA_RAMP_EMULATION_MODE 0
+#endif
+
+// Enable this if we unconditionally upgraded all texture formats to R16G16B16A16_FLOAT, which can break UNORM vs UNORM_SRGB views in case they are toggled between passes. This manually emulates them.
+// Theoretically this should be a runtime setting as there would be a mismatch if we disable texture upgrades temporarily (in development) as we keep the upgraded shaders, but it's not worth handling!
+// Note: turned off as we disabled upgrading R8G8B8A8_TYPELESS textures, which was exclusively used in textures that get SRGB views swapped, which luckily don't need HDR/FLOAT upgrades!
+#ifndef BIOSHOCK_INFINITE_UPGRADE_ALL_TEXTURE_FORMATS
+#define BIOSHOCK_INFINITE_UPGRADE_ALL_TEXTURE_FORMATS 0
 #endif
 
 #endif // SRC_GAME_SETTINGS_HLSL
