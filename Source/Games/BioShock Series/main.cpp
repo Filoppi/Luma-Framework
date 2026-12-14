@@ -1277,6 +1277,10 @@ public:
       {
          SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, reshade::api::shader_stage::pixel, LumaConstantBufferType::LumaSettings);
          game_device_data.set_luma_settings_cbuffer = true;
+
+#if DEVELOPMENT
+         cmd_list_data.display_encoding = DisplayEncodingType::Linear;
+#endif
       }
 
       if (cb_luma_global_settings.GameSettings.SMAAEnabled && original_shader_hashes.Contains(pixel_shader_hashes_depth_input))
@@ -1598,6 +1602,10 @@ public:
             }
          }
 
+#if DEVELOPMENT
+         cmd_list_data.display_encoding = DisplayEncodingType::sRGB;
+#endif
+
          game_device_data.drew_tonemap = true;
       }
 
@@ -1605,6 +1613,11 @@ public:
       if (!game_device_data.drew_fxaa && original_shader_hashes.Contains(pixel_shader_hashes_AA))
       {
          game_device_data.drew_fxaa = true;
+
+#if DEVELOPMENT
+         // Just in case tonemapping was skipped for some reason
+         cmd_list_data.display_encoding = DisplayEncodingType::sRGB;
+#endif
       }
 
       return DrawOrDispatchOverrideType::None;
