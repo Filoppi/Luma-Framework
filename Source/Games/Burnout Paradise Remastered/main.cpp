@@ -1,6 +1,7 @@
 #define GAME_BURNOUT_PARADISE_REMASTERED 1
 
 #define LUMA_PATCH_BYTECODE_SYNC 1
+#define LUMA_PATCH_SYNC_MODE_CLONE DEVELOPMENT
 #define ENABLE_BLOOM 1
 
 #include "..\..\Core\core.hpp"

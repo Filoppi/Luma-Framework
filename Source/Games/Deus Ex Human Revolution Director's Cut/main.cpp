@@ -2,6 +2,7 @@
 
 // Note: if we dropped support for the Gold Filter Restoration mod, we could remove this too
 #define ENABLE_GAME_PIPELINE_STATE_READBACK 1
+#define LUMA_PATCH_SYNC_MODE_CLONE DEVELOPMENT
 
 #define LUMA_PATCH_BYTECODE_SYNC 1
 
