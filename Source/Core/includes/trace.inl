@@ -582,7 +582,7 @@ namespace Trace
       }
 
       // A game draw's entry for one of its shaders. Expects "s_mutex_generic", "s_mutex_dumping" and "device_data.mutex" (shared) locked.
-      void AddDrawCall(std::vector<TraceDrawCallData>& trace_draw_calls_data, const DeviceData& device_data, ID3D11DeviceContext* native_device_context, uint64_t pipeline_handle, const DrawDispatchData& draw_dispatch_data)
+      void AddDrawCall(CommandListData::TraceEntries& trace_draw_calls_data, const DeviceData& device_data, ID3D11DeviceContext* native_device_context, uint64_t pipeline_handle, const DrawDispatchData& draw_dispatch_data)
       {
          TraceDrawCallData trace_draw_call_data;
          trace_draw_call_data.pipeline_handle = pipeline_handle;
@@ -590,8 +590,10 @@ namespace Trace
          const reshade::api::shader_stage stage = FindStage(device_data, pipeline_handle, &cached_shader);
          CaptureState(trace_draw_call_data, device_data, native_device_context, stage, cached_shader, draw_dispatch_data);
 
+#ifdef _WIN64
          if (trace_draw_calls_data.capacity() - trace_draw_calls_data.size() <= 1)
             trace_draw_calls_data.reserve(trace_draw_calls_data.size() + 1000); // Possible optimization
+#endif
          trace_draw_calls_data.push_back(std::move(trace_draw_call_data));
       }
 
@@ -676,7 +678,7 @@ namespace Trace
 
       // Moves the entries queued on this thread for "native_device_context" into its trace at "index" (the other contexts' are dropped), and returns how many.
       // Expects the trace mutexes locked.
-      size_t MoveQueued(std::vector<TraceDrawCallData>& trace_draw_calls_data, ID3D11DeviceContext* native_device_context, size_t index = SIZE_MAX)
+      size_t MoveQueued(CommandListData::TraceEntries& trace_draw_calls_data, ID3D11DeviceContext* native_device_context, size_t index = SIZE_MAX)
       {
          const size_t first_index = (std::min)(index, trace_draw_calls_data.size());
          std::erase_if(queued_entries, [native_device_context](const TraceDrawCallData& entry)
@@ -982,7 +984,7 @@ namespace Trace
          scheduled = false;
          {
             const std::unique_lock lock_trace_2(cmd_list_data.mutex_trace);
-            cmd_list_data.trace_draw_calls_data.clear(); // This leaves the reserved space allocated
+            cmd_list_data.trace_draw_calls_data.clear(); // This leaves the reserved space allocated on x64
          }
          captured_count = 0;
          running = true;
@@ -1383,6 +1385,7 @@ namespace Trace
 
    void InitCommandList(CommandListData& cmd_list_data)
    {
+#ifdef _WIN64
       // Pre-allocate to make it faster (whether it's primary or not)
       // Check for the memory as this can crash in x86 games that had little consecutive memory left (e.g. Burnout Paradise Remastered)
 #ifdef WIN32
@@ -1392,6 +1395,7 @@ namespace Trace
 #endif
       if (System::CanAllocate(sizeof(TraceDrawCallData) * reserve_size * 2)) // Check for double the space, just to be sure
          cmd_list_data.trace_draw_calls_data.reserve(reserve_size);
+#endif
    }
 
    std::optional<PassTarget> FindPassTarget(const DeviceData& device_data, const CommandListData& cmd_list_data, size_t index, bool by_thread)
