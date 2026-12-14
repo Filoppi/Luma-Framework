@@ -97,7 +97,7 @@ public:
             "Burnout Paradise had a bug in the color grading shader that accidentally boosted contrast and clipped both shadow and highlight."
             "\nLuma fixes that, and a consequence, shadow a slightly raised, however they seem to be more accurate like that, especially in HDR."
             "\nIf you want to preserve the original crushed shadow level, enable this",
-            3},
+            1},
          {"SMOOTH_MOTION_BLUR", '1', true, false, "Smooths over motion blur as it was a bit jittery. Turn off if you prefer instant respensiveness", 1},
          {"FORWARDS_ONLY_MOTION_BLUR", '0', true, false, "Enable this to turn off motion blur from camera rotation, but only allow it from forward/backward camera movement", 1},
          {"REDUCE_HORIZONTAL_MOTION_BLUR", '1', true, false, "When using PS2 style botion blur, the horizontal motion blur from camera rotation might be too intense,\nby default, this reduces it", 1},
