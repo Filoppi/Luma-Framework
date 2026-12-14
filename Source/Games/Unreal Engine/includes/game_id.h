@@ -20,6 +20,7 @@ namespace UE
    constexpr uint32_t GAME_GET_EVEN = 8;
    constexpr uint32_t GAME_GROUNDED = 9;
    constexpr uint32_t GAME_LITTLE_NIGHTMARES_ENHANCED = 10;
+   constexpr uint32_t GAME_SNOWBREAK = 11;
 
    struct GameInfo
    {
@@ -56,6 +57,7 @@ namespace UE
       {{L"GetEven.exe"}, GameInfo{"Get Even", UE_GAME_ID(GAME_GET_EVEN)}},
       {{L"Maine-Win64-Shipping.exe"}, GameInfo{"Grounded", UE_GAME_ID(GAME_GROUNDED)}},
       {{L"Atlas-Win64-Shipping.exe", L"Little_Nightmares_Enhanced.exe"}, GameInfo{"Little Nightmares Enhanced Edition", UE_GAME_ID(GAME_LITTLE_NIGHTMARES_ENHANCED)}},
+      {{L"SNOWBREAK\\Game\\Binaries\\Win64\\Game.exe", L"Snowbreak Containment Zone\\Game\\Binaries\\Win64\\Game.exe"}, GameInfo{"Snowbreak Containment Zone", UE_GAME_ID(GAME_SNOWBREAK)}},
    };
 
    inline constexpr GameInfo generic_game_info = GameInfo{"Generic Unreal Engine Game", UE_GAME_ID(GAME_UNREAL_ENGINE_GENERIC)};
@@ -81,7 +83,7 @@ namespace UE
             if (std::towlower(a[i]) != std::towlower(b[i])) return false;
          return true;
       };
-      // Match whole path components.
+      // Match whole path components. Even the immediate parent of Snowbreak's Game.exe is just "Win64".
       const auto path = std::filesystem::path(executable_path).make_preferred().native();
       for (const auto& game : games_database)
       {

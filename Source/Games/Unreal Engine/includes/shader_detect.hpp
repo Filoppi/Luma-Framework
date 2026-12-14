@@ -83,7 +83,21 @@ struct DitheringShaderInfo
 };
 
 
-static uint32_t* FindLargestCBufferDeclaration(const uint32_t* code_u32, const size_t size_u32)
+// Snowbreak's TAA uses an immediate constant buffer for the 9-tap offsets.
+// Its length includes both header words and is stored in the second one.
+static bool IsImmediateCBuffer(uint32_t token)
+{
+   return DECODE_D3D10_SB_OPCODE_TYPE(token) == D3D10_SB_OPCODE_CUSTOMDATA &&
+          DECODE_D3D10_SB_CUSTOMDATA_CLASS(token) == D3D10_SB_CUSTOMDATA_DCL_IMMEDIATE_CONSTANT_BUFFER;
+}
+
+static uint32_t ImmediateCBufferSize(const uint32_t* code, size_t remaining)
+{
+   if (remaining < 2 || code[1] < 2 || code[1] > remaining) return 0;
+   return code[1];
+}
+
+static uint32_t* FindLargestCBufferDeclaration(const uint32_t* code_u32, const size_t size_u32, bool snowbreak = false)
 {
    uint32_t offset = 0;
    size_t max_cbuffer_size = 0;
@@ -99,7 +113,12 @@ static uint32_t* FindLargestCBufferDeclaration(const uint32_t* code_u32, const s
       uint32_t len = DECODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(token);
       len = len == 0 ? 1 : len;
 
-      if (opcode == D3D10_SB_OPCODE_DCL_CONSTANT_BUFFER)
+      if (snowbreak && IsImmediateCBuffer(token))
+      {
+         len = ImmediateCBufferSize(code_u32 + offset, size_u32 - offset);
+         if (!len) return nullptr;
+      }
+      else if (opcode == D3D10_SB_OPCODE_DCL_CONSTANT_BUFFER)
       {
          if (size_u32 - offset < 4) return nullptr;
          found_first_dcl_cbuffer = true;
@@ -123,7 +142,7 @@ static uint32_t* FindLargestCBufferDeclaration(const uint32_t* code_u32, const s
    return max_cbuffer_declaration;
 }
 
-static float GetTAAShaderConfidence(const std::byte* code, size_t size)
+static float GetTAAShaderConfidence(const std::byte* code, size_t size, bool snowbreak)
 {
    const uint32_t* code_u32 = reinterpret_cast<const uint32_t*>(code);
    const size_t size_u32 = size / sizeof(uint32_t);
@@ -147,6 +166,13 @@ static float GetTAAShaderConfidence(const std::byte* code, size_t size)
       uint32_t len = DECODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(token);
       len = len == 0 ? 1 : len; // Safety
 
+      if (snowbreak && IsImmediateCBuffer(token))
+      {
+         len = ImmediateCBufferSize(code_u32 + offset, size_u32 - offset);
+         if (!len) return 0.f;
+         offset += len;
+         continue;
+      }
       if (offset + len > size_u32)
          break;
 
@@ -308,7 +334,7 @@ static bool IsUE4SSAOCandidate(const std::byte* code, size_t size, SSAOShaderInf
    return false;
 }
 
-static bool IsUE4TAACandidate(const std::byte* code, size_t size, uint64_t shader_hash, TAAShaderInfo& taa_shader_info)
+static bool IsUE4TAACandidate(const std::byte* code, size_t size, uint64_t shader_hash, TAAShaderInfo& taa_shader_info, bool snowbreak)
 {
    // detects if the shader is a UE4 TAA Pixel Shader
    // first we should check resource declarations for textures:
@@ -363,7 +389,13 @@ static bool IsUE4TAACandidate(const std::byte* code, size_t size, uint64_t shade
       const uint32_t resource_type = DECODE_D3D10_SB_RESOURCE_DIMENSION(token);
       len = len == 0 ? 1 : len;
 
-      if(opcode == D3D10_SB_OPCODE_DCL_RESOURCE)
+      if (snowbreak && IsImmediateCBuffer(token))
+      {
+         len = ImmediateCBufferSize(code_u32 + offset, size_u32 - offset);
+         if (!len) return false;
+         offset += len;
+      }
+      else if(opcode == D3D10_SB_OPCODE_DCL_RESOURCE)
       {
          if (size_u32 - offset < 4) return false;
          // check resource type and return type
@@ -478,15 +510,15 @@ static bool IsUE4TAACandidate(const std::byte* code, size_t size, uint64_t shade
       std::byte{endloop_opcode.b[3]},
    };
    std::vector<std::byte*> endloop_hits = System::ScanMemoryForPattern(code, size, endloop_pattern);
+   // Snowbreak loops over the offsets in the immediate constant buffer.
    if (!loop_hits.empty() || !endloop_hits.empty())
    {
-      if (loop_hits.size() == endloop_hits.size())
-      {
+      const bool balanced = loop_hits.size() == endloop_hits.size();
+      if (snowbreak ? !balanced : balanced)
          return false;
-      }
    }
 
-   float confidence = GetTAAShaderConfidence(code, size);
+   float confidence = GetTAAShaderConfidence(code, size, snowbreak);
    if (confidence < 60.0f)
    {
       reshade::log::message(reshade::log::level::info, std::format("UE4 TAA Shader detection for shader {:#08X} failed with confidence: {:.2f}%", shader_hash, confidence).c_str());
@@ -496,7 +528,7 @@ static bool IsUE4TAACandidate(const std::byte* code, size_t size, uint64_t shade
    return true;
 }
 
-static bool FindShaderInfo(const std::byte* code, size_t size, TAAShaderInfo& taa_shader_info)
+static bool FindShaderInfo(const std::byte* code, size_t size, TAAShaderInfo& taa_shader_info, bool snowbreak)
 {
    // The strategy here is to identify the largest cbuffer (likely global cbuffer) and look for 4 consecutive float4 loads from it
    // with indices that make a range of a 4x4 matrix (the mask xywx can be a hint too)
@@ -511,7 +543,7 @@ static bool FindShaderInfo(const std::byte* code, size_t size, TAAShaderInfo& ta
 
    const uint32_t* code_u32 = reinterpret_cast<const uint32_t*>(code);
    const uint32_t size_u32 = size / sizeof(uint32_t);
-   uint32_t* max_cbuffer_declaration = FindLargestCBufferDeclaration(code_u32, size_u32);
+   uint32_t* max_cbuffer_declaration = FindLargestCBufferDeclaration(code_u32, size_u32, snowbreak);
 
    if (max_cbuffer_declaration == nullptr)
       return false;
@@ -556,7 +588,9 @@ static bool FindShaderInfo(const std::byte* code, size_t size, TAAShaderInfo& ta
 
    if (cbuffer_operand_hits.size() < 4) // try xxyw instead of xywx
    {
-      cbuffer_operand_hits.clear();
+      // Snowbreak mixes xywx and xxyw across the four rows of PrevClipToClip.
+      if (!snowbreak)
+         cbuffer_operand_hits.clear();
       uint32_t swizzle_xxyw = ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE(0, 0, 1, 3);
 
       hits = scan_pattern(swizzle_xxyw, D3D10_SB_OPERAND_INDEX_IMMEDIATE32);
