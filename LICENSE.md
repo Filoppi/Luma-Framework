@@ -26,6 +26,7 @@ Any usage outside of these terms automatically ends the permissions granted by t
 
 Third party code:
 This license only covers the code written for Luma. Code from other projects keeps its own license, as stated in its files or next to them, in particular:
+- The standalone HLSLDecompiler in "Shaders/Decompiler" is distributed under GPLv3. See Decompiler-NOTICE.txt and LICENSE.GPL.txt in that folder. Its source is the "Source/External/HLSLDecompiler" submodule. The accompanying Microsoft D3DCompiler DLL retains its own terms.
 - "Source/External" and the git submodules.
 - The Unreal Engine shaders that state they are modified from Unreal Engine source code, which are licensed under the Unreal Engine EULA instead (see "Shaders/Unreal Engine/Unreal Engine EULA.md").
   Luma code that they include or call into (e.g. "Shaders/Includes" and "Shaders/Unreal Engine/Includes/LumaHDR.hlsl") remains under this license, and the Unreal Engine EULA grants no rights to it.

@@ -10,3 +10,6 @@ url=https://github.com/gottyduke/DKUtil.git
 [submodule "Source/External/zydis"]
 	path = Source/External/zydis
 	url = https://github.com/zyantific/zydis.git
+[submodule "Source/External/HLSLDecompiler"]
+	path = Source/External/HLSLDecompiler
+	url = https://github.com/Filoppi/HLSLDecompiler.git

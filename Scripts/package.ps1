@@ -140,6 +140,19 @@ try {
         }
     }
 
+    # The Decompile button is development-only. The standalone helper is x64 even for Win32 games.
+    if ($Config -like "Development-*") {
+        $toolDir = Join-Path $repoRoot "Shaders\Decompiler"
+        $target = New-Item -ItemType Directory -Path "$tempDir\Luma\Decompiler" -Force
+        $files = @(
+            "cmd_Decompiler.exe", "d3dcompiler_47.dll",
+            "Decompiler-NOTICE.txt", "AUTHORS.txt", "LICENSE.GPL.txt"
+        )
+        foreach ($file in $files) {
+            Copy-Item -LiteralPath (Join-Path $toolDir $file) -Destination $target.FullName
+        }
+    }
+
     # Runtime DLLs (dxcompiler.dll is intentionally not shipped: Luma only uses the
     #    SM5 recipe path, which is native — DXC/DXIL is only needed once SM6 is used)
     $d3dCompilerSrc = if ($Platform -eq "Win32") { Join-Path $repoRoot "Shaders\Decompiler\d3dcompiler_47_x32.dll" }

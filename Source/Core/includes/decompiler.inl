@@ -109,7 +109,8 @@ namespace Decompiler
       std::filesystem::path decompiled_path = cso_path;
       decompiled_path.replace_extension(".hlsl");
       std::error_code ec;
-      std::filesystem::remove(decompiled_path, ec);
+      if (std::filesystem::exists(decompiled_path, ec) || ec)
+         return "Cannot safely write the decompiler output at \"" + decompiled_path.string() + "\"";
 
       std::wstring command_line = L"\"" + executable_path.wstring() + L"\" -D \"" + cso_path.wstring() + L"\"";
       STARTUPINFOW startup_info = {};
@@ -118,11 +119,13 @@ namespace Decompiler
       // Run it from its directory, so it uses the "d3dcompiler" dlls next to it
       if (!CreateProcessW(executable_path.c_str(), command_line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, executable_path.parent_path().c_str(), &startup_info, &process_info))
       {
-         return "Failed to start \"" + executable_path.string() + "\"";
+         const DWORD error = GetLastError();
+         return "Failed to start \"" + executable_path.string() + "\" (Windows error " + std::to_string(error) + ")";
       }
       DWORD exit_code = 1;
       constexpr DWORD timeout_ms = 60000;
-      if (WaitForSingleObject(process_info.hProcess, timeout_ms) == WAIT_OBJECT_0)
+      const DWORD wait = WaitForSingleObject(process_info.hProcess, timeout_ms);
+      if (wait == WAIT_OBJECT_0)
       {
          GetExitCodeProcess(process_info.hProcess, &exit_code);
       }
@@ -133,13 +136,18 @@ namespace Decompiler
       CloseHandle(process_info.hThread);
       CloseHandle(process_info.hProcess);
 
-      if (exit_code != 0 || !std::filesystem::is_regular_file(decompiled_path))
+      if (wait == WAIT_TIMEOUT)
+         return "Shader decompilation timed out after 60 seconds";
+      if (exit_code == 0xC0000135 || exit_code == 0xC000007B)
+         return "Missing or incompatible decompiler DLL. Restore the x64 DLLs in the Decompiler folder.";
+      if (exit_code != 0 || !std::filesystem::is_regular_file(decompiled_path, ec))
       {
          return "The decompiler failed on \"" + cso_path.filename().string() + "\"";
       }
-      std::filesystem::rename(decompiled_path, hlsl_path, ec);
-      if (ec)
+      // A replacement may have appeared while the process was running. Never overwrite it.
+      if (!MoveFileW(decompiled_path.c_str(), hlsl_path.c_str()))
       {
+         ec = std::error_code(GetLastError(), std::system_category());
          return "Failed to move the hlsl to \"" + hlsl_path.string() + "\" (" + ec.message() + ")";
       }
       return {};
@@ -157,6 +165,14 @@ namespace Decompiler
       if (!std::filesystem::is_regular_file(executable_path))
       {
          status = "Decompiler not found at \"" + executable_path.string() + "\"";
+         return;
+      }
+
+      // The bundled build uses the shader compiler next to it. Other builds can use the system one.
+      const auto compiler_path = executable_path.parent_path() / "d3dcompiler_47.dll";
+      if (std::filesystem::is_regular_file(executable_path.parent_path() / "Decompiler-NOTICE.txt") && !std::filesystem::is_regular_file(compiler_path))
+      {
+         status = "Missing decompiler DLL \"" + compiler_path.string() + "\"";
          return;
       }
 
@@ -196,6 +212,12 @@ namespace Decompiler
          return;
       }
       std::filesystem::create_directories(hlsl_path.parent_path(), ec);
+
+      if (ec)
+      {
+         status = "Cannot create the shader folder (" + ec.message() + ")";
+         return;
+      }
 
       status = "Decompiling...";
       jobs.push_back({ shader_hash, pipeline_handle, hlsl_path, std::async(std::launch::async, Decompile, executable_path, cso_path, hlsl_path) });

@@ -67,3 +67,7 @@ deploy-*.ps1
 
 # Shader disassembly dumps
 *.asm
+
+# Local-only decompiler tools (no redistribution rights, or no longer used by the bundled decompiler)
+Shaders/Decompiler/d3dcompiler_46.dll
+Shaders/Decompiler/decompile_all_dxvk*.bat
