@@ -92,6 +92,16 @@ namespace
       0x20
    };
 
+   // Call to PPManager::Prepare and its prologue in the Director's Cut.
+   const std::vector<uint8_t> pattern_prepare_post_process_call = {
+      0x53, 0x56, 0x57, 0x8B, 0xF1, 0xE8, 0xBA, 0xF9, 0xFF, 0xFF,
+      0x84, 0xC0, 0x75, 0x09, 0x5F, 0x5E, 0x5B, 0x8B, 0xE5, 0x5D, 0xC2, 0x10, 0x00
+   };
+   constexpr size_t prepare_post_process_operand_offset = 6;
+   constexpr uint8_t prepare_post_process_prologue[] = {
+      0x83, 0xEC, 0x3C, 0x56, 0x8B, 0xF1, 0x83, 0x7E, 0x04, 0x00, 0x75, 0x07
+   };
+
    // From "rrika9". Restore the original color filter (e.g. gold/piss)
    // and bloom, instead of using the DC ones.
    // This should be laying at virtual memory address "07260E4" (at least on Steam, and maybe on GOG).
@@ -154,9 +164,142 @@ namespace
 
    bool warned_gold_filter_restoration_mod = false;
 
+   struct PostProcessPassList
+   {
+      uint32_t count;
+      const uint32_t* indices;
+   };
+
+   struct PostProcessActiveSet
+   {
+      std::byte unknown[0x10];
+      PostProcessPassList always_active_passes;
+      std::byte other_pass_lists_and_settings[0x40];
+   };
+   static_assert(offsetof(PostProcessActiveSet, always_active_passes) == 0x10 && sizeof(PostProcessActiveSet) == 0x58);
+
+   struct PostProcessManager
+   {
+      uint32_t unknown;
+      uint32_t active_set_count;
+      uint32_t active_set_capacity;
+      PostProcessActiveSet* active_sets;
+   };
+   static_assert(offsetof(PostProcessManager, active_sets) == 0xC);
+
+   using PreparePostProcess = bool(__thiscall*)(PostProcessManager*);
+   PreparePostProcess original_prepare_post_process = nullptr;
+   std::byte* prepare_post_process_operand = nullptr;
+   int32_t original_prepare_post_process_displacement = 0;
+   std::atomic_bool use_original_post_process_passes = false;
+   std::recursive_mutex prepare_post_process_mutex;
+
+   // From rrika9. Substitute the original passes only in active sets that request ManagedBlurs.
+   bool __fastcall PreparePostProcessWithOriginalPasses(PostProcessManager* manager, void*)
+   {
+      const std::scoped_lock lock(prepare_post_process_mutex);
+      if (!use_original_post_process_passes.load(std::memory_order_relaxed))
+      {
+         return original_prepare_post_process(manager);
+      }
+
+      constexpr uint32_t managed_blurs = 3;
+      constexpr uint32_t create_apply_glow = 2;
+      constexpr uint32_t cc_sat_vignette = 8;
+
+      struct PassListSwap
+      {
+         PostProcessPassList* list;
+         PostProcessPassList original;
+         std::vector<uint32_t> replacement;
+      };
+
+      std::vector<PassListSwap> swaps;
+      try
+      {
+         for (auto& set : std::span{ manager->active_sets, manager->active_set_count })
+         {
+            auto& list = set.always_active_passes;
+            const std::span passes{ list.indices, list.count };
+            if (std::ranges::find(passes, managed_blurs) == passes.end())
+               continue;
+
+            auto& replacement = swaps.emplace_back(&list, list, std::vector<uint32_t>{}).replacement;
+            replacement.reserve(passes.size() + 1);
+            for (const uint32_t pass : passes)
+            {
+               if (pass == managed_blurs)
+               {
+                  replacement.push_back(create_apply_glow);
+                  replacement.push_back(cc_sat_vignette);
+               }
+               else
+               {
+                  replacement.push_back(pass);
+               }
+            }
+         }
+      }
+      catch (const std::bad_alloc&)
+      {
+         return original_prepare_post_process(manager);
+      }
+
+      // Restore the game-owned list descriptors before the caller resumes rendering.
+      struct RestorePassLists
+      {
+         const std::vector<PassListSwap>& swaps;
+         ~RestorePassLists()
+         {
+            for (const auto& swap : swaps)
+               *swap.list = swap.original;
+         }
+      } restore{ swaps };
+
+      for (const auto& swap : swaps)
+         *swap.list = { static_cast<uint32_t>(swap.replacement.size()), swap.replacement.data() };
+
+      return original_prepare_post_process(manager);
+   }
+
+   uintptr_t GetPreparePostProcessHookDisplacement(const std::byte* operand)
+   {
+      return reinterpret_cast<uintptr_t>(&PreparePostProcessWithOriginalPasses)
+         - reinterpret_cast<uintptr_t>(operand + sizeof(original_prepare_post_process_displacement));
+   }
+   static_assert(sizeof(uintptr_t) == sizeof(int32_t));
+
+   void InstallPreparePostProcessHook(std::byte* base, size_t image_size)
+   {
+      const auto matches = System::ScanMemoryForPattern(base, image_size, pattern_prepare_post_process_call);
+      if (matches.size() != 1)
+         return;
+
+      std::byte* operand = matches[0] + prepare_post_process_operand_offset;
+      int32_t displacement;
+      std::memcpy(&displacement, operand, sizeof(displacement));
+      const size_t target_offset = static_cast<size_t>(operand + sizeof(displacement) - base) + displacement;
+      if (target_offset >= image_size || image_size - target_offset < sizeof(prepare_post_process_prologue)
+         || std::memcmp(base + target_offset, prepare_post_process_prologue, sizeof(prepare_post_process_prologue)) != 0)
+         return;
+
+      original_prepare_post_process = reinterpret_cast<PreparePostProcess>(base + target_offset);
+      original_prepare_post_process_displacement = displacement;
+      const uintptr_t hook_displacement = GetPreparePostProcessHookDisplacement(operand);
+      if (System::PatchMemory(operand, &hook_displacement, sizeof(hook_displacement)))
+         prepare_post_process_operand = operand;
+   }
+
    // Toggles the behaviour between the OG Bloom and Color Grading filter in the DC edition
    void PatchPostProcess(bool true_og_false_dc)
    {
+      if (prepare_post_process_operand)
+      {
+         use_original_post_process_passes.store(true_og_false_dc, std::memory_order_relaxed);
+         return;
+      }
+
+      // Keep the flag patch available for executables where the Prepare call could not be hooked.
       ASSERT_ONCE(!is_dc || pattern_og_post_process_addresses.size() == 1);
       ASSERT_ONCE(pattern_og_post_process.size() || patch_og_post_process.size());
       if (pattern_og_post_process_addresses.size() == 1)
@@ -411,6 +554,8 @@ public:
          if (is_dc)
          {
             pattern_og_post_process_addresses = System::ScanMemoryForPattern(base, section_size, pattern_og_post_process);
+            if (!has_gold_filter_restoration_mod)
+               InstallPreparePostProcessHook(base, section_size);
          }
 
          // Auto patch as early as possible. This will possibly undo a previously applied custom scale because ReShade addons might be loaded and unload multiple times (they are in DEXHR)
@@ -1334,7 +1479,7 @@ public:
       // "device_data.cb_luma_global_settings_dirty" should already be true at this point
 
       reshade::get_config_value(runtime, NAME, "ForceOriginalPostProcess", force_og_post_process);
-      if (!pattern_og_post_process_addresses.empty() && force_og_post_process)
+      if (prepare_post_process_operand || (force_og_post_process && !pattern_og_post_process_addresses.empty()))
       {
          PatchPostProcess(force_og_post_process);
       }
@@ -1365,7 +1510,7 @@ public:
       ImGui::NewLine();
 
       // DC Only path
-      if (!pattern_og_post_process_addresses.empty())
+      if (prepare_post_process_operand || !pattern_og_post_process_addresses.empty())
       {
          if (ImGui::Checkbox("Enable Original Post Process", &force_og_post_process))
          {
@@ -1376,7 +1521,8 @@ public:
          {
             ImGui::SetTooltip("Allows restoring the original Color Grading (e.g. Gold Filter) and Bloom in the DC version of the game");
          }
-         DrawResetButton(force_og_post_process, true, "ForceOriginalPostProcess", runtime);
+         if (DrawResetButton(force_og_post_process, true, "ForceOriginalPostProcess", runtime))
+            PatchPostProcess(force_og_post_process);
 
          if (force_og_post_process)
          {
@@ -1695,7 +1841,14 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
    else if (ul_reason_for_call == DLL_PROCESS_DETACH)
    {
       // Restore any customized code so if the dll gets reloaded later, we can find the patterns again
-      if (force_og_post_process)
+      if (prepare_post_process_operand)
+      {
+         use_original_post_process_passes.store(false, std::memory_order_relaxed);
+         const uintptr_t displacement = GetPreparePostProcessHookDisplacement(prepare_post_process_operand);
+         if (std::memcmp(prepare_post_process_operand, &displacement, sizeof(displacement)) == 0)
+            System::PatchMemory(prepare_post_process_operand, &original_prepare_post_process_displacement, sizeof(original_prepare_post_process_displacement));
+      }
+      else if (force_og_post_process)
       {
          PatchPostProcess(false);
       }
