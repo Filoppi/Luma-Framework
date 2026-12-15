@@ -64,8 +64,9 @@ cbuffer PerViewCB : register(b1)
 
 #define DISPATCH_BLOCK 16
 
-groupshared struct { float val[36]; } g1[18];
-groupshared struct { float val[72]; } g0[18];
+// One texel of padding on each side of the 16x16 group.
+groupshared float4 tileColorAndSpeedSq[18][18];
+groupshared float2 tileMotion[18][18];
 
 SamplerState smp_linearclamp_s : register(s0);
 Texture2D<float3> ro_taahistory_read : register(t0);
@@ -74,8 +75,6 @@ Texture2D<float4> ro_viewcolormap : register(t2);
 StructuredBuffer<postfx_luminance_autoexposure_t> ro_postfx_luminance_buffautoexposure : register(t3);
 RWTexture2D<float3> rw_taahistory_write : register(u0);
 RWTexture2D<float3> rw_taaresult : register(u1);
-
-#define cmp -
 
 // Runs before tonemapping
 // This is a lower quality TAA version, with less luminance stuff, no "cb_usecompressedhdrbuffers" and less samples from the previous frame
@@ -88,6 +87,7 @@ void main(uint3 vThreadID : SV_DispatchThreadID, uint3 vGroupID : SV_GroupID, ui
     //rw_taaresult[vThreadID.xy] = ro_viewcolormap[vThreadID.xy].rgb;
     rw_taaresult[vThreadID.xy] = ro_viewcolormap.SampleLevel(smp_linearclamp_s, ((vThreadID.xy + 0.5) * cb_taatexsize.zw) - (cb_jittervectors.xy * float2(1, -1)), 0).rgb; // "fast" dejitter
 #else
+// The old decompiler warnings below refer to the UAVs, group size and stores now implemented here.
 // Needs manual fix for instruction:
 // unknown dcl_: dcl_uav_typed_texture2d (float,float,float,float) u0
 // Needs manual fix for instruction:
@@ -96,29 +96,20 @@ void main(uint3 vThreadID : SV_DispatchThreadID, uint3 vGroupID : SV_GroupID, ui
 
 // Needs manual fix for instruction:
 // unknown dcl_: dcl_thread_group 16, 16, 1
-  r0.x = mad((int)vThreadIDInGroup.y, 16, (int)vThreadIDInGroup.x);
-  r0.x = (int)r0.x;
-  r0.x = 0.5 + r0.x;
-  r0.x = 0.055555556 * r0.x;
-  r0.y = floor(r0.x);
-  r0.x = frac(r0.x);
-  r0.x = 18 * r0.x;
-  r0.x = floor(r0.x);
-  r1.xy = (int2)r0.xy;
-  r0.xy = (int2)-vThreadIDInGroup.xy + (int2)vThreadID.xy;
-  r0.xy = (int2)r0.xy + int2(-1,-1);
+  // The first 252 threads fill 14 rows, then the first 72 fill the last four.
+  const uint lane = vThreadIDInGroup.y * DISPATCH_BLOCK + vThreadIDInGroup.x;
+  const uint row = uint((lane + 0.5) * (1.0 / 18.0));
+  const uint2 tile = uint2(lane - row * 18, row);
+  const int2 pixel = int2(vThreadID.xy - vThreadIDInGroup.xy + tile) - 1;
   r0.z = ro_postfx_luminance_buffautoexposure[cb_postfx_luminance_exposureindex.y].EngineLuminanceFactor;
   r0.w = exp2(-cb_postfx_luminance_customevbias);
   r0.z = r0.z * r0.w;
-  r0.w = cmp((int)r1.y < 14);
-  if (r0.w != 0) {
-    r2.xy = (int2)r1.xy + (int2)r0.xy;
-    r2.zw = float2(0,0);
-    r3.xyz = ro_viewcolormap.Load(r2.xyw).xyz;
+  if (tile.y < 14) {
+    r3.xyz = ro_viewcolormap.Load(int3(pixel, 0)).xyz;
     r3.xyz = max(float3(0,0,0), r3.xyz);
     r3.xyz = min(cb_env_tonemapping_white_level, r3.xyz);
     r3.xyz = r3.xyz * r0.zzz;
-    r4.xyz = cmp(r3.xyz < cb_postfx_tonemapping_tonemappingparms.xxx);
+    r4.xyz = (r3.xyz < cb_postfx_tonemapping_tonemappingparms.xxx);
     r5.xyzw = r4.xxxx ? cb_postfx_tonemapping_tonemappingcoeffs0.xyzw : cb_postfx_tonemapping_tonemappingcoeffs1.xyzw;
     r3.xw = r5.xy * r3.xx + r5.zw;
     r0.w = r3.x / r3.w;
@@ -132,26 +123,17 @@ void main(uint3 vThreadID : SV_DispatchThreadID, uint3 vGroupID : SV_GroupID, ui
     r0.w = r4.y * 0.5 + r3.x;
     r4.z = r1.w + -r0.w;
     r4.x = r4.z * 0.5 + r0.w;
-    r2.xy = ro_motionvectors.Load(r2.xyz).xy;
+    r2.xy = ro_motionvectors.Load(int3(pixel, 0)).xy;
     r4.w = dot(r2.xy, r2.xy);
-    r2.zw = (uint2)r1.xx << int2(4,3);
-    g0[r1.y].val[r2.z/4] = r4.x;
-    g0[r1.y].val[r2.z/4+1] = r4.y;
-    g0[r1.y].val[r2.z/4+2] = r4.z;
-    g0[r1.y].val[r2.z/4+3] = r4.w;
-    g1[r1.y].val[r2.w/4] = r2.x;
-    g1[r1.y].val[r2.w/4+1] = r2.y;
+    tileColorAndSpeedSq[tile.y][tile.x] = r4;
+    tileMotion[tile.y][tile.x] = r2.xy;
   }
-  r1.z = (int)r1.y + 14;
-  r0.w = cmp((int)r1.z < 18);
-  if (r0.w != 0) {
-    r2.xy = (int2)r0.xy + (int2)r1.xz;
-    r2.zw = float2(0,0);
-    r0.xyw = ro_viewcolormap.Load(r2.xyw).xyz;
+  if (tile.y < 4) {
+    r0.xyw = ro_viewcolormap.Load(int3(pixel + int2(0, 14), 0)).xyz;
     r0.xyw = max(float3(0,0,0), r0.xyw);
     r0.xyw = min(cb_env_tonemapping_white_level, r0.xyw);
     r0.xyw = r0.xyw * r0.zzz;
-    r3.xyz = cmp(r0.xyw < cb_postfx_tonemapping_tonemappingparms.xxx);
+    r3.xyz = (r0.xyw < cb_postfx_tonemapping_tonemappingparms.xxx);
     r4.xyzw = r3.xxxx ? cb_postfx_tonemapping_tonemappingcoeffs0.xyzw : cb_postfx_tonemapping_tonemappingcoeffs1.xyzw;
     r1.yw = r4.xy * r0.xx + r4.zw;
     r0.x = r1.y / r1.w;
@@ -165,117 +147,44 @@ void main(uint3 vThreadID : SV_DispatchThreadID, uint3 vGroupID : SV_GroupID, ui
     r0.x = r3.y * 0.5 + r0.w;
     r3.z = r0.y + -r0.x;
     r3.x = r3.z * 0.5 + r0.x;
-    r0.xy = ro_motionvectors.Load(r2.xyz).xy;
+    r0.xy = ro_motionvectors.Load(int3(pixel + int2(0, 14), 0)).xy;
     r3.w = dot(r0.xy, r0.xy);
-    r1.xy = (uint2)r1.xx << int2(4,3);
-    g0[r1.z].val[r1.x/4] = r3.x;
-    g0[r1.z].val[r1.x/4+1] = r3.y;
-    g0[r1.z].val[r1.x/4+2] = r3.z;
-    g0[r1.z].val[r1.x/4+3] = r3.w;
-    g1[r1.z].val[r1.y/4] = r0.x;
-    g1[r1.z].val[r1.y/4+1] = r0.y;
+    tileColorAndSpeedSq[tile.y + 14][tile.x] = r3;
+    tileMotion[tile.y + 14][tile.x] = r0.xy;
   }
   GroupMemoryBarrierWithGroupSync();
-  r0.xy = (int2)vThreadID.yx;
-  r0.xy = float2(0.5,0.5) + r0.xy;
-  r1.xy = cb_taaditherandviewportsize.yx + r0.xy;
-  r0.w = dot(r1.xy, float2(214013.156,2531011.75));
-  r1.x = (int)r0.w * (int)r0.w;
-  r1.x = mad((int)r1.x, 0x00003d73, 0x000c0ae5);
-  r0.w = (int)r0.w * (int)r1.x;
-  r0.w = (uint)r0.w >> 9;
-  r0.w = (int)r0.w + 0x3f800000;
-  r0.w = 2 + -r0.w;
-  r0.w = r0.w * 0.600000024 + -0.300000012;
-  r1.x = (uint)vThreadIDInGroup.x << 4;
-  r2.x = g0[vThreadIDInGroup.y].val[r1.x/4];
-  r2.y = g0[vThreadIDInGroup.y].val[r1.x/4+1];
-  r2.z = g0[vThreadIDInGroup.y].val[r1.x/4+2];
-  r2.w = g0[vThreadIDInGroup.y].val[r1.x/4+3];
-  r1.y = cmp(-1 < r2.w);
-  r3.x = r2.w;
-  r3.yz = vThreadIDInGroup.xy;
-  r1.yzw = r1.yyy ? r3.xyz : float3(-1,0,0);
-  r3.xyzw = (int4)vThreadIDInGroup.xxyy + int4(1,2,0,0);
-  r4.xy = (int2)r1.xx + int2(16,32);
-  r5.x = g0[r3.w].val[r4.x/4+3];
-  r5.y = g0[r3.w].val[r4.x/4];
-  r5.z = g0[r3.w].val[r4.x/4+1];
-  r5.w = g0[r3.w].val[r4.x/4+2];
-  r6.xyzw = r5.yzwy + r2.xyzx;
-  r7.xyzw = r5.yzwy * r5.yzwy;
-  r2.xyzw = r2.xyzx * r2.xyzx + r7.xyzw;
-  r4.z = cmp(r1.y < r5.x);
-  r5.yz = r3.xw;
-  r1.yzw = r4.zzz ? r5.xyz : r1.yzw;
-  r5.x = g0[r3.z].val[r4.y/4];
-  r5.y = g0[r3.z].val[r4.y/4+1];
-  r5.z = g0[r3.z].val[r4.y/4+2];
-  r5.w = g0[r3.z].val[r4.y/4+3];
-  r6.xyzw = r6.xyzw + r5.xyzx;
-  r2.xyzw = r5.xyzx * r5.xyzx + r2.xyzw;
-  r3.w = cmp(r1.y < r5.w);
-  r3.x = r5.w;
-  r1.yzw = r3.www ? r3.xyz : r1.yzw;
-  r3.xyzw = (int4)vThreadIDInGroup.xxyy + int4(0,1,1,1);
-  r5.x = g0[r3.w].val[r1.x/4+3];
-  r5.y = g0[r3.w].val[r1.x/4];
-  r5.z = g0[r3.w].val[r1.x/4+1];
-  r5.w = g0[r3.w].val[r1.x/4+2];
-  r6.xyzw = r6.xyzw + r5.yzwy;
-  r2.xyzw = r5.yzwy * r5.yzwy + r2.xyzw;
-  r4.z = cmp(r1.y < r5.x);
-  r5.yz = r3.xw;
-  r1.yzw = r4.zzz ? r5.xyz : r1.yzw;
-  r5.x = g0[r3.z].val[r4.x/4];
-  r5.y = g0[r3.z].val[r4.x/4+1];
-  r5.z = g0[r3.z].val[r4.x/4+2];
-  r5.w = g0[r3.z].val[r4.x/4+3];
-  r3.w = 1 + -r5.x;
-  r0.w = r0.w * r3.w + 1;
-  r7.xw = r5.xx * r0.ww;
-  r6.xyzw = r6.xyzw + r5.xyzx;
-  r2.xyzw = r5.xyzx * r5.xyzx + r2.xyzw;
-  r0.w = cmp(r1.y < r5.w);
-  r3.x = r5.w;
-  r1.yzw = r0.www ? r3.xyz : r1.yzw;
-  r3.xyzw = (int4)vThreadIDInGroup.xxyy + int4(2,0,2,1);
-  r8.x = g0[r3.w].val[r4.y/4+3];
-  r8.y = g0[r3.w].val[r4.y/4];
-  r8.z = g0[r3.w].val[r4.y/4+1];
-  r8.w = g0[r3.w].val[r4.y/4+2];
-  r6.xyzw = r8.yzwy + r6.xyzw;
-  r2.xyzw = r8.yzwy * r8.yzwy + r2.xyzw;
-  r0.w = cmp(r1.y < r8.x);
-  r8.yz = r3.xw;
-  r1.yzw = r0.www ? r8.xyz : r1.yzw;
-  r8.x = g0[r3.z].val[r1.x/4];
-  r8.y = g0[r3.z].val[r1.x/4+1];
-  r8.z = g0[r3.z].val[r1.x/4+2];
-  r8.w = g0[r3.z].val[r1.x/4+3];
-  r6.xyzw = r8.xyzx + r6.xyzw;
-  r2.xyzw = r8.xyzx * r8.xyzx + r2.xyzw;
-  r0.w = cmp(r1.y < r8.w);
-  r3.x = r8.w;
-  r1.xyz = r0.www ? r3.xyz : r1.yzw;
-  r3.xyzw = (int4)vThreadIDInGroup.xyxy + int4(1,2,2,2);
-  r8.x = g0[r3.y].val[r4.x/4+3];
-  r8.y = g0[r3.y].val[r4.x/4];
-  r8.z = g0[r3.y].val[r4.x/4+1];
-  r8.w = g0[r3.y].val[r4.x/4+2];
-  r6.xyzw = r8.yzwy + r6.xyzw;
-  r2.xyzw = r8.yzwy * r8.yzwy + r2.xyzw;
-  r0.w = cmp(r1.x < r8.x);
-  r8.yz = r3.xy;
-  r1.xyz = r0.www ? r8.xyz : r1.xyz;
-  r4.x = g0[r3.w].val[r4.y/4];
-  r4.y = g0[r3.w].val[r4.y/4+1];
-  r4.z = g0[r3.w].val[r4.y/4+2];
-  r4.w = g0[r3.w].val[r4.y/4+3];
-  r6.xyzw = r6.xyzw + r4.xyzx;
-  r2.xyzw = r4.xyzx * r4.xyzx + r2.xyzw;
-  r0.w = cmp(r1.x < r4.w);
-  r1.xy = r0.ww ? r3.zw : r1.yz;
+
+  r0.xy = float2(vThreadID.yx) + 0.5;
+  // The hash operates on the bits of the dot product and builds a float in [1, 2).
+  uint hash = asuint(dot(cb_taaditherandviewportsize.yx + r0.xy, float2(214013.15625, 2531011.75)));
+  hash *= hash * hash * 0x3d73u + 0xc0ae5u;
+  const float dither = (2.0 - asfloat((hash >> 9) + 0x3f800000u)) * 0.6 - 0.3;
+
+  float3 sum = 0.0;
+  float3 sumSquares = 0.0;
+  float maxSpeedSq = -1.0;
+  uint2 motionPos = 0;
+  [unroll]
+  for (uint y = 0; y < 3; ++y) {
+    [unroll]
+    for (uint x = 0; x < 3; ++x) {
+      const uint2 pos = vThreadIDInGroup.xy + uint2(x, y);
+      const float4 sampleData = tileColorAndSpeedSq[pos.y][pos.x];
+      if (x == 1 && y == 1)
+        r7 = sampleData.xyzx;
+      sum += sampleData.xyz;
+      sumSquares += sampleData.xyz * sampleData.xyz;
+      if (sampleData.w > maxSpeedSq) {
+        maxSpeedSq = sampleData.w;
+        motionPos = pos;
+      }
+    }
+  }
+
+  // Dither only the center luminance, after computing the neighborhood moments.
+  r7.xw *= dither * (1.0 - r7.x) + 1.0;
+  r6 = sum.xyzx;
+  r2 = sumSquares.xyzx;
   r3.xyz = float3(0.111111112,0.111111112,0.111111112) * r6.yzw;
   r4.xyzw = r3.zxyz * r3.zxyz;
   r2.xyzw = r2.xyzw * float4(0.111111112,0.111111112,0.111111112,0.111111112) + -r4.xyzw;
@@ -283,12 +192,9 @@ void main(uint3 vThreadID : SV_DispatchThreadID, uint3 vGroupID : SV_GroupID, ui
   r2.xyzw = sqrt(r2.xyzw);
   r4.xyzw = r6.wyzw * float4(0.111111112,0.111111112,0.111111112,0.111111112) + -r2.wyzw;
   r2.xyzw = r6.xyzw * float4(0.111111112,0.111111112,0.111111112,0.111111112) + r2.xyzw;
-  r7.yz = r5.yz;
   r4.xyzw = min(r7.wyzw, r4.xyzw);
   r2.xyzw = max(r7.wyzw, r2.xyzw);
-  r0.w = (uint)r1.x << 3;
-  r1.x = g1[r1.y].val[r0.w/4];
-  r1.y = g1[r1.y].val[r0.w/4+1];
+  r1.xy = tileMotion[motionPos.y][motionPos.x];
   r0.xy = -r1.yx * cb_taaditherandviewportsize.wz + r0.xy;
   r1.xy = cb_prevresolutionscale.yx / cb_resolutionscale.yx;
   r1.zw = r0.yx * r1.yx + float2(-0.5,-0.5);
@@ -407,15 +313,15 @@ void main(uint3 vThreadID : SV_DispatchThreadID, uint3 vGroupID : SV_GroupID, ui
   r0.y = r1.z + r0.x;
   r0.x = -r1.y * 0.5 + r0.x;
   r0.w = r1.y + r0.x;
-  r1.x = cmp(r0.w < cb_postfx_tonemapping_tonemappingparms.y);
+  r1.x = (r0.w < cb_postfx_tonemapping_tonemappingparms.y);
   r1.xyzw = r1.xxxx ? cb_postfx_tonemapping_tonemappingcoeffsinverse0.xyzw : cb_postfx_tonemapping_tonemappingcoeffsinverse1.xyzw;
   r1.xy = r1.xy * r0.ww + r1.zw;
   r1.xw = r1.xx / r1.yy;
-  r0.w = cmp(r0.y < cb_postfx_tonemapping_tonemappingparms.y);
+  r0.w = (r0.y < cb_postfx_tonemapping_tonemappingparms.y);
   r2.xyzw = r0.wwww ? cb_postfx_tonemapping_tonemappingcoeffsinverse0.xyzw : cb_postfx_tonemapping_tonemappingcoeffsinverse1.xyzw;
   r0.yw = r2.xy * r0.yy + r2.zw;
   r1.y = r0.y / r0.w;
-  r0.y = cmp(r0.x < cb_postfx_tonemapping_tonemappingparms.y);
+  r0.y = (r0.x < cb_postfx_tonemapping_tonemappingparms.y);
   r2.xyzw = r0.yyyy ? cb_postfx_tonemapping_tonemappingcoeffsinverse0.xyzw : cb_postfx_tonemapping_tonemappingcoeffsinverse1.xyzw;
   r0.xy = r2.xy * r0.xx + r2.zw;
   r1.z = r0.x / r0.y;
