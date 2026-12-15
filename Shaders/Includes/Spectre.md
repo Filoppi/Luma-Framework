@@ -2,7 +2,7 @@
 
 `Spectre.hlsl` holds standalone LMS color helpers for SDR and HDR. Include it directly:
 it has no engine includes, resources, constant buffers or Luma settings dependencies.
-All symbols are in the `Spectre` namespace, and including the file doesn't change any game shader.
+All symbols are in the `Spectre` namespace. Unreal's `LumaHDR.hlsl` uses its hue and chroma restoration.
 
 ## Color spaces
 
@@ -10,6 +10,7 @@ Colors are linear. RGB inputs are BT.709 (`colorSpace` 0) or BT.2020 (`colorSpac
 unless a function takes its own matrices. `colorSpace` is local to these helpers: its values are not Luma's `CS_*` constants.
 
 - `BT709ToLMS`, `BT2020ToLMS`, `AP1ToLMS` (and their inverses) convert to and from the normalized Stockman-Sharpe LMS space.
+- `AP1D60ToLMS` and `LMSToAP1D60` do the same for ACES AP1 with its D60 white point (the D60 to D65 adaptation is included).
 - `RGBToLMS` and `LMSToRGB` pick the conversion from `colorSpace`, or take custom RGB to XYZ matrices (relative to D65).
 - `LMSToMacLeodBoynton` and `MacLeodBoyntonToLMS` convert LMS to a perceptual MacLeod-Boynton space,
   where hue and chroma don't change when the LMS color is scaled.
