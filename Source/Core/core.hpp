@@ -2237,7 +2237,7 @@ namespace
          pair.second->destroy_pipeline(reshade::api::pipeline{pair.first}); // TODO: verify the device is the same as the "device_data" we passed in here? Otherwise it might not properly support two devices. Theoretically we should pass in a device filter to the funcs to unload cloned pipelines
       }
 
-      std::vector<std::tuple<CachedPipeline*, reshade::api::pipeline>> cloned_pipelines_data;
+      std::vector<std::tuple<CachedPipeline*, reshade::api::pipeline, bool /*injected_async_patch*/>> cloned_pipelines_data;
 
        // "s_mutex_loading" is expected to still be locked
        for (CachedPipeline* cached_pipeline : pipelines_to_clone)
@@ -2271,10 +2271,12 @@ namespace
           }
 #endif
 
+          // Whether any injected patch came from an async provider (a DX12 PSO can mix sync and async patches).
+          bool injected_async_patch = false;
           auto [pipeline_clone, injected] = Patch::ClonePipelineWithPatches(
              cached_pipeline->device, cached_pipeline->layout,
              subobjects, subobject_count,
-             [&device_data, cached_pipeline](
+             [&device_data, cached_pipeline, &injected_async_patch](
                  const reshade::api::shader_desc* clone_desc,
                  const reshade::api::shader_desc* orig_desc,
                  reshade::api::pipeline_subobject_type type) -> std::optional<std::pair<const uint8_t*, uint32_t>>
@@ -2313,6 +2315,7 @@ namespace
                 if (auto patched = Patch::GetShaderData(device_data, shader_hash); !patches_unloaded && patched && patched->CanClone())
                 {
                    if (cached_pipeline->clone_origin != Shader::CloneOrigin::File) cached_pipeline->clone_origin = Shader::CloneOrigin::Patch;
+                   if (!patched->IsSync()) injected_async_patch = true;
                    Shader::RecordCloneShader(cached_pipeline->custom_pipeline_data, type, patched);
                    return std::make_pair(patched->code.data(), static_cast<uint32_t>(patched->code.size()));
                 }
@@ -2341,7 +2344,7 @@ namespace
 
           if (pipeline_clone.handle != 0)
           {
-             cloned_pipelines_data.push_back(std::make_tuple(cached_pipeline, pipeline_clone));
+             cloned_pipelines_data.push_back(std::make_tuple(cached_pipeline, pipeline_clone, injected_async_patch));
           }
 
        }
@@ -2352,6 +2355,7 @@ namespace
       {
          CachedPipeline* cached_pipeline = std::get<0>(cloned_pipeline_data);
          reshade::api::pipeline pipeline_clone = std::get<1>(cloned_pipeline_data);
+         const bool injected_async_patch = std::get<2>(cloned_pipeline_data);
 
          assert(!cached_pipeline->cloned && cached_pipeline->pipeline_clone.handle == 0); // We destroy the potential previous one above in "UnloadCustomShaders"
          cached_pipeline->pipeline_clone = pipeline_clone;
@@ -2363,9 +2367,10 @@ namespace
          }
 #endif
          cached_pipeline->cloned = true;
-         // Clones registered here come from the background AutoLoadShaders thread (async).
+         // Patch clones are labeled by the provider that made their patches (sync only if all of them were sync).
+         // File clones keep the "Async" stamp, as they come from the background AutoLoadShaders thread.
          if (cached_pipeline->patch_application_mode != Shader::PatchApplicationMode::Inplace)
-            cached_pipeline->patch_application_mode = cached_pipeline->clone_origin == Shader::CloneOrigin::Patch && LUMA_PATCH_SYNC_MODE_CLONE
+            cached_pipeline->patch_application_mode = cached_pipeline->clone_origin == Shader::CloneOrigin::Patch && !injected_async_patch
                ? Shader::PatchApplicationMode::Sync : Shader::PatchApplicationMode::Async;
          // TODO: make sure the pixel shaders have the same signature (through reflections) unless the vertex shader was also changed and has a different output signature? Just to make sure random hashes didn't end up replacing an accidentally equal hash (however unlikely)
          device_data.pipeline_cache_by_pipeline_clone_handle[pipeline_clone.handle] = cached_pipeline;

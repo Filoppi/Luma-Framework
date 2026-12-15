@@ -181,6 +181,8 @@ namespace Patch
       std::vector<uint8_t> code;
       Method method = Method::Bytecode;
       bool CanClone() const { return method != Method::Bytecode || !LUMA_PATCH_BYTECODE_SYNC || LUMA_PATCH_SYNC_MODE_CLONE; }
+      // Each method has a single provider (sync XOR async), so the method tells which one made the patch.
+      bool IsSync() const { return method == Method::Bytecode ? bool(LUMA_PATCH_BYTECODE_SYNC) : bool(LUMA_PATCH_RECIPE_SYNC); }
       std::optional<Hash::MD5::Digest> md5; // Bytecode method: MD5 of the patched container (debug)
 #if LUMA_USE_DXP
       // Recipe method: one report per recipe that modified the shader, in execution order.
