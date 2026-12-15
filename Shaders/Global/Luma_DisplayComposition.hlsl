@@ -631,6 +631,15 @@ float4 main(float4 pos : SV_Position) : SV_Target0
 // 	color.rgb = min(PeakWhiteNits / sRGB_WhiteLevelNits, color.rgb);
 // #endif
 
+#if 0 // Limit the brightest BT.2020 channel to the display peak without shifting hue. // TODO: merge with final gamut mapping and support HDR10. Maybe do this before UI, and again after.
+	if (LumaSettings.DisplayMode == 1)
+	{
+		const float peakWhite = LumaSettings.PeakWhiteNits / sRGB_WhiteLevelNits;
+		const float colorMaxChannel = max3(BT709_To_BT2020(color.rgb));
+		color.rgb *= peakWhite / max(peakWhite, colorMaxChannel);
+	}
+#endif
+
 	// Pre-round for scRGB
 	color = ApplyFP16StoreRoundingCorrection(color);
 
