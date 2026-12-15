@@ -4543,7 +4543,7 @@ namespace
 
          if (enable_ui_separation || hide_ui)
          {
-            cmd_list_data.is_known_ui_shader_bound = cmd_list_data.pipeline_state_original_graphics_shader_hashes.Contains(shader_hashes_UI);
+            cmd_list_data.is_known_ui_shader_bound = cmd_list_data.pipeline_state_original_graphics_shader_hashes.Contains(shader_hashes_UI) || cmd_list_data.is_drawing_ui; // TODO: finish "is_drawing_ui" etc!
          }
          else
          {
@@ -5206,7 +5206,11 @@ namespace
 
       cmd_list_data.enable_chain_indirect_texture_format_upgrades = (uint)enable_chain_indirect_texture_format_upgrades;
 
+      cmd_list_data.is_drawing_ui = false;
+
 #if DEVELOPMENT
+      cmd_list_data.display_encoding = DisplayEncodingType::Unknown;
+
       if (is_finish_command_list)
       {
          cmd_list_data.requires_join = secondary_cmd_list_data.requires_join;
@@ -5689,6 +5693,11 @@ namespace
 #if DEVELOPMENT
       Trace::EndFrame(device_data);
 #endif // DEVELOPMENT
+
+      cmd_list_data.is_drawing_ui = false;
+#if DEVELOPMENT
+      cmd_list_data.display_encoding = DisplayEncodingType::Unknown;
+#endif
 
       device_data.has_drawn_main_post_processing_previous = device_data.has_drawn_main_post_processing;
 #if ENABLE_SR
@@ -11635,7 +11644,9 @@ namespace
                      }
                   }
                }
+#if !GAME_UNREAL_ENGINE // UE uses "cmd_list_data.is_drawing_ui"
                if (enable_ui_separation || !shader_hashes_UI.Empty())
+#endif
                   ImGui::Checkbox(enable_ui_separation ? "Hide Gameplay UI" : "Hide UI", &hide_ui);
 #endif
 
