@@ -52,6 +52,19 @@ static const float3x3 AP1_2_XYZ = float3x3
     0.2722287168f, 0.6740817658f, 0.0536895174f,
     -0.0055746495f, 0.0040607335f, 1.0103391003f);
 
+// AP1 primaries with a D65 white point. The regular ACES AP1 matrices use D60.
+static const float3x3 AP1_D65_2_XYZ = float3x3(
+	 0.6475071987f, 0.1343791401f, 0.1685695883f,
+	 0.2660864084f, 0.6759677956f, 0.0579457960f,
+	-0.0054488684f, 0.0040720952f, 1.0904345240f);
+
+static const float3x3 XYZ_2_AP1_D65 = float3x3(
+	 1.6789045764f, -0.3323010164f, -0.2418822960f,
+	-0.6618111612f,  1.6108246262f,  0.0167095955f,
+	 0.0108608889f, -0.00767592688f,  0.9157945297f);
+
+static const float3 AP1_D65_Luminance = AP1_D65_2_XYZ[1];
+
 static const float3x3 XYZ_2_BT2020 = float3x3
 	(1.7166511880f, -0.3556707838f, -0.2533662814f,
     -0.6666843518f, 1.6164812366f, 0.0157685458f,
@@ -62,6 +75,8 @@ static const float3x3 XYZ_2_BT709 = float3x3
     -0.9692436363f, 1.8759675015f, 0.0415550574f,
     0.0556300797f, -0.2039769589f, 1.0569715142f);
 
+static const float3x3 BT709_TO_AP1_D65_MAT = mul(XYZ_2_AP1_D65, BT709_2_XYZ);
+static const float3x3 AP1_D65_TO_BT709_MAT = mul(XYZ_2_BT709, AP1_D65_2_XYZ);
 
 
 #define CS_BT709 0
