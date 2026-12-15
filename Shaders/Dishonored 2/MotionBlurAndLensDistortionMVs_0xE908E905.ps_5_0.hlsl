@@ -57,17 +57,13 @@ cbuffer PerViewCB : register(b1)
 #define DISABLE_LENS_DISTORTION 0
 #endif
 
-// 3Dmigoto declarations
-#define cmp -
-
+#define cmp
 
 void main(
   float4 v0 : SV_POSITION0,
   out float4 o0 : SV_TARGET0)
 {
   float4 r0,r1;
-  uint4 bitmask, uiDest;
-  float4 fDest;
 
   r0.xyz = float3(1,1,1) / cb_positiontoviewtexture.zzw;
   r0.x = cb_positiontoviewtexture.w * r0.x;
@@ -109,5 +105,4 @@ void main(
   r0.x = cmp(abs(r0.x) == 0.000000);
   if (r0.x != 0) discard;
   o0.xyzw = r1.xyzw;
-  return;
 }
