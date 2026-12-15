@@ -63,7 +63,9 @@ function Copy-PackageShaders {
         $isShader = $entry.Extension -in @(".hlsl", ".hlsli", ".h")
         $isRecipe = $entry.Name.EndsWith('.recipe.yml', [System.StringComparison]::OrdinalIgnoreCase)
         $isTexture = $relative -match '(^|[\\/])Textures[\\/]'
-        if (-not ($isShader -or $isRecipe -or $isTexture)) { continue }
+        # Third party licenses that must ship with the shaders they cover (e.g. the Unreal Engine EULA)
+        $isLicense = $entry.Name -match ' EULA\.(txt|md)$'
+        if (-not ($isShader -or $isRecipe -or $isTexture -or $isLicense)) { continue }
 
         New-Item -ItemType Directory -Path $Destination -Force | Out-Null
         Copy-Item -LiteralPath $entry.FullName -Destination $destinationPath -Force
@@ -190,6 +192,10 @@ try {
         Copy-Item (Join-Path $xessDir "LICENSE.txt") -Destination "$tempDir\Licenses\XeSS_LICENSE.txt" -Force
         Copy-Item (Join-Path $xessDir "third-party-programs.txt") -Destination "$tempDir\Licenses\XeSS_third-party-programs.txt" -Force
     }
+
+    # The Luma license covers the shipped Luma shaders
+    New-Item -ItemType Directory -Path "$tempDir\Licenses" -Force | Out-Null
+    Copy-Item (Join-Path $repoRoot "LICENSE.md") -Destination "$tempDir\Licenses\Luma_LICENSE.md" -Force
 
     # Addon at the zip root, under the canonical Luma-<Project>.addon name
     Copy-Item $addonFile.FullName -Destination (Join-Path $tempDir "Luma-$Project.addon") -Force
