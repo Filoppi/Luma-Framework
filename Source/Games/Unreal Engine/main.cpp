@@ -1438,8 +1438,7 @@ public:
       }
 
       TAAShaderInfo taa_shader_info = {};
-      const bool snowbreak = game_info.id == UE::GAME_SNOWBREAK;
-      bool is_taa_candidate = IsUE4TAACandidate(code, size, shader_hash, taa_shader_info, snowbreak) && FindShaderInfo(code, size, taa_shader_info, snowbreak);
+      bool is_taa_candidate = IsUE4TAACandidate(code, size, shader_hash, taa_shader_info) && FindShaderInfo(code, size, taa_shader_info);
       if (is_taa_candidate)
       {
          reshade::log::message(reshade::log::level::info, std::format("UE4: Detected UE4 TAA shader Candidate. Hash: 0x{:08X}", shader_hash).c_str());
@@ -2141,20 +2140,14 @@ public:
          }
       }
 
-      // Snowbreak runs TAA at the internal resolution, then does a bilinear ScreenPercentage upscale.
-      const bool snowbreak = game_info.id == UE::GAME_SNOWBREAK;
-      const bool is_upscale = snowbreak && !is_compute_shader && original_shader_hashes.Contains(0x8D87DAEB, reshade::api::shader_stage::pixel);
       shader_lock.lock(); // TODO: optimize (lock once at the top), or anyway split up and better filter the draw callsback
-      bool is_taa = !is_upscale && original_shader_hashes.Contains(shader_hashes_TAA);
-      bool is_taa_candidate = !is_taa && !is_upscale && original_shader_hashes.Contains(shader_hashes_TAA_Candidates);
-      if (!is_taa && !is_taa_candidate && !is_upscale)
+      bool is_taa = original_shader_hashes.Contains(shader_hashes_TAA);
+      bool is_taa_candidate = !is_taa && original_shader_hashes.Contains(shader_hashes_TAA_Candidates);
+      if (!is_taa && !is_taa_candidate)
          return DrawOrDispatchOverrideType::None;
 
       uint64_t shader_hash = is_compute_shader ? original_shader_hashes.compute_shaders[0] : original_shader_hashes.pixel_shaders[0];
       TAAShaderInfo taa_shader_info = {};
-      if (is_upscale)
-         taa_shader_info.source_texture_register = 0;
-      else
       {
          const auto info = taa_shader_candidate_info.find(shader_hash);
          if (info == taa_shader_candidate_info.end())
@@ -2173,27 +2166,6 @@ public:
             native_device_context->CSGetShaderResources(0, ARRAYSIZE(shader_resources), &shader_resources[0]);
          else
             native_device_context->PSGetShaderResources(0, ARRAYSIZE(shader_resources), &shader_resources[0]);
-         // At less than 100% screen percentage the TAA inputs can be smaller than the back buffer.
-         auto min_size = device_data.render_resolution;
-         if (snowbreak)
-         {
-            uint4 size = {};
-            DXGI_FORMAT format;
-            if (is_compute_shader)
-            {
-               com_ptr<ID3D11UnorderedAccessView> output;
-               native_device_context->CSGetUnorderedAccessViews(0, 1, &output);
-               if (output) GetResourceInfo(output.get(), size, format);
-            }
-            else
-            {
-               com_ptr<ID3D11RenderTargetView> output;
-               native_device_context->OMGetRenderTargets(1, &output, nullptr);
-               if (output) GetResourceInfo(output.get(), size, format);
-            }
-            if (size.x && size.y)
-               min_size = {float(size.x), float(size.y)};
-         }
          size_t color_texture_count = 0;
          size_t depth_texture_count = 0;
          size_t velocity_texture_count = 0;
@@ -2218,7 +2190,7 @@ public:
 
             if (std::fabs(output_aspect_ratio - swapchain_aspect_ratio) > FLT_EPSILON)
                continue;
-            if (desc.Width < min_size.x || desc.Height < min_size.y)
+            if (desc.Width < device_data.render_resolution.x || desc.Height < device_data.render_resolution.y)
                continue;
 
             switch (desc.Format)
@@ -2267,8 +2239,6 @@ public:
       }
 
       // if we already drew SR this frame, copy dlss output to shader output (some games run different quality settings in the same frame?)
-      if (snowbreak && device_data.has_drawn_sr)
-         return DrawOrDispatchOverrideType::None;
       if (is_taa && device_data.has_drawn_sr)
       {
          com_ptr<ID3D11RenderTargetView> render_target_views[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]; // There should only be 1 or 2
@@ -2310,17 +2280,11 @@ public:
          return DrawOrDispatchOverrideType::Skip;
       }
 
-      if ((is_taa || is_upscale) && device_data.sr_type != SR::Type::None && !device_data.sr_suppressed)
+      if (is_taa && device_data.sr_type != SR::Type::None && !device_data.sr_suppressed)
       {
-         const bool capture_only = snowbreak && !is_upscale;
-         if (is_upscale && (!game_device_data.depth_buffer || !game_device_data.sr_motion_vectors))
-            return DrawOrDispatchOverrideType::None;
-         if (capture_only)
-            game_device_data.depth_buffer = nullptr;
-
          device_data.taa_detected = true;
-         if (!is_upscale && (is_compute_shader ? !device_data.native_compute_shaders[CompileTimeStringHash("Decode MVs CS")]
-                                               : !device_data.native_pixel_shaders[CompileTimeStringHash("Decode MVs PS")]))
+         if (is_compute_shader ? !device_data.native_compute_shaders[CompileTimeStringHash("Decode MVs CS")]
+                               : !device_data.native_pixel_shaders[CompileTimeStringHash("Decode MVs PS")])
          {
             device_data.force_reset_sr = true;
             return DrawOrDispatchOverrideType::None;
@@ -2339,7 +2303,7 @@ public:
             native_device_context->CSGetUnorderedAccessViews(0, ARRAYSIZE(unordered_access_views), &unordered_access_views[0]);
          else
             native_device_context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, &render_target_views[0], &depth_stencil_view);
-         if (!is_upscale && global_cb_info.size == 0)
+         if (global_cb_info.size == 0)
          {
             // The first time we run TAA, we can get the global cbuffer size now
             // we can then use this to detect the cbuffer in the CPU during OnMapBufferRegion and OnUnmapBufferRegion hooks
@@ -2358,9 +2322,9 @@ public:
             return DrawOrDispatchOverrideType::None;
          }
          const bool dlss_inputs_valid = shader_resources[taa_shader_info.source_texture_register] &&
-            (is_upscale || (shader_resources[taa_shader_info.depth_texture_register] && shader_resources[taa_shader_info.velocity_texture_register])) &&
+            shader_resources[taa_shader_info.depth_texture_register] && shader_resources[taa_shader_info.velocity_texture_register] &&
             (is_compute_shader ? unordered_access_views[0].get() != nullptr : render_target_views[0].get() != nullptr);
-         ASSERT_ONCE(is_upscale || dlss_inputs_valid);
+         ASSERT_ONCE(dlss_inputs_valid);
          if (dlss_inputs_valid)
          {
             if (game_device_data.found_per_view_globals.load() == false)
@@ -2382,18 +2346,7 @@ public:
             D3D11_TEXTURE2D_DESC taa_output_texture_desc;
             output_color->GetDesc(&taa_output_texture_desc);
 
-            uint4 upscale_input_size = {};
-            if (is_upscale)
-            {
-               DXGI_FORMAT format;
-               GetResourceInfo(shader_resources[0].get(), upscale_input_size, format);
-               // The same shader blits a subrect when returning from battle to the hub. Upscaling the entire texture would zoom in.
-               if (upscale_input_size.x < sr_instance_data->min_resolution || upscale_input_size.y < sr_instance_data->min_resolution ||
-                   upscale_input_size.x > taa_output_texture_desc.Width || upscale_input_size.y > taa_output_texture_desc.Height ||
-                   upscale_input_size.x * taa_output_texture_desc.Height != upscale_input_size.y * taa_output_texture_desc.Width)
-                  return DrawOrDispatchOverrideType::None;
-            }
-            else if (taa_output_texture_desc.Width != device_data.render_resolution.x || taa_output_texture_desc.Height != device_data.render_resolution.y)
+            if (taa_output_texture_desc.Width != device_data.render_resolution.x || taa_output_texture_desc.Height != device_data.render_resolution.y)
             {
                float output_aspect_ratio = static_cast<float>(taa_output_texture_desc.Width) / static_cast<float>(taa_output_texture_desc.Height);
                float swapchain_aspect_ratio = device_data.render_resolution.x / device_data.render_resolution.y;
@@ -2412,15 +2365,14 @@ public:
             // game_device_data.render_resolution     = {(float)taa_output_texture_desc.Width, (float)taa_output_texture_desc.Height, 1.0f / (float)taa_output_texture_desc.Width, 1.0f / (float)taa_output_texture_desc.Height};
             device_data.sr_render_resolution_scale = 1.0f; // DLAA only
 
-            const uint2 sr_output_size = snowbreak ? uint2{taa_output_texture_desc.Width, taa_output_texture_desc.Height}
-                                                   : GetSROutputSize(native_device_context, game_device_data, is_compute_shader, taa_shader_info, taa_output_texture_desc);
+            const uint2 sr_output_size = GetSROutputSize(native_device_context, game_device_data, is_compute_shader, taa_shader_info, taa_output_texture_desc);
             const bool sr_output_is_partial = sr_output_size != uint2{taa_output_texture_desc.Width, taa_output_texture_desc.Height}; // SR then writes into a copy of the output area
 
             SR::SettingsData settings_data;
             settings_data.output_width = sr_output_size.x;
             settings_data.output_height = sr_output_size.y;
-            settings_data.render_width = is_upscale ? upscale_input_size.x : UINT(game_device_data.render_resolution.x);
-            settings_data.render_height = is_upscale ? upscale_input_size.y : UINT(game_device_data.render_resolution.y);
+            settings_data.render_width = UINT(game_device_data.render_resolution.x);
+            settings_data.render_height = UINT(game_device_data.render_resolution.y);
             settings_data.dynamic_resolution = true;
             settings_data.hdr = true; // Unreal Engine does DLSS before tonemapping, in HDR linear space
             settings_data.inverted_depth = true;
@@ -2429,33 +2381,17 @@ public:
             settings_data.render_preset = dlss_render_preset;
             settings_data.mvs_x_scale = 1.0f;
             settings_data.mvs_y_scale = 1.0f;
-            if (is_upscale)
-            {
-               D3D11_TEXTURE2D_DESC mv_desc;
-               game_device_data.sr_motion_vectors->GetDesc(&mv_desc);
-               // UE binds a 1x1 velocity texture in menus. Keep the previous scale so OptiScaler doesn't recreate the feature every frame.
-               if (mv_desc.Width > 4 && mv_desc.Height > 4 && mv_desc.Width <= upscale_input_size.x && mv_desc.Height <= upscale_input_size.y)
-               {
-                  settings_data.mvs_x_scale = float(upscale_input_size.x) / mv_desc.Width;
-                  settings_data.mvs_y_scale = float(upscale_input_size.y) / mv_desc.Height;
-               }
-               else
-               {
-                  settings_data.mvs_x_scale = sr_instance_data->settings_data.mvs_x_scale;
-                  settings_data.mvs_y_scale = sr_instance_data->settings_data.mvs_y_scale;
-               }
-            }
             const bool sr_output_supported = sr_output_size.x >= sr_instance_data->min_resolution && sr_output_size.y >= sr_instance_data->min_resolution;
             // DLSS already skips unchanged settings for the current instance and context.
-            const bool sr_settings_updated = !capture_only && sr_output_supported && sr_implementations[device_data.sr_type]->UpdateSettings(sr_instance_data, native_device_context, settings_data);
+            const bool sr_settings_updated = sr_output_supported && sr_implementations[device_data.sr_type]->UpdateSettings(sr_instance_data, native_device_context, settings_data);
 
             constexpr bool dlss_use_native_uav = true;
             bool dlss_output_supports_uav = dlss_use_native_uav && (taa_output_texture_desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS) != 0 && !sr_output_is_partial;
 
-            bool skip_dlss = !capture_only && !sr_settings_updated;
+            bool skip_dlss = !sr_settings_updated;
             bool dlss_output_changed = false;
             // Create a copy that supports Unordered Access if it wasn't already supported
-            if (!capture_only && !dlss_output_supports_uav)
+            if (!dlss_output_supports_uav)
             {
                D3D11_TEXTURE2D_DESC dlss_output_texture_desc = taa_output_texture_desc;
                dlss_output_texture_desc.Width = sr_output_size.x;
@@ -2480,7 +2416,7 @@ public:
                   skip_dlss = true;
                }
             }
-            else if (!capture_only)
+            else
             {
                ASSERT_ONCE(device_data.sr_output_color == nullptr);
                device_data.sr_output_color = output_color;
@@ -2488,17 +2424,14 @@ public:
             if (!skip_dlss)
             {
                game_device_data.sr_source_color = nullptr;
-               if (!capture_only)
-                  shader_resources[taa_shader_info.source_texture_register]->GetResource(&game_device_data.sr_source_color);
-               if (!is_upscale)
+               shader_resources[taa_shader_info.source_texture_register]->GetResource(&game_device_data.sr_source_color);
                {
                   game_device_data.depth_buffer = nullptr;
                   shader_resources[taa_shader_info.depth_texture_register]->GetResource(&game_device_data.depth_buffer);
                   com_ptr<ID3D11Resource> object_velocity;
                   shader_resources[taa_shader_info.velocity_texture_register]->GetResource(&object_velocity);
 
-                  if (!AreResourcesEqual(object_velocity.get(), game_device_data.sr_motion_vectors.get(), false /*check_format*/) ||
-                      (capture_only && (is_compute_shader ? !game_device_data.sr_motion_vectors_uav : !game_device_data.sr_motion_vectors_rtv)))
+                  if (!AreResourcesEqual(object_velocity.get(), game_device_data.sr_motion_vectors.get(), false /*check_format*/))
                   {
                      com_ptr<ID3D11Texture2D> object_velocity_texture;
                      hr = object_velocity->QueryInterface(&object_velocity_texture);
@@ -2507,17 +2440,11 @@ public:
                      {
                         game_device_data.depth_buffer = nullptr;
                         game_device_data.sr_source_color = nullptr;
-                        if (dlss_output_supports_uav && !capture_only) device_data.sr_output_color = nullptr;
+                        if (dlss_output_supports_uav) device_data.sr_output_color = nullptr;
                         return DrawOrDispatchOverrideType::None;
                      }
                      D3D11_TEXTURE2D_DESC object_velocity_texture_desc;
                      object_velocity_texture->GetDesc(&object_velocity_texture_desc);
-                     if (capture_only)
-                     {
-                        game_device_data.sr_motion_vectors_uav = nullptr;
-                        game_device_data.sr_motion_vectors_rtv = nullptr;
-                        object_velocity_texture_desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
-                     }
                      ASSERT_ONCE((object_velocity_texture_desc.BindFlags & D3D11_BIND_RENDER_TARGET) == D3D11_BIND_RENDER_TARGET);
 #if 1 // Use the higher quality for MVs, the game's one were R16G16F. This has a ~1% cost on performance but helps with reducing shimmering on fine lines (stright lines looking segmented, like Bart's hair or Shark's teeth) when the camera is moving in a linear fashion.
                      object_velocity_texture_desc.Format = DXGI_FORMAT_R32G32_FLOAT;
@@ -2553,13 +2480,7 @@ public:
                   }
                }
 
-               if (capture_only && (is_compute_shader ? !game_device_data.sr_motion_vectors_uav : !game_device_data.sr_motion_vectors_rtv))
-               {
-                  game_device_data.depth_buffer = nullptr;
-                  return DrawOrDispatchOverrideType::None;
-               }
-
-               if (!capture_only && taa_shader_info.has_multiple_render_targets)
+               if (taa_shader_info.has_multiple_render_targets)
                {
                   // Call original draw to populate all render targets then replace the first one later with DLSS output
                   if (original_draw_dispatch_func && *original_draw_dispatch_func)
@@ -2581,15 +2502,7 @@ public:
                   SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaData, 0, 0, 0.f, 0.f, do_safety_checks);
                }
 
-               if (!is_upscale)
-                  DecodeMotionVectors(is_compute_shader, native_device_context, device_data, taa_shader_info);
-               if (capture_only)
-               {
-                  // Let the game run TAA. The later upscale pass supplies its own color input.
-                  draw_state_stack.Restore(native_device_context);
-                  compute_state_stack.Restore(native_device_context);
-                  return DrawOrDispatchOverrideType::None;
-               }
+               DecodeMotionVectors(is_compute_shader, native_device_context, device_data, taa_shader_info);
                ID3D11RenderTargetView* const* rtvs_const = (ID3D11RenderTargetView**)std::addressof(render_target_views[0]);
                native_device_context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs_const, depth_stencil_view.get());
                // UE4 seems to skip taa on the first frame after a camera cut.
