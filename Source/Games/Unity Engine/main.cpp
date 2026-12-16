@@ -50,13 +50,15 @@ namespace
    const GameInfo* game_info = nullptr;
    uint32_t game_id = GAME_UNITY_ENGINE_GENERIC;
 
+   ShaderHashesList shader_hashes_Tonemap;
+   ShaderHashesList shader_hashes_Blit;
+
    // HKS
    namespace
    {
       ShaderHashesList shader_hashes_CharacterLight;
       ShaderHashesList shader_hashes_UI_VideoDecode;
       ShaderHashesList shader_hashes_UI_Sprite;
-      ShaderHashesList shader_hashes_Tonemap;
 
       float fake_hdr_effect = 0.5f;
       float expand_hdr_gamut = 0.1f;
@@ -175,6 +177,9 @@ public:
                "E17B54F4",
                "EAD71346",
             };
+         for (const auto& hash : redirected_shader_hashes["PoPTLC_Tonemap"])
+            shader_hashes_Tonemap.pixel_shaders.emplace(std::stoul(hash, nullptr, 16));
+         shader_hashes_Blit.pixel_shaders.emplace(std::stoul("49E25D6C", nullptr, 16));
       }
 
       if (game_id == GAME_HOLLOW_KNIGHT_SILKSONG)
@@ -289,8 +294,61 @@ public:
 
    DrawOrDispatchOverrideType OnDrawOrDispatch(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, reshade::api::shader_stage stages, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, bool is_custom_pass, bool& updated_cbuffers, std::function<void()>* original_draw_dispatch_func) override
    {
+      if (game_id == GAME_POPTLC && is_custom_pass)
+      {
+         const bool is_blit = original_shader_hashes.Contains(shader_hashes_Blit);
+         if (!is_blit && !original_shader_hashes.Contains(shader_hashes_Tonemap))
+            return DrawOrDispatchOverrideType::None;
+
+         com_ptr<ID3D11RenderTargetView> rtv;
+         native_device_context->OMGetRenderTargets(1, &rtv, nullptr);
+         if (rtv.get())
+         {
+            com_ptr<ID3D11Resource> resource;
+            rtv->GetResource(&resource);
+            D3D11_RENDER_TARGET_VIEW_DESC desc;
+            rtv->GetDesc(&desc);
+            const bool encode_srgb = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+            if (is_blit)
+            {
+               if (!encode_srgb || desc.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D || desc.Texture2D.MipSlice != 0)
+                  return DrawOrDispatchOverrideType::None;
+
+               D3D11_TEXTURE2D_DESC texture_desc;
+               static_cast<ID3D11Texture2D*>(resource.get())->GetDesc(&texture_desc);
+               if (texture_desc.Width != 256 || texture_desc.Height != 144)
+                  return DrawOrDispatchOverrideType::None;
+            }
+
+            // In PoPTLC the user can take screenshots (snaptshops) of the scene, through the "Memory Shaders" feature. These spawn a new view/camera and render to a custom texture, independently of the main game's camera.
+            // Given it's always 16:9, luma will upgrade the texture to R16G16B16A16_FLOAT, and as such it will miss the UNORM_SRGB to UNORM automated gamma conversions.
+            // We can't really know when to handle this inside of DX11 "CopyResource" because the original resource is typeless and anyway many times we might not want to do custom gamma handling in there (it depends on the case/game).
+            // So when we detect the game is rendering a screenshot frame, we force tonemap to SDR and also pre-apply gamma so the screenshot will look correct.
+            // 
+            // The game also downscales the screenshot RT to a smaller thumbnail (256x144) through a blit (copy) shader, again here we need to manually apply sRGB because the source texture wouldn't be UNORM_SRGB.
+            bool is_screenshot_capture_rt = false;
+            {
+               char name[32] = {};
+               UINT size = sizeof(name) - 1;
+               if (resource->GetPrivateData(WKPDID_D3DDebugObjectName, &size, name) == S_OK)
+                  is_screenshot_capture_rt = std::string_view(name) == (is_blit ? "ThumbnailGenerateRT" : "ScreenshotCaptureRT");
+               else
+               {
+                  wchar_t wide_name[32] = {};
+                  size = sizeof(wide_name) - sizeof(wchar_t);
+                  is_screenshot_capture_rt = resource->GetPrivateData(WKPDID_D3DDebugObjectNameW, &size, wide_name) == S_OK && std::wstring_view(wide_name) == (is_blit ? L"ThumbnailGenerateRT" : L"ScreenshotCaptureRT");
+               }
+            }
+            if (is_screenshot_capture_rt)
+            {
+               SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaSettings);
+               SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaData, 1, encode_srgb);
+               updated_cbuffers = true;
+            }
+         }
+      }
       // TODO: make a subclass for these games?
-      if (game_id == GAME_HOLLOW_KNIGHT_SILKSONG)
+      else if (game_id == GAME_HOLLOW_KNIGHT_SILKSONG)
       {
          auto& game_device_data = *static_cast<GameDeviceDataHollowKnightSilksong*>(device_data.game);
 

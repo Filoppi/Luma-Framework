@@ -230,10 +230,12 @@ float3 ApplyExposure(float3 color)
 
 float3 TonemapAndGrade(float3 color, Texture2D<float4> _texture, SamplerState _sampler)
 {
+  bool forceSDR = LumaData.CustomData1 != 0;
+  const bool hdr = LumaSettings.DisplayMode == 1 && !forceSDR;
   const float relativePeak = LumaSettings.PeakWhiteNits / LumaSettings.GamePaperWhiteNits;
   static const float GradingSDRShoulderStart = 0.5;
   float3 sdr;
-  if (LumaSettings.DisplayMode == 1)
+  if (hdr)
   {
     // Added by Luma. the game was just clipping
     DICESettings config = DefaultDICESettings(DICE_TYPE_BY_CHANNEL_PQ); // Do DICE by channel to desaturate highlights and keep the SDR range unotuched
@@ -257,7 +259,7 @@ float3 TonemapAndGrade(float3 color, Texture2D<float4> _texture, SamplerState _s
   // The game uses linear RGB for both LUT input and output.
   const uint lutSize = (uint)round(1.0 / cb0[130].y);
   float3 graded = SampleLUT(_texture, _sampler, sdr, lutSize, true);
-  if (LumaSettings.DisplayMode == 1)
+  if (hdr)
   {
     const float3 gradedBlack = _texture.Load(int3(0, 0, 0)).rgb;
     graded = RestorePostProcessFromBlack(color, sdr, graded, gradedBlack);
@@ -296,6 +298,15 @@ void main(
 #if VIGNETTE
   color = ApplyVignette(inCoords, color, VignetteTexture, sampler0);
 #endif
+
+  // Luma: Screenshots (e.g. Memory Shards feature in the game) need to be saved as SDR as they end up stored as PNG and viewed back as UNORM_SRGB and hence linear. See c++ for more.
+  bool isScreenshot = LumaData.CustomData1 != 0;
+  if (isScreenshot)
+  {
+    bool forceGamma = LumaData.CustomData2 != 0;
+    outColor = float4(forceGamma ? linear_to_sRGB_gamma(color, GCT_SATURATE) : saturate(color), 1.0);
+    return;
+  }
 
 #if UI_DRAW_TYPE == 2 // Scale by the inverse of the relative UI brightness so we can draw the UI at brightness 1x and then multiply it back to its intended range
 	ColorGradingLUTTransferFunctionInOutCorrected(color.rgb, VANILLA_ENCODING_TYPE, GAMMA_CORRECTION_TYPE, true);
