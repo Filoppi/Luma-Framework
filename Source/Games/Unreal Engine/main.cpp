@@ -2695,12 +2695,22 @@ public:
 
       UE::CameraHook::Update(engine_version, game_info.id);
       UE::GameSpeedHook::Update();
+
       // This is only safe during present as it changes cvars
       UE::ConsoleVariables::Update(device_data.output_resolution.y > 0 ? double(device_data.output_resolution.x) / double(device_data.output_resolution.y) : 0.0, engine_version.value);
-      // Set every frame just in case
-      if (HasCombinedLUTUpgrade(UE::CombineLUT::Upgrades::ImprovePrecision) && UE::ConsoleVariables::SetLUTSize(engine_version.value, upgraded_combined_lut_size))
+
+      // Re-fresh the LUT size every frame, just in case, and also disable it in case luma was currently off, which can happen during development.
+      uint32_t target_combined_lut_size = upgraded_combined_lut_size;
+#if LUMA_PATCH_SYNC_MODE_CLONE // If this is enabled, it means that when we disable custom shaders, we'd also unload the live patched ones, which contained the fix to support upgraded lut sizes
+      // Up to 5.1 the LUT size CVar wasn't followed by the shaders, so unless we have LUT shaders enabled, we can't allow the cvar to change from the default value (hardcoded in shaders)
+      if (!UE::CombineLUT::IsShaderLUTSizeVariable(engine_version.value) && (!custom_shaders_enabled || !allow_patches || patches_unloaded))
       {
-         game_device_data.combined_lut_size = upgraded_combined_lut_size;
+         target_combined_lut_size = UE::CombineLUT::OriginalLUTSize;
+      }
+#endif
+      if (HasCombinedLUTUpgrade(UE::CombineLUT::Upgrades::ImprovePrecision) && UE::ConsoleVariables::SetLUTSize(engine_version.value, target_combined_lut_size))
+      {
+         game_device_data.combined_lut_size = target_combined_lut_size;
       }
 
       {
