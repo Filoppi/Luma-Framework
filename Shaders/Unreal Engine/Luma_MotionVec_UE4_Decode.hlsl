@@ -138,7 +138,7 @@ void main(float4 pos: SV_Position0, out float2 OutMotionVectorTex: SV_Target0)
    screenSpaceDelta = motionDelta * renderRes.xy;
 
 #if CS
-   OutMotionVectorTex[outCoords].xy = ApplyFP16StoreRoundingCorrection(float2(-screenSpaceDelta * float2(0.5, -0.5)).xyxy).xy
+   OutMotionVectorTex[outCoords].xy = ApplyFP16StoreRoundingCorrection(float2(-screenSpaceDelta * float2(0.5, -0.5)).xyxy).xy;
 #else
    OutMotionVectorTex.xy = ApplyFP16StoreRoundingCorrection(float2(-screenSpaceDelta * float2(0.5, -0.5)).xyxy).xy;
 #endif
