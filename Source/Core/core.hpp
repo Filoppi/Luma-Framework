@@ -300,7 +300,7 @@ namespace
 #endif 
    PUBLISHING_CONSTEXPR bool custom_shaders_enabled = true;
    // Master switch for patch clones only (files bypass it). DEV/TEST UI only.
-   bool allow_patches = true;
+   PUBLISHING_CONSTEXPR bool allow_patches = true;
 #if (LUMA_PATCH_PROVIDERS & (LUMA_PATCH_PROVIDER_BYTECODE_SYNC | LUMA_PATCH_PROVIDER_RECIPE_SYNC)) && !LUMA_PATCH_SYNC_MODE_CLONE
    bool strip_original_shaders_debug_data = false;
 #endif
