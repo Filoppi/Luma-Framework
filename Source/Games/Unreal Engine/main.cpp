@@ -2693,7 +2693,7 @@ public:
 #endif
       game_device_data.jitter = {0.0f, 0.0f};
 
-      UE::CameraHook::Update(engine_version);
+      UE::CameraHook::Update(engine_version, game_info.id);
       UE::GameSpeedHook::Update();
       // This is only safe during present as it changes cvars
       UE::ConsoleVariables::Update(device_data.output_resolution.y > 0 ? double(device_data.output_resolution.x) / double(device_data.output_resolution.y) : 0.0, engine_version.value);

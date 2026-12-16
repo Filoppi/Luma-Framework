@@ -16,6 +16,7 @@
 #include <unordered_map>
 #include <Windows.h>
 #include "engine_version.hpp"
+#include "game_id.h"
 #include "head_tracking.hpp"
 
 #if defined(ENABLE_SAFETYHOOK) && ENABLE_SAFETYHOOK && defined(_M_X64)
@@ -667,6 +668,81 @@ namespace UE::CameraHook
       return result;
    }
 
+   // Abzu: its cameras take a vertical FOV, and turn it into the horizontal one of the engine for the aspect ratio of the viewport, capped at 100 degrees:
+   // "FOV = min(2 * atan(tan(VerticalFOV / 2) * AspectRatio), 100)".
+   // That's Hor+ until the cap, and Vert- past it. The FOV fix above expects the horizontal FOV of the reference aspect ratio instead, so it'd extend the FOV twice.
+   // The conversion is redone with the reference aspect ratio, so the view info keeps the FOV the game has at 16:9 (and its cap), and the FOV fix extends it.
+   // Its other uses of the aspect ratio (e.g. the horizontal framing of the player) are left as they are.
+   namespace Abzu
+   {
+      // Offsets in the camera settings (the second argument) and in "FMinimalViewInfo" (the third)
+      constexpr size_t settings_vertical_fov = 0x18;
+      constexpr size_t view_info_fov = 0x18;
+      constexpr float max_fov = 100.f;
+
+      // "movss xmm0, [rbx + 0x18]", "mulss xmm0, [rip + PI / 360]", "call tanf", "mulss xmm0, xmm7" (the aspect ratio), "call atanf", "mulss xmm0, [rip + 180 / PI]"
+      inline bool MatchFovConversion(const EngineVersionDetail::Image& image, const uint8_t* code)
+      {
+         constexpr uint8_t load[] = {0xF3, 0x0F, 0x10, 0x43, uint8_t(settings_vertical_fov)};
+         constexpr uint8_t multiply_aspect_ratio[] = {0xF3, 0x0F, 0x59, 0xC7};
+         constexpr uint32_t pi_over_360 = 0x3C0EFA35;
+         if (std::memcmp(code, load, sizeof(load)) != 0) return false;
+         uint32_t constant;
+         size_t length;
+         if (!Detail::MatchConstantMultiply(image, code + 5, constant, length) || length != 8 || constant != pi_over_360) return false;
+         return code[13] == 0xE8 && std::memcmp(code + 18, multiply_aspect_ratio, sizeof(multiply_aspect_ratio)) == 0 && code[22] == 0xE8 && code[27] == 0xF3 && code[28] == 0x0F && code[29] == 0x59 && code[30] == 0x05;
+      }
+
+      inline Target FindTarget(HMODULE module)
+      {
+         using namespace EngineVersionDetail;
+         Target result;
+#if defined(_M_X64)
+         const auto* base = reinterpret_cast<const uint8_t*>(module);
+         if (!IsReadable(base, sizeof(IMAGE_DOS_HEADER))) return result;
+         const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+         if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0 || dos->e_lfanew > 1024 * 1024) return result;
+         const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+         if (!IsReadable(nt, sizeof(*nt)) || nt->Signature != IMAGE_NT_SIGNATURE || nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
+            nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC || nt->FileHeader.NumberOfSections > 96) return result;
+         const Image image{base, nt->OptionalHeader.SizeOfImage};
+         const auto* sections = IMAGE_FIRST_SECTION(nt);
+         if (!image.Contains(sections, sizeof(*sections) * nt->FileHeader.NumberOfSections) ||
+            !IsReadable(sections, sizeof(*sections) * nt->FileHeader.NumberOfSections)) return result;
+
+         constexpr size_t match_size = 31;
+         for (unsigned section_index = 0; section_index < nt->FileHeader.NumberOfSections; ++section_index)
+         {
+            const auto& section = sections[section_index];
+            if ((section.Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0 || section.VirtualAddress >= image.size) continue;
+            const size_t size = (std::min)(size_t(section.Misc.VirtualSize), image.size - section.VirtualAddress);
+            const auto* code = base + section.VirtualAddress;
+            if (size <= match_size || !IsReadable(code, size)) continue;
+            const uint8_t* const end = code + size - match_size;
+            for (const uint8_t* match = code; match < end; ++match)
+            {
+               match = static_cast<const uint8_t*>(std::memchr(match, 0xF3, end - match));
+               if (!match) break;
+               if (!MatchFovConversion(image, match)) continue;
+               const uint8_t* const function = Detail::FindFunctionStart(image, nt, match);
+               if (!function || function == result.function) continue;
+               if (result.function)
+               {
+                  result = {};
+                  result.status = Status::Ambiguous;
+                  return result;
+               }
+               result.function = function;
+               result.call_site = match; // The conversion itself
+            }
+         }
+#else
+         (void)module;
+#endif
+         return result;
+      }
+   }
+
    struct State
    {
       std::atomic<Status> status = Status::Disabled;
@@ -678,8 +754,13 @@ namespace UE::CameraHook
       std::atomic<bool> arguments_checked = false;
       std::atomic<uint32_t> calls = 0;
       std::atomic<uint32_t> last_flags = 0;
+      // Game specific hook, for games that pre-scale their FOV with the aspect ratio (see "Abzu")
+      std::atomic<Status> game_fov_status = Status::Disabled;
+      uintptr_t game_fov_function_offset = 0;
+      std::atomic<uint32_t> game_fov_calls = 0;
 #if UE_CAMERA_HOOK_SUPPORTED
       SafetyHookInline hook;
+      SafetyHookInline game_fov_hook;
 #endif
    };
    inline State state;
@@ -725,11 +806,61 @@ namespace UE::CameraHook
       state.calls.fetch_add(1, std::memory_order_relaxed);
       return result;
    }
+
+   // Abzu's camera view function: (camera, camera settings, FMinimalViewInfo& out)
+   inline void AbzuFovDetour(void* camera, const uint8_t* camera_settings, uint8_t* view_info)
+   {
+      state.game_fov_hook.call<void>(camera, camera_settings, view_info);
+
+      // Without the FOV fix the game's own scaling is kept, as it's better than none
+      if (!settings.enabled.load(std::memory_order_relaxed) || !settings.fix_fov_scaling.load(std::memory_order_relaxed) || state.status.load(std::memory_order_relaxed) != Status::Hooked) return;
+      if (!camera_settings || !view_info) return;
+
+      float vertical_fov;
+      std::memcpy(&vertical_fov, camera_settings + Abzu::settings_vertical_fov, sizeof(vertical_fov));
+      if (!std::isfinite(vertical_fov) || vertical_fov <= 0.f || vertical_fov >= 180.f) return;
+      // The game's math (in single precision), with the reference aspect ratio in place of the viewport's
+      constexpr float pi_over_360 = 3.14159265358979323846f / 360.f;
+      constexpr float radians_to_degrees = 180.f / 3.14159265358979323846f;
+      float fov = std::atan(std::tan(vertical_fov * pi_over_360) * float(reference_aspect_ratio)) * radians_to_degrees * 2.f;
+      fov = (std::min)(fov, Abzu::max_fov);
+      std::memcpy(view_info + Abzu::view_info_fov, &fov, sizeof(fov));
+      state.game_fov_calls.fetch_add(1, std::memory_order_relaxed);
+   }
+
+   inline void InstallGameFovHook(HMODULE module, uint32_t game_id)
+   {
+      if (game_id != GAME_ABZU) return;
+      const Target target = Abzu::FindTarget(module);
+      if (!target.function)
+      {
+         state.game_fov_status = target.status;
+         reshade::log::message(reshade::log::level::warning, target.status == Status::Ambiguous ? "UE Camera Hook: Abzu FOV conversion: more than one function matches." : "UE Camera Hook: Abzu FOV conversion not found.");
+         return;
+      }
+      state.game_fov_function_offset = reinterpret_cast<uintptr_t>(target.function) - reinterpret_cast<uintptr_t>(module);
+      auto hook = safetyhook::InlineHook::create(const_cast<uint8_t*>(target.function), reinterpret_cast<void*>(&AbzuFovDetour), safetyhook::InlineHook::StartDisabled);
+      if (!hook)
+      {
+         state.game_fov_status = Status::HookFailed;
+         reshade::log::message(reshade::log::level::error, "UE Camera Hook: failed to create the Abzu FOV hook.");
+         return;
+      }
+      state.game_fov_hook = std::move(*hook);
+      state.game_fov_status = Status::Hooked;
+      if (!state.game_fov_hook.enable())
+      {
+         state.game_fov_status = Status::HookFailed;
+         reshade::log::message(reshade::log::level::error, "UE Camera Hook: failed to enable the Abzu FOV hook.");
+         return;
+      }
+      reshade::log::message(reshade::log::level::info, std::format("UE Camera Hook: hooked the Abzu FOV conversion at +0x{:X} (+0x{:X}).", state.game_fov_function_offset, reinterpret_cast<uintptr_t>(target.call_site) - reinterpret_cast<uintptr_t>(module)).c_str());
+   }
 #endif
 
    // Finds and hooks the function the first time the feature is enabled. The hook then stays for the rest of the process, and passes through while disabled.
    // Call it once the game is running (e.g. on present), not at load time.
-   inline void Update(const EngineVersion& engine_version)
+   inline void Update(const EngineVersion& engine_version, uint32_t game_id = GAME_UNREAL_ENGINE_GENERIC)
    {
       const bool enabled = settings.enabled.load(std::memory_order_relaxed);
       HeadTracking::Update(enabled && state.status.load(std::memory_order_relaxed) == Status::Hooked);
@@ -791,8 +922,12 @@ namespace UE::CameraHook
          reshade::log::message(reshade::log::level::info, std::format("UE Camera Hook: hooked ULocalPlayer::GetProjectionData at +0x{:X}.", state.function_offset).c_str());
       else
          reshade::log::message(reshade::log::level::info, std::format("UE Camera Hook: hooked +0x{:X}, called from +0x{:X}.", state.function_offset, state.call_site_offset).c_str());
+
+      // Only once the engine hook works, as the game's own FOV scaling is undone for the FOV fix to replace it
+      InstallGameFovHook(module, game_id);
 #else
       (void)engine_version;
+      (void)game_id;
       state.status = Status::Unsupported;
 #endif
    }
@@ -872,6 +1007,14 @@ namespace UE::CameraHook
                (flags & EditFlags_ViewOffset) ? ", view offset" : "",
                (flags & EditFlags_Pivot) ? " around the pivot" : "",
                (flags & EditFlags_HeadTracking) ? ", head tracking" : "");
+         }
+         switch (state.game_fov_status.load(std::memory_order_relaxed))
+         {
+         case Status::Disabled: break;
+         case Status::Hooked: ImGui::Text("Game FOV scaling: replaced at +0x%llX, %u calls", static_cast<unsigned long long>(state.game_fov_function_offset), state.game_fov_calls.load(std::memory_order_relaxed)); break;
+         case Status::Ambiguous: ImGui::TextUnformatted("Game FOV scaling: more than one function matches, not replaced"); break;
+         case Status::HookFailed: ImGui::TextUnformatted("Game FOV scaling: failed to hook, not replaced"); break;
+         default: ImGui::TextUnformatted("Game FOV scaling: not found, not replaced"); break;
          }
          break;
       }
