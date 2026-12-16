@@ -1,6 +1,7 @@
 #include "../Includes/Common.hlsl"
 #include "../Includes/ColorGradingLUT.hlsl" // Use this as it has some gamma correction helpers
 #include "../Includes/Reinhard.hlsl"
+#include "../Includes/Oklab.hlsl"
 
 Texture2D<float4> sourceTexture : register(t0);
 Texture2D<float4> uiTexture : register(t1); // Optional: Pre-multiplied UI
@@ -595,21 +596,26 @@ float4 main(float4 pos : SV_Position) : SV_Target0
 #if GAMUT_MAPPING_TYPE > 0
 			float3 preColor = color.rgb;
 
-			FixColorGradingLUTNegativeLuminance(color.rgb);
-
 			bool sdr = LumaSettings.DisplayMode != 1; // "GAMUT_MAPPING_TYPE == 1" is "auto"
 #if GAMUT_MAPPING_TYPE == 2
 			sdr = true;
-#else // GAMUT_MAPPING_TYPE >= 3
+#elif GAMUT_MAPPING_TYPE >= 3
 			sdr = false;
 #endif // GAMUT_MAPPING_TYPE == 2
 			if (sdr)
 			{
-				color.rgb = SimpleGamutClip(color.rgb, false);
+				color.rgb = Oklab::gamut_map(color.rgb, Oklab::gamut_bt709, 1.0, 0.0, 0.5);
 			}
 			else
 			{
-				color.rgb = BT2020_To_BT709(SimpleGamutClip(BT709_To_BT2020(color.rgb), true)); // For scRGB HDR we could go even wider than BT.2020 (e.g. AP0) but it should overall do fine.
+				// The final paper white scale is applied below. gamut_map normalizes RGB by this peak internally.
+				const float peakWhite = LumaSettings.PeakWhiteNits / sRGB_WhiteLevelNits / gamePaperWhite;
+				// TODO: Maybe do this before UI, and potentially again after (just the peak compression), so we avoid re-multiplying by paper white etc. And add support for HDR10.
+				color.rgb = BT2020_To_BT709(Oklab::gamut_map(BT709_To_BT2020(color.rgb), Oklab::gamut_bt2020, peakWhite, 0.0, 0.5)); // For scRGB HDR we could go even wider than BT.2020 (e.g. AP0) but it should overall do fine.
+#if 0 // Limit the brightest BT.2020 channel to the display peak without shifting hue. // TODO: should be a new "GAMUT_MAPPING_TYPE" version
+				const float colorMaxChannel = max3(BT709_To_BT2020(color.rgb));
+				color.rgb *= peakWhite / max(peakWhite, colorMaxChannel);
+#endif
 			}
 #if DEVELOPMENT && 0 // Display gamut mapped colors
 			if (any(abs(color.rgb - preColor.rgb) > 0.00001))
@@ -630,15 +636,6 @@ float4 main(float4 pos : SV_Position) : SV_Target0
 // #if TEST_USER_PEAK_FXAA == 0
 // 	color.rgb = min(PeakWhiteNits / sRGB_WhiteLevelNits, color.rgb);
 // #endif
-
-#if 0 // Limit the brightest BT.2020 channel to the display peak without shifting hue. // TODO: merge with final gamut mapping and support HDR10. Maybe do this before UI, and again after.
-	if (LumaSettings.DisplayMode == 1)
-	{
-		const float peakWhite = LumaSettings.PeakWhiteNits / sRGB_WhiteLevelNits;
-		const float colorMaxChannel = max3(BT709_To_BT2020(color.rgb));
-		color.rgb *= peakWhite / max(peakWhite, colorMaxChannel);
-	}
-#endif
 
 	// Pre-round for scRGB
 	color = ApplyFP16StoreRoundingCorrection(color);
