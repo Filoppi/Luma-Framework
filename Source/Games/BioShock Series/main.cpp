@@ -736,6 +736,7 @@ struct XeGTAOPassData
    ComPtr<ID3D11ShaderResourceView> main_pass_srv;
    ComPtr<ID3D11UnorderedAccessView> denoise_pass1_uav;
    ComPtr<ID3D11ShaderResourceView> denoise_pass1_srv;
+   ComPtr<ID3D11BlendState> apply_blend_state;
    UINT width = 0;
    UINT height = 0;
 };
@@ -822,6 +823,130 @@ public:
       return *static_cast<GameDeviceDataBioshockSeries*>(device_data.game);
    }
 
+   static bool DrawRemasteredXeGTAO(ID3D11Device* device, ID3D11DeviceContext* context, CommandListData& cmd_list_data, DeviceData& device_data)
+   {
+      if (device->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_0 || !device_data.sampler_state_point)
+         return false;
+
+      // Hold references across a shader reload, without holding the lock while tracing the passes.
+      std::shared_lock lock(s_mutex_shader_objects);
+      const auto get_shader = [](const auto& shaders, uint32_t hash)
+      {
+         const auto it = shaders.find(hash);
+         return it != shaders.end() ? it->second : decltype(it->second){};
+      };
+      const auto prefilter = get_shader(device_data.native_compute_shaders, CompileTimeStringHash("BS XeGTAO Prefilter Depths CS"));
+      const auto main_pass = get_shader(device_data.native_compute_shaders, CompileTimeStringHash("BS XeGTAO Main Pass CS"));
+      const auto denoise1 = get_shader(device_data.native_compute_shaders, CompileTimeStringHash("BS XeGTAO Denoise Pass 1 CS"));
+      const auto denoise2 = get_shader(device_data.native_compute_shaders, CompileTimeStringHash("BS XeGTAO Denoise Pass 2 CS"));
+      const auto vs = get_shader(device_data.native_vertex_shaders, CompileTimeStringHash("Copy VS"));
+      const auto ps = get_shader(device_data.native_pixel_shaders, CompileTimeStringHash("BS XeGTAO Apply PS"));
+      lock.unlock();
+      if (!prefilter || !main_pass || !denoise1 || !denoise2 || !vs || !ps)
+         return false;
+
+      // Luma: The fog draw already has scene depth at t0 and the camera reconstruction constants at b0.
+      ComPtr<ID3D11ShaderResourceView> depth;
+      ComPtr<ID3D11RenderTargetView> scene;
+      ComPtr<ID3D11Buffer> fog;
+      context->PSGetShaderResources(0, 1, depth.put());
+      context->OMGetRenderTargets(1, scene.put(), nullptr);
+      com_ptr<ID3D11DeviceContext1> context1;
+      UINT first_constant = 0, constant_count = 0;
+      if (SUCCEEDED(context->QueryInterface(&context1)))
+         context1->PSGetConstantBuffers1(0, 1, fog.put(), &first_constant, &constant_count);
+      else
+         context->PSGetConstantBuffers(0, 1, fog.put());
+      if (!depth || !scene || !fog)
+         return false;
+
+      D3D11_SHADER_RESOURCE_VIEW_DESC depth_desc;
+      D3D11_RENDER_TARGET_VIEW_DESC scene_desc;
+      depth->GetDesc(&depth_desc);
+      scene->GetDesc(&scene_desc);
+      if (depth_desc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D || depth_desc.Texture2D.MostDetailedMip != 0 ||
+          scene_desc.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D || scene_desc.Texture2D.MipSlice != 0)
+         return false;
+
+      // Skip reflections and partial views. The final pass reads one AO texel per scene pixel.
+      uint4 depth_size, scene_size;
+      DXGI_FORMAT format;
+      GetResourceInfo(depth.get(), depth_size, format);
+      GetResourceInfo(scene.get(), scene_size, format);
+      const UINT width = scene_size.x;
+      const UINT height = scene_size.y;
+      D3D11_VIEWPORT viewport = {};
+      UINT viewport_count = 1;
+      context->RSGetViewports(&viewport_count, &viewport);
+      if (width != depth_size.x || height != depth_size.y || width != device_data.output_resolution.x || height != device_data.output_resolution.y ||
+          viewport_count != 1 || viewport.TopLeftX != 0 || viewport.TopLeftY != 0 || viewport.Width != width || viewport.Height != height)
+         return false;
+
+      auto& ao = GetGameDeviceData(device_data).xegtao;
+      if (!UpdateXeGTAOResources(device, ao, width, height))
+         return false;
+      if (!ao.apply_blend_state)
+      {
+         D3D11_BLEND_DESC desc = {};
+         auto& rt = desc.RenderTarget[0];
+         rt.BlendEnable = TRUE;
+         rt.SrcBlend = D3D11_BLEND_ZERO;
+         rt.DestBlend = D3D11_BLEND_SRC_COLOR;
+         rt.BlendOp = D3D11_BLEND_OP_ADD;
+         rt.SrcBlendAlpha = D3D11_BLEND_ZERO;
+         rt.DestBlendAlpha = D3D11_BLEND_ONE;
+         rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+         rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_RED | D3D11_COLOR_WRITE_ENABLE_GREEN | D3D11_COLOR_WRITE_ENABLE_BLUE;
+         if (FAILED(device->CreateBlendState(&desc, ao.apply_blend_state.put())))
+            return false;
+      }
+
+      DrawStateStack<DrawStateStackType::FullGraphics> graphics_state;
+      graphics_state.Cache(context, device_data.uav_max_count);
+      DrawStateStack<DrawStateStackType::Compute> compute_state;
+      compute_state.Cache(context, device_data.uav_max_count);
+      ID3D11Buffer* const fog_cb = fog.get();
+      ID3D11SamplerState* const sampler = device_data.sampler_state_point.get();
+      if (first_constant)
+         context1->CSSetConstantBuffers1(0, 1, &fog_cb, &first_constant, &constant_count);
+      else
+         context->CSSetConstantBuffers(0, 1, &fog_cb);
+      context->CSSetSamplers(0, 1, &sampler);
+      SetLumaConstantBuffers(context, cmd_list_data, device_data, reshade::api::shader_stage::pixel | reshade::api::shader_stage::compute, LumaConstantBufferType::LumaSettings);
+
+      const auto dispatch = [&](ID3D11ComputeShader* cs, const char* name, ID3D11ShaderResourceView* input, ID3D11UnorderedAccessView* const* outputs, UINT count, UINT tile_width, UINT tile_height)
+      {
+         const UINT groups_x = (width + tile_width - 1) / tile_width;
+         const UINT groups_y = (height + tile_height - 1) / tile_height;
+         context->CSSetShader(cs, nullptr, 0);
+         context->CSSetShaderResources(0, 1, &input);
+         context->CSSetUnorderedAccessViews(0, count, outputs, nullptr);
+         context->Dispatch(groups_x, groups_y, 1);
+#if DEVELOPMENT
+         Trace::CustomDispatch(context, name, groups_x, groups_y, 1);
+#endif
+         static constexpr ID3D11UnorderedAccessView* null_uavs[XE_GTAO_DEPTH_MIP_LEVELS] = {};
+         context->CSSetUnorderedAccessViews(0, count, null_uavs, nullptr);
+      };
+
+      ID3D11UnorderedAccessView* mips[XE_GTAO_DEPTH_MIP_LEVELS];
+      for (size_t i = 0; i < XE_GTAO_DEPTH_MIP_LEVELS; ++i)
+         mips[i] = ao.prefilter_depths_uavs[i].get();
+      ID3D11UnorderedAccessView* const main_uav = ao.main_pass_uav.get();
+      ID3D11UnorderedAccessView* const denoise_uav = ao.denoise_pass1_uav.get();
+      dispatch(prefilter.get(), "XeGTAO Prefilter Depths", depth.get(), mips, XE_GTAO_DEPTH_MIP_LEVELS, 16, 16);
+      dispatch(main_pass.get(), "XeGTAO Main", ao.prefilter_depths_srv.get(), &main_uav, 1, XE_GTAO_NUMTHREADS_X, XE_GTAO_NUMTHREADS_Y);
+      dispatch(denoise1.get(), "XeGTAO Denoise 1", ao.main_pass_srv.get(), &denoise_uav, 1, XE_GTAO_NUMTHREADS_X * 2, XE_GTAO_NUMTHREADS_Y);
+      // Luma: The remasters have no native AO target. Reuse the main pass texture for the final visibility.
+      dispatch(denoise2.get(), "XeGTAO Denoise 2", ao.denoise_pass1_srv.get(), &main_uav, 1, XE_GTAO_NUMTHREADS_X * 2, XE_GTAO_NUMTHREADS_Y);
+      compute_state.Restore(context);
+
+      DrawCustomPixelShader(context, device_data.default_depth_stencil_state.get(), ao.apply_blend_state.get(), nullptr, vs.get(), ps.get(),
+         ao.main_pass_srv.get(), scene.get(), width, height, false, "XeGTAO Apply");
+      graphics_state.Restore(context);
+      return true;
+   }
+
    void OnInit(bool async) override
    {
       // OnInit runs on every addon reload. Register the game defines only once.
@@ -866,7 +991,10 @@ public:
          else // bioshock_game == BioShockGame::BioShock_Infinite
          {
             game_shader_defines_data.push_back({ "GAME_BIOSHOCK", '3', true, true });
-            game_shader_defines_data.push_back({ "XE_GTAO_QUALITY", '2', true, false, "0 - Low\n1 - Medium\n2 - High\n3 - Very High\n4 - Ultra", 4 });
+         }
+         game_shader_defines_data.push_back({ "XE_GTAO_QUALITY", '2', true, false, "0 - Low\n1 - Medium\n2 - High\n3 - Very High\n4 - Ultra", 4 });
+         if (bioshock_game == BioShockGame::BioShock_Infinite)
+         {
             game_shader_defines_data.push_back({ "DISABLE_LENS_DIRT", '0', true, false, "Disables lens dirt.", 1 });
          }
 
@@ -880,13 +1008,15 @@ public:
 
       GetShaderDefineData(TEST_SDR_HDR_SPLIT_VIEW_MODE_NATIVE_IMPL_HASH).SetDefaultValue('1'); // The game just clipped, so HDR is an extension of SDR (except for some shaders that we adjust)
 
-      if (bioshock_game == BioShockGame::BioShock_Infinite)
+      // XeGTAO
       {
-         // XeGTAO
-         native_shaders_definitions.emplace(CompileTimeStringHash("BSI XeGTAO Prefilter Depths CS"), ShaderDefinition{ "Luma_BSI_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "prefilter_depths16x16_cs" });
-         native_shaders_definitions.emplace(CompileTimeStringHash("BSI XeGTAO Main Pass CS"), ShaderDefinition{ "Luma_BSI_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "main_pass_cs" });
-         native_shaders_definitions.emplace(CompileTimeStringHash("BSI XeGTAO Denoise Pass 1 CS"), ShaderDefinition{ "Luma_BSI_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "denoise_pass_cs", { { "XE_GTAO_FINAL_APPLY", "0" } } });
-         native_shaders_definitions.emplace(CompileTimeStringHash("BSI XeGTAO Denoise Pass 2 CS"), ShaderDefinition{ "Luma_BSI_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "denoise_pass_cs", { { "XE_GTAO_FINAL_APPLY", "1" } } });
+         const char* source = bioshock_game == BioShockGame::BioShock_Infinite ? "Luma_BSI_XeGTAO" : "Luma_BS_XeGTAO";
+         if (bioshock_game != BioShockGame::BioShock_Infinite)
+            native_shaders_definitions.emplace(CompileTimeStringHash("BS XeGTAO Apply PS"), ShaderDefinition{ source, reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "apply_ps", { { "XE_GTAO_APPLY_PS", "1" } } });
+         native_shaders_definitions.emplace(CompileTimeStringHash("BS XeGTAO Prefilter Depths CS"), ShaderDefinition{ source, reshade::api::pipeline_subobject_type::compute_shader, nullptr, "prefilter_depths16x16_cs" });
+         native_shaders_definitions.emplace(CompileTimeStringHash("BS XeGTAO Main Pass CS"), ShaderDefinition{ source, reshade::api::pipeline_subobject_type::compute_shader, nullptr, "main_pass_cs" });
+         native_shaders_definitions.emplace(CompileTimeStringHash("BS XeGTAO Denoise Pass 1 CS"), ShaderDefinition{ source, reshade::api::pipeline_subobject_type::compute_shader, nullptr, "denoise_pass_cs", { { "XE_GTAO_FINAL_APPLY", "0" } } });
+         native_shaders_definitions.emplace(CompileTimeStringHash("BS XeGTAO Denoise Pass 2 CS"), ShaderDefinition{ source, reshade::api::pipeline_subobject_type::compute_shader, nullptr, "denoise_pass_cs", { { "XE_GTAO_FINAL_APPLY", "1" } } });
       }
 
       // Luma bloom
@@ -1041,9 +1171,14 @@ public:
       reshade::get_config_value(runtime, NAME, "BloomRadius", cb_luma_global_settings.GameSettings.BloomRadius);
       reshade::get_config_value(runtime, NAME, "LumaBloomEnable", g_luma_bloom_enable);
 
-      if (bioshock_game == BioShockGame::BioShock_Infinite)
+      reshade::get_config_value(runtime, NAME, "XeGTAOEnable", g_xegtao_enable);
+      if (bioshock_game != BioShockGame::BioShock_Infinite)
       {
-         reshade::get_config_value(runtime, NAME, "XeGTAOEnable", g_xegtao_enable);
+         reshade::get_config_value(runtime, NAME, "XeGTAOIntensity", cb_luma_global_settings.GameSettings.XeGTAOIntensity);
+         reshade::get_config_value(runtime, NAME, "XeGTAORadius", cb_luma_global_settings.GameSettings.XeGTAORadius);
+      }
+      else
+      {
          reshade::get_config_value(runtime, NAME, "LensFlareEnable", g_lens_flare_enable);
          reshade::get_config_value(runtime, NAME, "UIScale", bsi_ui_scale);
       }
@@ -1090,25 +1225,38 @@ public:
          DrawResetButton(cb_luma_global_settings.GameSettings.BloomRadius, default_luma_global_game_settings.BloomRadius, "BloomRadius", runtime);
       }
 
-      if (bioshock_game == BioShockGame::BioShock_Infinite)
+      const bool is_infinite = bioshock_game == BioShockGame::BioShock_Infinite;
+      if (ImGui::Checkbox("XeGTAO", &g_xegtao_enable))
+         reshade::set_config_value(runtime, NAME, "XeGTAOEnable", g_xegtao_enable);
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+         ImGui::SetTooltip(is_infinite ? "Requires the game's Ambient Occlusion enabled." :
+            "Experimental. Applies ambient occlusion to the lit scene before fog. It can also darken particles drawn earlier.\nRequires a fog draw, even if fog intensity is set to zero.");
+      if (is_infinite && g_xegtao_enable && GetGameDeviceData(device_data).xegtao_view_projection_missing)
       {
-         if (ImGui::Checkbox("XeGTAO", &g_xegtao_enable))
-           reshade::set_config_value(runtime, NAME, "XeGTAOEnable", g_xegtao_enable);
+         ImGui::SameLine();
+         ImGui::PushID("XeGTAO View Projection Warning");
+         ImGui::BeginDisabled();
+         ImGui::SmallButton(ICON_FK_WARNING);
+         ImGui::EndDisabled();
+         ImGui::PopID();
          if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-            ImGui::SetTooltip("Requires the game's Ambient Occlusion enabled.");
-         if (g_xegtao_enable && GetGameDeviceData(device_data).xegtao_view_projection_missing)
-         {
-            ImGui::SameLine();
-            ImGui::PushID("XeGTAO View Projection Warning");
-            ImGui::BeginDisabled();
-            ImGui::SmallButton(ICON_FK_WARNING);
-            ImGui::EndDisabled();
-            ImGui::PopID();
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-               ImGui::SetTooltip("XeGTAO couldn't find the camera projection this frame, so it estimated the field of view from the game's AO parameters.\nAO might be slightly off, especially towards the screen edges.");
-         }
-         DrawResetButton(g_xegtao_enable, false, "XeGTAOEnable", runtime);
+            ImGui::SetTooltip("XeGTAO couldn't find the camera projection this frame, so it estimated the field of view from the game's AO parameters.\nAO might be slightly off, especially towards the screen edges.");
+      }
+      DrawResetButton(g_xegtao_enable, false, "XeGTAOEnable", runtime);
 
+      if (!is_infinite && g_xegtao_enable)
+      {
+         auto& settings = cb_luma_global_settings.GameSettings;
+         if (ImGui::SliderFloat("XeGTAO Intensity", &settings.XeGTAOIntensity, 0.f, 1.f, "%.2f", ImGuiSliderFlags_AlwaysClamp))
+            reshade::set_config_value(runtime, NAME, "XeGTAOIntensity", settings.XeGTAOIntensity);
+         DrawResetButton(settings.XeGTAOIntensity, default_luma_global_game_settings.XeGTAOIntensity, "XeGTAOIntensity", runtime);
+         if (ImGui::SliderFloat("XeGTAO Radius", &settings.XeGTAORadius, 1.f, 150.f, "%.1f", ImGuiSliderFlags_AlwaysClamp))
+            reshade::set_config_value(runtime, NAME, "XeGTAORadius", settings.XeGTAORadius);
+         DrawResetButton(settings.XeGTAORadius, default_luma_global_game_settings.XeGTAORadius, "XeGTAORadius", runtime);
+      }
+
+      if (is_infinite)
+      {
          if (ImGui::Checkbox("Lens Flare", &g_lens_flare_enable))
            reshade::set_config_value(runtime, NAME, "LensFlareEnable", g_lens_flare_enable);
          if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
@@ -1338,10 +1486,10 @@ public:
                const auto it = device_data.native_compute_shaders.find(hash);
                return it != device_data.native_compute_shaders.end() ? it->second.get() : nullptr;
             };
-            ID3D11ComputeShader* const cs_prefilter_depths = get_compute_shader(CompileTimeStringHash("BSI XeGTAO Prefilter Depths CS"));
-            ID3D11ComputeShader* const cs_main_pass = get_compute_shader(CompileTimeStringHash("BSI XeGTAO Main Pass CS"));
-            ID3D11ComputeShader* const cs_denoise_pass1 = get_compute_shader(CompileTimeStringHash("BSI XeGTAO Denoise Pass 1 CS"));
-            ID3D11ComputeShader* const cs_denoise_pass2 = get_compute_shader(CompileTimeStringHash("BSI XeGTAO Denoise Pass 2 CS"));
+            ID3D11ComputeShader* const cs_prefilter_depths = get_compute_shader(CompileTimeStringHash("BS XeGTAO Prefilter Depths CS"));
+            ID3D11ComputeShader* const cs_main_pass = get_compute_shader(CompileTimeStringHash("BS XeGTAO Main Pass CS"));
+            ID3D11ComputeShader* const cs_denoise_pass1 = get_compute_shader(CompileTimeStringHash("BS XeGTAO Denoise Pass 1 CS"));
+            ID3D11ComputeShader* const cs_denoise_pass2 = get_compute_shader(CompileTimeStringHash("BS XeGTAO Denoise Pass 2 CS"));
             const UINT width = UINT(device_data.output_resolution.x);
             const UINT height = UINT(device_data.output_resolution.y);
             auto& xegtao = game_device_data.xegtao;
@@ -1464,6 +1612,11 @@ public:
 
          if (game_device_data.drew_tonemap)
             return use_original_fog();
+
+         // Luma: Apply AO once before the fog background copy, even when fog correction or fog itself is off.
+         if (bioshock_game != BioShockGame::BioShock_Infinite && g_xegtao_enable && !game_device_data.drew_xegtao &&
+             cb_luma_global_settings.GameSettings.XeGTAOIntensity > 0.f && GetShaderDefineCompiledNumericalValue(char_ptr_crc32("ENABLE_LUMA")))
+            game_device_data.drew_xegtao = DrawRemasteredXeGTAO(native_device, native_device_context, cmd_list_data, device_data);
 
          // Use the original shader if we have vanilla settings, it's faster
          if (cb_luma_global_settings.GameSettings.FogCorrectionIntensity == 0.f && cb_luma_global_settings.GameSettings.FogIntensity == 1.f)
@@ -1835,6 +1988,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       // Default values
       default_luma_global_game_settings.FogCorrectionIntensity = (bioshock_game == BioShockGame::BioShock_Infinite) ? 0.5f : 1.f; // 0 is vanilla. Values between 0.75 and 1 as great defaults.
       default_luma_global_game_settings.FogIntensity = 1.f;
+      g_xegtao_enable = bioshock_game == BioShockGame::BioShock_Infinite;
+      default_luma_global_game_settings.XeGTAOIntensity = 0.6f;
+      default_luma_global_game_settings.XeGTAORadius = 80.f; // Game units
       default_luma_global_game_settings.BloomIntensity = 1.0;
       default_luma_global_game_settings.BloomRadius = 0.75f; // 1 is vanilla, however it was too big and looks too blurry
       default_luma_global_game_settings.SMAAEnabled = true; // Enabled by default (Luma feature)

@@ -430,6 +430,9 @@ void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, 
 #endif
 
    float visibility = 0.0;
+#if XE_GTAO_NORMALIZE_VISIBILITY && !VISIBILITY_BITMASK
+   float unoccluded = 0.0;
+#endif
 
    // see "Algorithm 1" in https://www.activision.com/cdn/research/Practical_Real_Time_Strategies_for_Accurate_Indirect_Occlusion_NEW%20VERSION_COLOR.pdf
    {
@@ -596,10 +599,18 @@ visibility += 1.0 - float(countbits(globalOccludedBitfield)) / float(SECTOR_COUN
          float iarc1 = (cosNorm + 2.0 * h1 * sin(n) - cos(2.0 * h1 - n)) / 4.0;
          float localVisibility = projectedNormalVecLength * (iarc0 + iarc1);
          visibility += localVisibility;
+#if XE_GTAO_NORMALIZE_VISIBILITY
+         // Integrate the same slice with open horizons (n +/- pi/2). This avoids darkening flat surfaces at wide FOVs.
+         unoccluded += projectedNormalVecLength * (cosNorm + n * sin(n));
+#endif
 #endif // VISIBILITY_BITMASK
 
       }
+#if XE_GTAO_NORMALIZE_VISIBILITY && !VISIBILITY_BITMASK
+      visibility = unoccluded > 1e-5 ? visibility / unoccluded : 1.0;
+#else
       visibility /= SLICE_COUNT;
+#endif
       visibility = pow(max(0.0, visibility), max(0.05, FinalValuePowerRT)); // runtime dial (calibrated to the vanilla AO histogram); max(0,) also satisfies fxc strict X3571
       XE_GTAO_ADJUST_VISIBILITY(visibility, viewspaceZ)
    }
