@@ -1982,7 +1982,8 @@ public:
             if (combined_lut_data != nullptr)
             {
                combined_lut_data->is_main_scene = true;
-               combined_lut_data->tonemapper_texture = target_resource;
+               // Don't store the swapchain here, it's a strong reference so it'd make resizes crash (we don't need to cache it if it's the swapchain anyway as we'd be done after)
+               combined_lut_data->tonemapper_texture = cmd_list_data.is_drawing_ui ?  nullptr : target_resource.get();
                lut_srv_index = i;
                break;
             }
