@@ -1,5 +1,8 @@
 #define GAME_NIOH 1
 
+#define LUMA_PATCH_BYTECODE_SYNC 1
+#define LUMA_PATCH_SYNC_MODE_CLONE 1
+
 // The game seemengly tries to create a DX9 device on boot
 #define CHECK_GRAPHICS_API_COMPATIBILITY 1
 
@@ -7,6 +10,7 @@
 #define ENABLE_GAME_PIPELINE_STATE_READBACK 1
 
 #include "..\..\Core\core.hpp"
+#include "..\..\External\WDK\includes\d3d11TokenizedProgramFormat.hpp"
 
 namespace
 {
@@ -60,6 +64,90 @@ public:
       GetShaderDefineData(GAMMA_CORRECTION_TYPE_HASH).SetDefaultValue('1');
 
       GetShaderDefineData(UI_DRAW_TYPE_HASH).SetDefaultValue('2');
+   }
+
+   // masterotaku's 8x SSR preset in Helix Mod extends the ray without changing the distance between samples.
+   std::unique_ptr<std::byte[]> PatchShaderBytecodeSync(const std::byte* code, size_t& size, reshade::api::pipeline_subobject_type type, uint64_t shader_hash, const std::byte*, size_t) override
+   {
+      if (type != reshade::api::pipeline_subobject_type::pixel_shader || !code || size % sizeof(uint32_t))
+         return nullptr;
+
+      switch (shader_hash)
+      {
+      case 0xDA683036: // Matches the shader patched by Helix Mod (2ad9622d3ec09932)
+      case 0x926A0C18:
+      case 0x66E414C7:
+      case 0xC5EF4B56:
+      case 0x9810EBD7:
+      case 0xAFABCA2F:
+         break;
+      default:
+         return nullptr;
+      }
+
+      constexpr uint32_t sample_count[] = { 0x0020800A, 0, 8 }; // cb0[8].x (nMaxRaySmpl)
+      constexpr uint32_t shift = 3; // 8x
+      const auto* tokens = reinterpret_cast<const uint32_t*>(code);
+      const size_t count = size / sizeof(uint32_t);
+      std::vector<uint32_t> patched;
+      patched.reserve(count + 8);
+      uint32_t temp = 0;
+      bool in_loop = false;
+      unsigned replacements = 0;
+      for (size_t i = 0; i < count;)
+      {
+         const auto op = DECODE_D3D10_SB_OPCODE_TYPE(tokens[i]);
+         const size_t length = DECODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(tokens[i]);
+         if (!length || length > count - i)
+            return nullptr;
+
+         if (op == D3D10_SB_OPCODE_DCL_TEMPS)
+         {
+            if (length != 2 || temp || !tokens[i + 1] || tokens[i + 1] >= D3D11_COMMONSHADER_TEMP_REGISTER_COUNT)
+               return nullptr;
+            temp = tokens[i + 1];
+            patched.insert(patched.end(), { tokens[i], temp + 1 });
+         }
+         else if (op == D3D10_SB_OPCODE_LOOP)
+         {
+            if (!temp || in_loop || length != 1)
+               return nullptr;
+            // ishl rTemp.x, cb0[8].x, l(3)
+            patched.insert(patched.end(), { ENCODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(8) | D3D10_SB_OPCODE_ISHL, 0x00100012, temp,
+                                            sample_count[0], sample_count[1], sample_count[2], 0x00004001, shift });
+            patched.push_back(tokens[i]);
+            in_loop = true;
+         }
+         else if (in_loop && (op == D3D10_SB_OPCODE_IGE || op == D3D10_SB_OPCODE_MOV || op == D3D10_SB_OPCODE_MOVC))
+         {
+            // The loop test and all three early exits must use the same limit.
+            const size_t offset = op == D3D10_SB_OPCODE_MOV ? 3 : 5;
+            if (length >= offset + 3 && std::memcmp(tokens + i + offset, sample_count, sizeof(sample_count)) == 0)
+            {
+               patched.push_back(tokens[i] - ENCODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(1));
+               patched.insert(patched.end(), tokens + i + 1, tokens + i + offset);
+               patched.insert(patched.end(), { 0x0010000A, temp }); // rTemp.x
+               patched.insert(patched.end(), tokens + i + offset + 3, tokens + i + length);
+               ++replacements;
+            }
+            else
+               patched.insert(patched.end(), tokens + i, tokens + i + length);
+         }
+         else
+         {
+            if (op == D3D10_SB_OPCODE_ENDLOOP)
+               in_loop = false;
+            patched.insert(patched.end(), tokens + i, tokens + i + length);
+         }
+         i += length;
+      }
+
+      if (replacements != 4 || in_loop)
+         return nullptr;
+      size = patched.size() * sizeof(uint32_t);
+      auto result = std::make_unique<std::byte[]>(size);
+      std::memcpy(result.get(), patched.data(), size);
+      return result;
    }
 
    DrawOrDispatchOverrideType OnDrawOrDispatch(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, reshade::api::shader_stage stages, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, bool is_custom_pass, bool& updated_cbuffers, std::function<void()>* original_draw_dispatch_func) override
@@ -150,6 +238,13 @@ public:
       // In UW, at least at high resolutions, the game wouldn't go beyond 4k 16:9, and thus the final post process would lose half of the quality
       if (original_shader_hashes.Contains(shader_hashes_PostProcessEncode))
       {
+         ASSERT_ONCE(final_post_process_copy_draws < max_final_post_process_copy_draws); // Unsupported, we need to increase arrays like "post_process_rtvs" to support it! I don't think the game ever does 2 of these passes!
+         if (final_post_process_copy_draws >= max_final_post_process_copy_draws)
+         {
+            has_drawn_post_process = false;
+            return DrawOrDispatchOverrideType::None;
+         }
+
          has_drawn_post_process = true;
 
          com_ptr<ID3D11RenderTargetView> rtv;
@@ -234,7 +329,6 @@ public:
          }
 
          final_post_process_copy_draws++;
-         ASSERT_ONCE(final_post_process_copy_draws <= max_final_post_process_copy_draws); // Unsupported, we need to increase arrays like "post_process_rtvs" to support it! I don't think the game ever does 2 of these passes!
       }
       // Refresh the rtv and viewport.
       // This should exclusively be the UI.
@@ -423,6 +517,7 @@ public:
 
                   "\n\nThird Party:"
                   "\nReShade"
+                  "\nmasterotaku (Helix Mod)"
                   "");
    }
 };
