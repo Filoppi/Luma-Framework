@@ -12,6 +12,8 @@ namespace CB
         float HDRHighlightsHuePreservation;
         float HDRHighlightsChrominancePreservation;
         float HDRChrominance;
+        float HDRHighlightsSoftening;
+        float RaisedBlacksReduction;
 	};
 
 	struct LumaGameData

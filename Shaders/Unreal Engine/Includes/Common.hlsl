@@ -10,7 +10,10 @@ namespace ACES
 {
     // This defines the range you want to cover under log2: 2^14 = 16384,
     // 14 is the minimum value to cover 10k nits.
-    static const float LogLinearRange = 14.0; // TODO: in tonemap shader it's 1/14: 25 49 92 3D 25 49 92 3D 25 49 92 3D
+#ifndef LUMA_UE_LOG_RANGE
+#define LUMA_UE_LOG_RANGE 14.0
+#endif
+    static const float LogLinearRange = LUMA_UE_LOG_RANGE; // The tonemappers might have been patched to a different range than the vanilla 14
     // This is the grey point you want to adjust with the "exposure grey" parameter
     static const float LogLinearGrey = 0.18;
     // This defines what an input matching the "linear grey" parameter will end up at in log space
@@ -22,7 +25,7 @@ namespace ACES
     }
     
     // The min log encoded value
-    static const float LogLinearZeroOffset = LogToLinear_Internal(0.0);
+    static const float LogLinearZeroOffset = LogToLinear_Internal(0.0).x;
     
     float3 LinearToLog(float3 LinearColor)
     {
@@ -35,4 +38,13 @@ namespace ACES
     {
         return LogToLinear_Internal(LogColor) - LogLinearZeroOffset; // Map 0 back to "LogLinearZeroOffset", there shouldn't be anything below it.
     }
+}
+
+float4 PrepareOutputForStorage(float4 color)
+{
+#if 1 // Note: we assume we are writing in scRGB. Disable for SDR/HDR10 (UNORM)
+   return ApplyFP16StoreRoundingCorrection(color);
+#else
+   return color;
+#endif
 }

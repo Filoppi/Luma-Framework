@@ -101,6 +101,7 @@ static uint32_t* FindLargestCBufferDeclaration(const uint32_t* code_u32, const s
 
       if (opcode == D3D10_SB_OPCODE_DCL_CONSTANT_BUFFER)
       {
+         if (size_u32 - offset < 4) return nullptr;
          found_first_dcl_cbuffer = true;
          // operand 0 is the cbuffer index
          const uint32_t* operand_start = code_u32 + offset + 1;
@@ -364,6 +365,7 @@ static bool IsUE4TAACandidate(const std::byte* code, size_t size, uint64_t shade
 
       if(opcode == D3D10_SB_OPCODE_DCL_RESOURCE)
       {
+         if (size_u32 - offset < 4) return false;
          // check resource type and return type
          const uint32_t resource_return_type_token = code_u32[offset + 3];
          const uint32_t register_index = code_u32[offset + 2]; // asume immediate32

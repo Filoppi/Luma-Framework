@@ -1,0 +1,245 @@
+# UE 4.8-4.15 pure-log LUT mapping: restore black and sub-endpoint detail.
+# Requires BOTH the fullscreen encoder and LUT-builder decoder to be patched.
+# The Unreal plugin enables this at boot for HDR on UE 4.8-4.15 only.
+# With Luma_CombineLUT, use LUMA_UE_FIX_EARLY_LOG=1 (independently of ENABLE_LUMA).
+# UE 4.16+ already has the offset and must remain unchanged.
+# No bindings, signatures, resources or temporary registers are added.
+version: 1
+env:
+  enabled: true
+steps:
+  -
+    kind: "apply_rule"
+    name: "normalized_already_shifted"
+    required: false
+    rewrite_mode: "none"
+    rule:
+      match:
+        -
+          opcode: "add"
+          operands:
+            - {"type": "temp"}
+            - {"any": true}
+            - {"type": "immediate32", "immediates_f32": [0.014820662327110767, 0.014820662327110767, 0.014820662327110767, 0.0]}
+        -
+          opcode: "log"
+          operands:
+            - {"type": "temp", "capture": "normalized_dst", "indices": [{"capture": "normalized_reg"}]}
+            - {"type": "temp", "capture": "normalized_src"}
+        -
+          opcode: "mad"
+          saturate: true
+          operands:
+            - {"type": "temp", "indices": [{"capture": "normalized_encoded"}]}
+            - {"type": "temp", "indices": [{"match_capture": "normalized_reg"}]}
+            - {"type": "immediate32", "immediates_f32": [0.0714285746216774, 0.0714285746216774, 0.0714285746216774, 0.0]}
+            - {"type": "immediate32", "immediates_f32": [0.4340175986289978, 0.4340175986289978, 0.4340175986289978, 0.0]}
+        -
+          opcode: "mad"
+          operands:
+            - {"any": true}
+            - {"type": "temp", "indices": [{"match_capture": "normalized_encoded"}]}
+            - {"type": "immediate32", "indices": [{"any": true}, {"immediate_lo": 1064828928}, {"immediate_lo": 1064828928}, {"any": true}]}
+            - {"type": "immediate32", "indices": [{"any": true}, {"immediate_lo": 1015021568}, {"immediate_lo": 1015021568}, {"any": true}]}
+  -
+    kind: "apply_rule"
+    name: "normalized_encoder"
+    required: false
+    condition:
+      and:
+        - {"is": "enabled"}
+        - {"is": "normalized_already_shifted", "not": true}
+    rewrite_mode: "replace_range"
+    range_start_offset: 0
+    range_end_offset: 0
+    rule:
+      match:
+        -
+          opcode: "log"
+          operands:
+            - {"type": "temp", "capture": "normalized_dst", "indices": [{"capture": "normalized_reg"}]}
+            - {"type": "temp", "capture": "normalized_src"}
+        -
+          opcode: "mad"
+          saturate: true
+          operands:
+            - {"type": "temp", "indices": [{"capture": "normalized_encoded"}]}
+            - {"type": "temp", "indices": [{"match_capture": "normalized_reg"}]}
+            - {"type": "immediate32", "immediates_f32": [0.0714285746216774, 0.0714285746216774, 0.0714285746216774, 0.0]}
+            - {"type": "immediate32", "immediates_f32": [0.4340175986289978, 0.4340175986289978, 0.4340175986289978, 0.0]}
+        -
+          opcode: "mad"
+          operands:
+            - {"any": true}
+            - {"type": "temp", "indices": [{"match_capture": "normalized_encoded"}]}
+            - {"type": "immediate32", "indices": [{"any": true}, {"immediate_lo": 1064828928}, {"immediate_lo": 1064828928}, {"any": true}]}
+            - {"type": "immediate32", "indices": [{"any": true}, {"immediate_lo": 1015021568}, {"immediate_lo": 1015021568}, {"any": true}]}
+      emit:
+        -
+          opcode: "add"
+          operands:
+            - {"type": "temp", "capture": "normalized_dst"}
+            - {"type": "temp", "capture": "normalized_src"}
+            - {"type": "immediate32", "immediates_f32": [0.014820662327110767, 0.014820662327110767, 0.014820662327110767, 0.0]}
+        -
+          opcode: "log"
+          operands:
+            - {"type": "temp", "capture": "normalized_dst"}
+            - {"capture": "normalized_dst", "components": {"selection_mode": "swizzle", "value": "xyzw"}}
+  -
+    kind: "apply_rule"
+    name: "linear_already_shifted"
+    required: false
+    rewrite_mode: "none"
+    rule:
+      match:
+        -
+          opcode: "add"
+          operands:
+            - {"type": "temp"}
+            - {"any": true}
+            - {"type": "immediate32", "immediates_f32": [0.002667719265446067, 0.002667719265446067, 0.002667719265446067, 0.0]}
+        -
+          opcode: "log"
+          operands:
+            - {"type": "temp", "capture": "linear_dst", "indices": [{"capture": "linear_reg"}]}
+            - {"type": "temp", "capture": "linear_src"}
+        -
+          opcode: "mad"
+          saturate: true
+          operands:
+            - {"type": "temp", "indices": [{"capture": "linear_encoded"}]}
+            - {"type": "temp", "indices": [{"match_capture": "linear_reg"}]}
+            - {"type": "immediate32", "immediates_f32": [0.0714285746216774, 0.0714285746216774, 0.0714285746216774, 0.0]}
+            - {"type": "immediate32", "immediates_f32": [0.6107269525527954, 0.6107269525527954, 0.6107269525527954, 0.0]}
+        -
+          opcode: "mad"
+          operands:
+            - {"any": true}
+            - {"type": "temp", "indices": [{"match_capture": "linear_encoded"}]}
+            - {"type": "immediate32", "indices": [{"any": true}, {"immediate_lo": 1064828928}, {"immediate_lo": 1064828928}, {"any": true}]}
+            - {"type": "immediate32", "indices": [{"any": true}, {"immediate_lo": 1015021568}, {"immediate_lo": 1015021568}, {"any": true}]}
+  -
+    kind: "apply_rule"
+    name: "linear_encoder"
+    required: false
+    condition:
+      and:
+        - {"is": "enabled"}
+        - {"is": "linear_already_shifted", "not": true}
+    rewrite_mode: "replace_range"
+    range_start_offset: 0
+    range_end_offset: 0
+    rule:
+      match:
+        -
+          opcode: "log"
+          operands:
+            - {"type": "temp", "capture": "linear_dst", "indices": [{"capture": "linear_reg"}]}
+            - {"type": "temp", "capture": "linear_src"}
+        -
+          opcode: "mad"
+          saturate: true
+          operands:
+            - {"type": "temp", "indices": [{"capture": "linear_encoded"}]}
+            - {"type": "temp", "indices": [{"match_capture": "linear_reg"}]}
+            - {"type": "immediate32", "immediates_f32": [0.0714285746216774, 0.0714285746216774, 0.0714285746216774, 0.0]}
+            - {"type": "immediate32", "immediates_f32": [0.6107269525527954, 0.6107269525527954, 0.6107269525527954, 0.0]}
+        -
+          opcode: "mad"
+          operands:
+            - {"any": true}
+            - {"type": "temp", "indices": [{"match_capture": "linear_encoded"}]}
+            - {"type": "immediate32", "indices": [{"any": true}, {"immediate_lo": 1064828928}, {"immediate_lo": 1064828928}, {"any": true}]}
+            - {"type": "immediate32", "indices": [{"any": true}, {"immediate_lo": 1015021568}, {"immediate_lo": 1015021568}, {"any": true}]}
+      emit:
+        -
+          opcode: "add"
+          operands:
+            - {"type": "temp", "capture": "linear_dst"}
+            - {"type": "temp", "capture": "linear_src"}
+            - {"type": "immediate32", "immediates_f32": [0.002667719265446067, 0.002667719265446067, 0.002667719265446067, 0.0]}
+        -
+          opcode: "log"
+          operands:
+            - {"type": "temp", "capture": "linear_dst"}
+            - {"capture": "linear_dst", "components": {"selection_mode": "swizzle", "value": "xyzw"}}
+  -
+    kind: "apply_rule"
+    name: "decoder_fused"
+    required: false
+    condition:
+      is: "enabled"
+    rewrite_mode: "replace_range"
+    range_start_offset: 2
+    range_end_offset: 2
+    rule:
+      match:
+        -
+          opcode: "mad"
+          operands:
+            - {"type": "temp", "indices": [{"capture": "decode_reg"}]}
+            - {"any": true}
+            - {"type": "immediate32", "immediates_f32": [14.0, 14.0, 14.0, 0.0]}
+            - {"type": "immediate32", "immediates_f32": [-6.07624626159668, -6.07624626159668, -6.07624626159668, 0.0]}
+        -
+          opcode: "exp"
+          operands:
+            - {"type": "temp", "indices": [{"capture": "exp_reg"}]}
+            - {"type": "temp", "indices": [{"match_capture": "decode_reg"}]}
+        -
+          opcode: "mul"
+          operands:
+            - {"capture": "linear_dst"}
+            - {"type": "temp", "capture": "exp_src", "indices": [{"match_capture": "exp_reg"}]}
+            - {"type": "immediate32", "immediates_f32": [0.18000000715255737, 0.18000000715255737, 0.18000000715255737, 0.0]}
+      emit:
+        -
+          opcode: "mad"
+          operands:
+            - {"capture": "linear_dst"}
+            - {"type": "temp", "capture": "exp_src"}
+            - {"type": "immediate32", "immediates_f32": [0.18000000715255737, 0.18000000715255737, 0.18000000715255737, 0.0]}
+            - {"type": "immediate32", "immediates_f32": [-0.002667719265446067, -0.002667719265446067, -0.002667719265446067, 0.0]}
+  -
+    kind: "apply_rule"
+    name: "decoder_split"
+    required: false
+    condition:
+      is: "enabled"
+    rewrite_mode: "replace_range"
+    range_start_offset: 3
+    range_end_offset: 3
+    rule:
+      match:
+        -
+          opcode: "add"
+          operands:
+            - {"type": "temp", "indices": [{"capture": "biased_reg"}]}
+            - {"any": true}
+            - {"type": "immediate32", "immediates_f32": [-0.4340175986289978, -0.4340175986289978, -0.4340175986289978, 0.0]}
+        -
+          opcode: "mul"
+          operands:
+            - {"type": "temp", "indices": [{"capture": "decode_reg"}]}
+            - {"type": "temp", "indices": [{"match_capture": "biased_reg"}]}
+            - {"type": "immediate32", "immediates_f32": [14.0, 14.0, 14.0, 0.0]}
+        -
+          opcode: "exp"
+          operands:
+            - {"type": "temp", "indices": [{"capture": "exp_reg"}]}
+            - {"type": "temp", "indices": [{"match_capture": "decode_reg"}]}
+        -
+          opcode: "mul"
+          operands:
+            - {"capture": "linear_dst"}
+            - {"type": "temp", "capture": "exp_src", "indices": [{"match_capture": "exp_reg"}]}
+            - {"type": "immediate32", "immediates_f32": [0.18000000715255737, 0.18000000715255737, 0.18000000715255737, 0.0]}
+      emit:
+        -
+          opcode: "mad"
+          operands:
+            - {"capture": "linear_dst"}
+            - {"type": "temp", "capture": "exp_src"}
+            - {"type": "immediate32", "immediates_f32": [0.18000000715255737, 0.18000000715255737, 0.18000000715255737, 0.0]}
+            - {"type": "immediate32", "immediates_f32": [-0.002667719265446067, -0.002667719265446067, -0.002667719265446067, 0.0]}

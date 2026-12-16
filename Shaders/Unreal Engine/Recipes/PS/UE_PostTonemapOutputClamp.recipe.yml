@@ -1,0 +1,32 @@
+# Post processing passes that run after the tonemapper often clamp their output to 0 ("max(0, color)").
+# Luma's tonemapping allows colors beyond sRGB (negative values), so these would clip them.
+# Replaces the clamp of the RGB output with a plain move. Only the "max oN.xyz, x, 0" form is matched,
+# not 1 or 2 channels clamps (e.g. encoded motion vectors).
+# The Unreal plugin only draws the patched version after the tonemapper (the same shaders might also draw before it),
+# and disables this recipe if HDR isn't enabled.
+version: 1
+env:
+  enabled: true
+steps:
+  -
+    kind: "apply_rule"
+    name: "remove_output_clamp"
+    required: false
+    condition:
+      is: "enabled"
+    match_mode: "match_all"
+    rewrite_mode: "replace"
+    rule:
+      match:
+        -
+          opcode: "max"
+          operands:
+            - {"type": "output", "capture": "clamp_dst", "components": {"selection_mode": "mask", "value": "xyz"}}
+            - {"any": true, "capture": "clamp_src"}
+            - {"type": "immediate32", "immediates_f32": [0.0, 0.0, 0.0, 0.0]}
+      emit:
+        -
+          opcode: "mov"
+          operands:
+            - {"capture": "clamp_dst"}
+            - {"capture": "clamp_src"}

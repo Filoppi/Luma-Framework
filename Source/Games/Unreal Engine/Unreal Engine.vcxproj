@@ -66,9 +66,8 @@
     <UseLumaFSR>true</UseLumaFSR>
     <UseLumaFSR4>true</UseLumaFSR4>
     <UseLumaXeSS>true</UseLumaXeSS>
-    <LumaPackage>false</LumaPackage>
+    <LumaPackage>true</LumaPackage>
   </PropertyGroup>
-
   <ImportGroup Label="ExtensionSettings">
   </ImportGroup>
   <ImportGroup Label="PropertySheets">
@@ -93,6 +92,7 @@
     <GenerateManifest Condition="'$(Configuration)|$(Platform)'=='Publishing-Release|x64'">true</GenerateManifest>
     <GenerateManifest Condition="'$(Configuration)|$(Platform)'=='Test-Release|x64'">true</GenerateManifest>
     <GenerateManifest Condition="'$(Configuration)|$(Platform)'=='Development-Release|x64'">true</GenerateManifest>
+    <UseLumaDXP>true</UseLumaDXP>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Development-Debug|x64'">
     <IntDir>$(SolutionDir)\Binaries\Intermediate\$(ShortProjectName)-$(Platform)-$(Configuration)\</IntDir>
@@ -307,7 +307,17 @@
     <ClCompile Include="main.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="includes\console_variables.hpp" />
+    <ClInclude Include="includes\console_variable_editor.hpp" />
+    <ClInclude Include="includes\game_id.h" />
+    <ClInclude Include="includes\head_tracking.hpp" />
     <ClInclude Include="includes\shader_detect.hpp" />
+    <ClInclude Include="includes\engine_version.hpp" />
+    <ClInclude Include="includes\combine_lut.h" />
+    <ClInclude Include="includes\camera_hook.hpp" />
+    <ClInclude Include="includes\game_speed_hook.hpp" />
+    <ClInclude Include="includes\high_dpi.hpp" />
+    <ClInclude Include="includes\tonemap.h" />
   </ItemGroup>
   <!-- Apply feature settings after the final per-configuration properties. -->
   <Import Project="..\Luma.DXP.props" Condition="Exists('..\Luma.DXP.props')" />
@@ -315,6 +325,3 @@
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>
 </Project>
-
-
-
