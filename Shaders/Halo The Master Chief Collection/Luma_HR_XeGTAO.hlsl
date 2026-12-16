@@ -278,6 +278,8 @@ float3 XeGTAO_CalculateNormal( const float4 edgesLRTB, float3 pixCenterPos, floa
     return pixelNormal;
 }
 
+#include "../Includes/XeGTAO_ViewCenteredSlices.hlsl"
+
 float2 XeGTAO_MainPassCS(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, Texture2D sourceViewspaceDepth, SamplerState depthSampler, const GTAOConstants consts)
 {
     float2 normalizedScreenPos = (pixCoord + 0.5.xx) * consts.ViewportPixelSize;
@@ -377,16 +379,23 @@ float2 XeGTAO_MainPassCS(uint2 pixCoord, float2 localNoise, float3 viewspaceNorm
             float phi = sliceK * XE_GTAO_PI;
             float cosPhi = cos(phi);
             float sinPhi = sin(phi);
+#if XE_GTAO_VIEW_CENTERED_SLICES
+            const float3 orthoDirectionVec = XeGTAO_ViewCenteredSliceDirection(viewVec, cosPhi, sinPhi);
+            float2 omega = XeGTAO_ProjectSlice(orthoDirectionVec, pixCenterPos, consts.NDCToViewMul_x_PixelSize);
+#else
             float2 omega = float2(cosPhi, -sinPhi); //lpfloat2 on omega causes issues with big radii
+#endif
 
             // convert to screen units (pixels) for later use
             omega *= screenspaceRadius;
 
+#if !XE_GTAO_VIEW_CENTERED_SLICES
             // line 8 from the paper
             const float3 directionVec = float3(cosPhi, sinPhi, 0.0);
 
             // line 9 from the paper
             const float3 orthoDirectionVec = directionVec - (dot(directionVec, viewVec) * viewVec);
+#endif
 
             // line 10 from the paper
             //axisVec is orthogonal to directionVec and viewVec, used to define projectedNormal

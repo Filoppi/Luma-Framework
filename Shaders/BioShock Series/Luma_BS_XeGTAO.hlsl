@@ -40,6 +40,7 @@ static const float2 viewExtent = float2(length(screenDataToCamera._m00_m10_m20),
 #define NDC_TO_VIEW_MUL viewExtent
 #define NDC_TO_VIEW_ADD (-0.5 * viewExtent)
 #define XE_GTAO_GENERATE_NORMALS 1
+#define XE_GTAO_USE_MAX_DEPTH_MIPS 0 // Luma: Keep the same depth filter when comparing GTAO and VBAO.
 #define XE_GTAO_NORMALIZE_VISIBILITY 1
 #define XE_GTAO_PIXEL_SIZE_FROM_SOURCE 1
 #define FinalValuePowerRT 1.0

@@ -317,6 +317,8 @@ float3 XeGTAO_CalculateNormal(float4 edges, float3 center, float3 left, float3 r
     return dot(normal, normal) > 1e-12 ? normalize(normal) : normalize(-center);
 }
 
+#include "../Includes/XeGTAO_ViewCenteredSlices.hlsl"
+
 void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, Texture2D sourceViewspaceDepth, SamplerState depthSampler, RWTexture2D<unorm float2> outWorkingAOTermAndEdges)
 {
     // Follow the allocated depth chain; no matching C++/HLSL mip-count constants are needed.
@@ -395,16 +397,23 @@ void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, 
             float phi = sliceK * XE_GTAO_PI;
             float cosPhi = cos(phi);
             float sinPhi = sin(phi);
+#if XE_GTAO_VIEW_CENTERED_SLICES
+            const float3 orthoDirectionVec = XeGTAO_ViewCenteredSliceDirection(viewVec, cosPhi, sinPhi);
+            float2 omega = XeGTAO_ProjectSlice(orthoDirectionVec, pixCenterPos, NDC_TO_VIEW_MUL_X_PIXEL_SIZE);
+#else
             float2 omega = float2(cosPhi, -sinPhi); //lpfloat2 on omega causes issues with big radii
+#endif
 
             // convert to screen units (pixels) for later use
             omega *= screenspaceRadius;
 
+#if !XE_GTAO_VIEW_CENTERED_SLICES
             // line 8 from the paper
             const float3 directionVec = float3(cosPhi, sinPhi, 0.0);
 
             // line 9 from the paper
             const float3 orthoDirectionVec = directionVec - (dot(directionVec, viewVec) * viewVec);
+#endif
 
             // line 10 from the paper
             //axisVec is orthogonal to directionVec and viewVec, used to define projectedNormal

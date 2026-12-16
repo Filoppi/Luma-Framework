@@ -16,6 +16,12 @@
 #define ALLOW_FXAA 1
 #endif
 
+#ifndef VISIBILITY_BITMASK
+#define VISIBILITY_BITMASK 1
+#endif
+// Luma: The remasters and Infinite use different world units. Scale thickness with the AO search radius.
+#define XE_GTAO_VBAO_THICKNESS(radius) ((radius) * 0.2)
+
 #ifndef ENABLE_IMPROVED_BLOOM
 #define ENABLE_IMPROVED_BLOOM 1
 #endif

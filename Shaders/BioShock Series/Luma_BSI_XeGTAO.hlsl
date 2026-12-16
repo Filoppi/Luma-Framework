@@ -280,6 +280,13 @@ float XeGTAO_FastACos(float inX)
     return inX >= 0 ? res : PI - res;
 }
 
+#if VISIBILITY_BITMASK
+#define XE_GTAO_NORMALIZE_VISIBILITY 1
+#include "../Includes/XeGTAO_VisibilityBitmask.hlsl"
+#endif
+// Luma: Spread AO slices evenly around each pixel's view vector. Screen space slices are biased at the edges of ultrawide FOVs.
+#include "../Includes/XeGTAO_ViewCenteredSlices.hlsl"
+
 void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, Texture2D sourceViewspaceDepth, SamplerState depthSampler, RWTexture2D<unorm float2> outWorkingAOTermAndEdges)
 {
     float2 normalizedScreenPos = (pixCoord + 0.5) * VIEWPORT_PIXEL_SIZE;
@@ -347,6 +354,11 @@ void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, 
         // this is the min distance to start sampling from to avoid sampling from the center pixel (no useful data obtained from sampling center pixel)
         const float minS = pixelTooCloseThreshold * rcp(screenspaceRadius);
 
+#if VISIBILITY_BITMASK
+        float bitmaskVisibility = 0.0;
+        float bitmaskWeight = 0.0;
+#endif
+
         //[unroll]
         for (float slice = 0.0; slice < SLICE_COUNT; slice++) {
             float sliceK = (slice + noiseSlice) / SLICE_COUNT;
@@ -354,16 +366,26 @@ void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, 
             float phi = sliceK * XE_GTAO_PI;
             float cosPhi = cos(phi);
             float sinPhi = sin(phi);
+#if XE_GTAO_VIEW_CENTERED_SLICES
+            // Luma: Spread the slices evenly around the view vector (as in GT-VBAO), not evenly in screen space.
+            // Off center, screen space angles bunch up around the view vector by up to 1/cos(off axis angle), which biases ultrawide edges.
+            const float3 orthoDirectionVec = XeGTAO_ViewCenteredSliceDirection(viewVec, cosPhi, sinPhi);
+            // March along the slice's screen space projection
+            float2 omega = XeGTAO_ProjectSlice(orthoDirectionVec, pixCenterPos, ndcToViewMul * VIEWPORT_PIXEL_SIZE);
+#else
             float2 omega = float2(cosPhi, -sinPhi); //lpfloat2 on omega causes issues with big radii
+#endif
 
             // convert to screen units (pixels) for later use
             omega *= screenspaceRadius;
 
+#if !XE_GTAO_VIEW_CENTERED_SLICES
             // line 8 from the paper
             const float3 directionVec = float3(cosPhi, sinPhi, 0.0);
 
             // line 9 from the paper
             const float3 orthoDirectionVec = directionVec - (dot(directionVec, viewVec) * viewVec);
+#endif
 
             // line 10 from the paper
             //axisVec is orthogonal to directionVec and viewVec, used to define projectedNormal
@@ -385,6 +407,10 @@ void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, 
             // line 15 from the paper
             float n = signNorm * XeGTAO_FastACos(cosNorm);
 
+#if VISIBILITY_BITMASK
+            const float3 sliceWeights = XeGTAO_SliceWeights(n);
+            uint globalOccludedBitfield = 0u;
+#else
             // this is a lower weight target; not using -1 as in the original paper because it is under horizon, so a 'weight' has different meaning based on the normal
             const float lowHorizonCos0 = cos(n + XE_GTAO_PI_HALF);
             const float lowHorizonCos1 = cos(n - XE_GTAO_PI_HALF);
@@ -392,6 +418,7 @@ void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, 
             // lines 17, 18 from the paper, manually unrolled the 'side' loop
             float horizonCos0 = lowHorizonCos0; //-1;
             float horizonCos1 = lowHorizonCos1; //-1;
+#endif
 
             [unroll]
             for (float step = 0.0; step < STEPS_PER_SLICE; step++) {
@@ -430,6 +457,10 @@ void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, 
 
                 float3 sampleDelta0 = samplePos0 - pixCenterPos; // using lpfloat for sampleDelta causes precision issues
                 float3 sampleDelta1 = samplePos1 - pixCenterPos; // using lpfloat for sampleDelta causes precision issues
+#if VISIBILITY_BITMASK
+                globalOccludedBitfield |= XeGTAO_SampleMask(sampleDelta0, samplePos0, viewVec, sliceWeights, -1.0, effectRadius);
+                globalOccludedBitfield |= XeGTAO_SampleMask(sampleDelta1, samplePos1, viewVec, sliceWeights, 1.0, effectRadius);
+#else
                 float sampleDist0 = length(sampleDelta0);
                 float sampleDist1 = length(sampleDelta1);
 
@@ -465,9 +496,16 @@ void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, 
                 horizonCos0 = max(horizonCos0, shc0);
                 horizonCos1 = max(horizonCos1, shc1);
 #endif
-
+#endif // VISIBILITY_BITMASK
             }
 
+#if VISIBILITY_BITMASK
+            // Luma: Each sector is an equal share of this slice's cosine weighted integral, but slices are not equal.
+            // Weight them by their open integral, as GTAO does, so normals that lean away from a slice count less.
+            const float sliceWeight = projectedNormalVecLength * (cosNorm + n * sin(n));
+            bitmaskVisibility += sliceWeight * (1.0 - float(countbits(globalOccludedBitfield)) / float(SECTOR_COUNT));
+            bitmaskWeight += sliceWeight;
+#else
 #if 1       // I can't figure out the slight overdarkening on high slopes, so I'm adding this fudge - in the training set, 0.05 is close (PSNR 21.34) to disabled (PSNR 21.45)
             projectedNormalVecLength = lerp(projectedNormalVecLength, 1.0, 0.05);
 #endif
@@ -483,7 +521,11 @@ void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, 
             float iarc1 = (cosNorm + 2.0 * h1 * sin(n) - cos(2.0 * h1 - n)) / 4.0;
             float localVisibility = projectedNormalVecLength * (iarc0 + iarc1);
             visibility += localVisibility;
+#endif // VISIBILITY_BITMASK
         }
+#if VISIBILITY_BITMASK
+        visibility += SLICE_COUNT * (bitmaskWeight > 1e-5 ? bitmaskVisibility / bitmaskWeight : 1.0);
+#endif
         visibility /= SLICE_COUNT;
         visibility = pow(visibility, FINAL_VALUE_POWER);
         visibility = max(0.03, visibility); // disallow total occlusion (which wouldn't make any sense anyhow since pixel is visible but also helps with packing bent normals)

@@ -993,6 +993,7 @@ public:
             game_shader_defines_data.push_back({ "GAME_BIOSHOCK", '3', true, true });
          }
          game_shader_defines_data.push_back({ "XE_GTAO_QUALITY", '2', true, false, "0 - Low\n1 - Medium\n2 - High\n3 - Very High\n4 - Ultra", 4 });
+         game_shader_defines_data.push_back({ "VISIBILITY_BITMASK", '1', true, false, "Use finite thickness for XeGTAO occluders to reduce dark halos behind railings and pipes. Set to 0 for the original GTAO horizons.", 1 });
          if (bioshock_game == BioShockGame::BioShock_Infinite)
          {
             game_shader_defines_data.push_back({ "DISABLE_LENS_DIRT", '0', true, false, "Disables lens dirt.", 1 });
