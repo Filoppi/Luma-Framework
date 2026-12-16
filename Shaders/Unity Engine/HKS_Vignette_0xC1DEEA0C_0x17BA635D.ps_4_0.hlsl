@@ -1,7 +1,7 @@
 #include "../Includes/Common.hlsl"
 
-Texture2D<float4> t1 : register(t1);
-Texture2D<float4> t0 : register(t0);
+Texture2D<float4> sceneTexture : register(t1);
+Texture2D<float4> vignetteTexture : register(t0);
 
 SamplerState s1_s : register(s1);
 SamplerState s0_s : register(s0);
@@ -41,7 +41,7 @@ void main(
 #endif
 
   float w, h;
-  t1.GetDimensions(w, h);
+  sceneTexture.GetDimensions(w, h);
   float ar = w / h;
 
   float2 uv2 = v2.xy;
@@ -50,9 +50,9 @@ void main(
   ndc2 = pow(abs(ndc2), max(ar / (21.0 / 9.0), 1.0)) * sign(ndc2); // Adjust by aspect ratio as vignette was extremely stretched at 32:9, we do it at 21:9 because the game supports that, and scaling it from 16:9 seems too much
   uv2.x = (ndc2 / 2.0) + 0.5;
 
-  r0.xyzw = t1.Sample(s1_s, uv).xyzw; // Darkness effect
+  r0.xyzw = sceneTexture.Sample(s1_s, uv).xyzw; // Darkness effect
   r0.x = 1.0 - (r0.x * 0.8);
-  r1.xyzw = t0.Sample(s0_s, uv2).xyzw; // Vignette
+  r1.xyzw = vignetteTexture.Sample(s0_s, uv2).xyzw;
   r1.xyzw = v1.xyzw * r1.xyzw; // Vignette tint
 #if 0 // Luma: vignette intensity (1 is vanilla)
   r1.a *= LumaData.CustomData3;

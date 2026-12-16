@@ -58,7 +58,7 @@ namespace
       ShaderHashesList shader_hashes_UI_Sprite;
       ShaderHashesList shader_hashes_Tonemap;
 
-      float fake_hdr_effect = 0.667f;
+      float fake_hdr_effect = 0.5f;
       float expand_hdr_gamut = 0.1f;
       float character_light_intensity = 1.f;
       float character_light_radius = 1.f;
@@ -193,6 +193,8 @@ public:
          shader_hashes_Tonemap.pixel_shaders.emplace(std::stoul("12E5FE2B", nullptr, 16));
          shader_hashes_Tonemap.pixel_shaders.emplace(std::stoul("871453FD", nullptr, 16));
          shader_hashes_Tonemap.pixel_shaders.emplace(std::stoul("DD377C05", nullptr, 16));
+         shader_hashes_Tonemap.pixel_shaders.emplace(std::stoul("845B2CFD", nullptr, 16));
+         shader_hashes_Tonemap.pixel_shaders.emplace(std::stoul("9CBB3D2D", nullptr, 16));
 
          texture_format_upgrades_2d_aspect_ratio_pixel_threshold = 4; // Needed for videos... somehow they have border scaling
 
