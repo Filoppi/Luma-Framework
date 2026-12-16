@@ -36,6 +36,7 @@ namespace UI
 
             {
                const std::unique_lock lock(s_mutex_generic);
+               const std::shared_lock shader_lock(s_mutex_shader_registration);
                for (auto& pair : device_data.pipeline_cache_by_pipeline_handle)
                {
                   auto& cached_pipeline = pair.second;
@@ -1095,6 +1096,7 @@ namespace UI
 
                   if (pipeline && !upgraded && texture_format_upgrades_type == TextureFormatUpgradesType::AllowedEnabled && ImGui::Button("Indirect Upgrade Resource Format (By Shader)"))
                   {
+                     const std::unique_lock shader_lock(s_mutex_shader_registration);
                      auto_texture_format_upgrade_shader_hashes[pipeline->shader_hashes[0]] = AutoTextureFormatUpgradeShaderHash{ std::vector<uint8_t>(), std::vector<uint8_t>{ uint8_t(i) }, false }; // DX11 logic
                   }
 
@@ -1496,6 +1498,7 @@ namespace UI
 
                   if (pipeline && !upgraded && texture_format_upgrades_type == TextureFormatUpgradesType::AllowedEnabled && ImGui::Button("Indirect Upgrade Resource Format (By Shader)"))
                   {
+                     const std::unique_lock shader_lock(s_mutex_shader_registration);
                      auto_texture_format_upgrade_shader_hashes[pipeline->shader_hashes[0]] = AutoTextureFormatUpgradeShaderHash{ std::vector<uint8_t>{ uint8_t(i) }, std::vector<uint8_t>(), false }; // DX11 logic
                   }
 

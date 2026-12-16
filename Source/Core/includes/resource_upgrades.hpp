@@ -210,6 +210,21 @@ public:
    // Requires "enable_chain_indirect_texture_format_upgrades" to work, otherwise views from the new indirect upgraded textures don't ever get mirrored.
    static inline std::unordered_map<uint32_t, AutoTextureFormatUpgradeShaderHash> auto_texture_format_upgrade_shader_hashes;
 
+   // Optional mutex for "auto_texture_format_upgrade_shader_hashes" and other variables that are usually only modified on initialization.
+   // This basically protects the synchronization between the render thread(s) and RHI thread (in any engine, if it has that separatation), for example, filling up lists of shaders as they are compiled, and reading the list back in draw calls.
+   // If we enable "ENABLE_DYNAMIC_SHADER_REGISTRATION", it will allow us to edit them after boot between threads safely.
+   // Always active in development mode as we can modify data from imgui.
+   static inline std::shared_mutex shader_registration_mutex;
+
+   static const AutoTextureFormatUpgradeShaderHash* FindShaderUpgrade(uint32_t hash)
+   {
+#if ENABLE_DYNAMIC_SHADER_REGISTRATION || DEVELOPMENT
+      const std::shared_lock lock(shader_registration_mutex);
+#endif
+      const auto it = auto_texture_format_upgrade_shader_hashes.find(hash);
+      return it != auto_texture_format_upgrade_shader_hashes.end() ? &it->second : nullptr;
+   }
+
    // Optional pre-seed ordering gate: when enabled, chain resources are not redirected to
    // output-resolution mirrors until their origin seed has actually drawn this frame. Default OFF
    // to preserve existing behaviour.
@@ -307,6 +322,14 @@ public:
    {
       if (!state.has_drawn_sr)
          return false;
+      return HasScaleShader();
+   }
+
+   static bool HasScaleShader()
+   {
+#if ENABLE_DYNAMIC_SHADER_REGISTRATION || DEVELOPMENT
+      const std::shared_lock lock(shader_registration_mutex);
+#endif
       for (const auto& entry : auto_texture_format_upgrade_shader_hashes)
       {
          if (entry.second.scale)

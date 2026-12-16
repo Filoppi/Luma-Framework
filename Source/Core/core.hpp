@@ -138,6 +138,9 @@
 #ifndef TEST_DUPLICATE_SHADER_HASH
 #define TEST_DUPLICATE_SHADER_HASH 0
 #endif // TEST_DUPLICATE_SHADER_HASH
+#ifndef ENABLE_DYNAMIC_SHADER_REGISTRATION
+#define ENABLE_DYNAMIC_SHADER_REGISTRATION 0
+#endif // ENABLE_DYNAMIC_SHADER_REGISTRATION
 #ifndef CHECK_GRAPHICS_API_COMPATIBILITY
 // FSR 4 and XeSS create a D3D12 device through the DX11->DX12 interop, which Core has to ignore
 #if defined(ENABLE_D3D12_INTEROP) && ENABLE_D3D12_INTEROP
@@ -268,6 +271,7 @@ namespace
    recursive_shared_mutex s_mutex_loading;
    // Mutex for created shader DX objects (and for "created_native_shaders" and "native_shaders_definitions")
    std::shared_mutex s_mutex_shader_objects;
+   std::shared_mutex& s_mutex_shader_registration = ResourceUpgradeManager::shader_registration_mutex;
    // Mutex for shader defines ("shader_defines_data", "code_shaders_defines", "shader_defines_data_index")
    std::shared_mutex s_mutex_shader_defines;
    // Mutex to deal with data shared with ReShade, like ini/config saving and loading (including "cb_luma_global_settings")
@@ -4198,11 +4202,15 @@ namespace
 #endif
 
 #if DEVELOPMENT
-               // Not protected by mutex as this data is generally const after boot
-               auto forced_shader_names_it = forced_shader_names.find(shader_hash);
-               if (forced_shader_names_it != forced_shader_names.end())
                {
-                  cached_pipeline->custom_name = forced_shader_names_it->second;
+#if ENABLE_DYNAMIC_SHADER_REGISTRATION // "forced_shader_names" isn't exposed in imgui so it only needs a lock if the mod actively edits it after init
+                  const std::shared_lock shader_lock(s_mutex_shader_registration);
+#endif
+                  auto forced_shader_names_it = forced_shader_names.find(shader_hash);
+                  if (forced_shader_names_it != forced_shader_names.end())
+                  {
+                     cached_pipeline->custom_name = forced_shader_names_it->second;
+                  }
                }
 #endif
 
@@ -4558,11 +4566,7 @@ namespace
             cmd_list_data.auto_graphics_texture_format_upgrades = nullptr;
             if (cmd_list_data.pipeline_state_original_pixel_shader.handle != 0)
             {
-               const auto auto_texture_format_upgrade_shader_hashes_it = auto_texture_format_upgrade_shader_hashes.find(uint32_t(cmd_list_data.pipeline_state_original_graphics_shader_hashes.pixel_shaders[0]));
-               if (auto_texture_format_upgrade_shader_hashes_it != auto_texture_format_upgrade_shader_hashes.end())
-               {
-                  cmd_list_data.auto_graphics_texture_format_upgrades = &(auto_texture_format_upgrade_shader_hashes_it->second);
-               }
+               cmd_list_data.auto_graphics_texture_format_upgrades = ResourceUpgradeManager::FindShaderUpgrade(uint32_t(cmd_list_data.pipeline_state_original_graphics_shader_hashes.pixel_shaders[0]));
             }
          }
       }
@@ -4582,11 +4586,7 @@ namespace
          cmd_list_data.auto_compute_texture_format_upgrades = nullptr;
          if (cmd_list_data.pipeline_state_original_compute_shader.handle != 0)
          {
-            const auto auto_texture_format_upgrade_shader_hashes_it = auto_texture_format_upgrade_shader_hashes.find(uint32_t(cmd_list_data.pipeline_state_original_compute_shader_hashes.compute_shaders[0]));
-            if (auto_texture_format_upgrade_shader_hashes_it != auto_texture_format_upgrade_shader_hashes.end())
-            {
-               cmd_list_data.auto_compute_texture_format_upgrades = &(auto_texture_format_upgrade_shader_hashes_it->second);
-            }
+            cmd_list_data.auto_compute_texture_format_upgrades = ResourceUpgradeManager::FindShaderUpgrade(uint32_t(cmd_list_data.pipeline_state_original_compute_shader_hashes.compute_shaders[0]));
          }
       }
 
@@ -4842,12 +4842,7 @@ namespace
       if (!device_data.has_drawn_sr)
          return false;
       // TODO: cache this
-      for (const auto& entry : auto_texture_format_upgrade_shader_hashes)
-      {
-         if (entry.second.scale)
-            return true;
-      }
-      return false;
+      return ResourceUpgradeManager::HasScaleShader();
    }
 
    void SetLumaConstantBuffers(ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, reshade::api::shader_stage stages, LumaConstantBufferType type, uint32_t custom_data_1 = 0, uint32_t custom_data_2 = 0, float custom_data_3 = 0.f, float custom_data_4 = 0.f, bool do_safety_checks = true)
@@ -6062,6 +6057,16 @@ namespace
             // If this was previously upgraded, they'd already have the target format and hence wouldn't get upgraded.
             const AutoTextureFormatUpgradeShaderHash* auto_texture_format_upgrades = is_dispatch ? cmd_list_data.auto_compute_texture_format_upgrades : cmd_list_data.auto_graphics_texture_format_upgrades;
             const bool hash_based_indirect_texture_format_upgrades = auto_texture_format_upgrades != nullptr;
+#if DEVELOPMENT
+            // The trace UI can replace an existing entry. Keep a local copy in development.
+            AutoTextureFormatUpgradeShaderHash upgrade_snapshot;
+            if (hash_based_indirect_texture_format_upgrades)
+            {
+               const std::shared_lock shader_lock(s_mutex_shader_registration);
+               upgrade_snapshot = *auto_texture_format_upgrades;
+               auto_texture_format_upgrades = &upgrade_snapshot;
+            }
+#endif
             // "auto_texture_format_upgrade_shader_hashes" takes priority over "force_indirect_texture_format_upgrades",
             // because "auto_texture_format_upgrade_shader_hashes" is more specific, and forces a specific set of outputs to be upgraded,
             // if we needed more, we could always add them to that list.
