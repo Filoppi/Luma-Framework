@@ -1644,14 +1644,78 @@ public:
       const bool luma_tonemap = GetShaderDefineCompiledNumericalValue(tonemap_type_hash) >= 1;
       const bool hdr = cb_luma_global_settings.DisplayMode == DisplayModeType::HDR;
 
-      // A titled section, greyed out (with the reason) when its settings can't apply. Close it with "ImGui::EndDisabled()".
-      auto begin_section = [](const char* title, bool available, const char* unavailable_reason)
+      // A titled section with a short description, greyed out (with the reason) when its settings can't apply. Close it with "ImGui::EndDisabled()".
+      auto begin_section = [](const char* title, bool available, const char* unavailable_reason, const char* description, bool first = false)
       {
+         if (!first)
+         {
+            ImGui::Spacing();
+            ImGui::Spacing();
+         }
          ImGui::SeparatorText(title);
          if (!available)
             ImGui::TextDisabled("%s", unavailable_reason);
+         ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+         ImGui::TextWrapped("%s", description);
+         ImGui::PopStyleColor();
          ImGui::BeginDisabled(!available);
       };
+
+      // Two column rows (label | control), with the label column as wide as the widest label of the whole menu so all sections line up
+      static const char* const row_labels[] = {
+         "Asset Highlight Boost", "Light Pools", "Reflections", "Lamps & Screens Brightness", "Lamps & Screens Highlights",
+         "Gamut Guard", "Highlights", "Highlight Definition", "Shadows", "Shadow Softness", "Contrast", "Saturation", "Highlight Saturation",
+         "Blowout", "Flare", "White Clip", "Primaries", "XeGTAO", "Luma Bloom", "Intensity", "Threshold", "Motion Blur", "Jimenez Filter",
+         "Frame Rate Independent", "Shutter Angle", "Object Strength", "Enemy Strength", "Camera Strength", "Max Blur Length", "Quality",
+         "Auto HDR", "SDR Tonemap", "Dithering", "Enthusiast Tooltips"};
+      static const char* const indented_row_labels[] = {"Auto Boost", "Camera Blur"};
+      const auto& imgui_style = ImGui::GetStyle();
+      float label_column_width = 0.f;
+      for (const char* label : row_labels)
+         label_column_width = (std::max)(label_column_width, ImGui::CalcTextSize(label).x);
+      for (const char* label : indented_row_labels)
+         label_column_width = (std::max)(label_column_width, ImGui::CalcTextSize(label).x + imgui_style.IndentSpacing);
+      label_column_width += imgui_style.ItemSpacing.x * 2.f;
+      const float reset_button_width = ImGui::CalcTextSize(ICON_FK_UNDO).x + imgui_style.FramePadding.x * 2.f + imgui_style.ItemSpacing.x;
+      bool table_open = false;
+      bool label_hovered = false;
+      auto begin_rows = [&](const char* id)
+      {
+         table_open = ImGui::BeginTable(id, 2, ImGuiTableFlags_None);
+         if (table_open)
+         {
+            ImGui::TableSetupColumn("##label", ImGuiTableColumnFlags_WidthFixed, label_column_width);
+            ImGui::TableSetupColumn("##control", ImGuiTableColumnFlags_WidthStretch);
+         }
+      };
+      auto end_rows = [&]()
+      {
+         if (table_open)
+            ImGui::EndTable();
+         table_open = false;
+      };
+      // Starts a row: the label in the left column, leaves the cursor in the right one for the control
+      auto row = [&](const char* label, bool indented = false)
+      {
+         if (table_open)
+         {
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+         }
+         if (indented)
+            ImGui::Indent();
+         ImGui::AlignTextToFramePadding();
+         ImGui::TextUnformatted(label);
+         label_hovered = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled);
+         if (indented)
+            ImGui::Unindent();
+         if (table_open)
+            ImGui::TableSetColumnIndex(1);
+         else
+            ImGui::SameLine();
+      };
+      // Sliders fill the control column, leaving room for the reset button at its right edge
+      auto slider_width = [&]() { ImGui::SetNextItemWidth(-reset_button_width); };
       const char* const needs_luma_tonemap = "Off: needs the Luma HDR (Vanilla+) tonemap type (Advanced Settings).";
       const char* const needs_hdr = luma_tonemap ? "Off: needs HDR output." : needs_luma_tonemap;
       auto float_setting_changed = [&](float& value, const char* name)
@@ -1660,9 +1724,9 @@ public:
          device_data.cb_luma_global_settings_dirty = true;
       };
       // The plain tooltip, or the technical one with "Enthusiast Tooltips" on
-      auto tooltip = [](const char* text, const char* enthusiast_text)
+      auto tooltip = [&](const char* text, const char* enthusiast_text)
       {
-         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+         if (label_hovered || ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
             ImGui::SetTooltip("%s", g_enthusiast_tooltips ? enthusiast_text : text);
       };
       auto reset_button = [&](float& value, float default_value, const char* name)
@@ -1688,8 +1752,10 @@ public:
       ImGui::TextDisabled("Hover over a setting to see what it does. Changes apply immediately.");
 
       // Highlights: the boosts above SDR white
-      begin_section("Highlights", luma_tonemap && hdr, needs_hdr);
-      if (ImGui::Checkbox("Asset Highlight Boost##HighlightBoosts", &g_highlight_boosts))
+      begin_section("Highlights", luma_tonemap && hdr, needs_hdr, "Extra HDR brightness for lights, screens and reflections.", true);
+      begin_rows("##HighlightsRows");
+      row("Asset Highlight Boost");
+      if (ImGui::Checkbox("##HighlightBoosts", &g_highlight_boosts))
          bool_setting_changed(g_highlight_boosts, "HighlightBoosts");
       tooltip("Lets lamps, screens, shiny reflections and the brightest patches of light on walls shine brighter than a white wall, as light sources do in HDR.\n"
               "The original game's textures and lighting couldn't go brighter than white, so its lights looked no brighter than paper.\n"
@@ -1700,9 +1766,10 @@ public:
          "The boosted share of each pixel is tracked, so the bloom treats it separately. Off is vanilla.");
       if (reset_toggle(g_highlight_boosts, kDefaultHighlightBoosts, "HighlightBoosts"))
          device_data.cb_luma_global_settings_dirty = true;
-      if (g_highlight_boosts)
       {
-         if (ImGui::Checkbox("Auto Boost##AutoHighlightBoosts", &g_auto_highlight_boosts))
+         ImGui::BeginDisabled(!g_highlight_boosts);
+         row("Auto Boost", true);
+         if (ImGui::Checkbox("##AutoHighlightBoosts", &g_auto_highlight_boosts))
             bool_setting_changed(g_auto_highlight_boosts, "AutoHighlightBoosts");
          tooltip("Uses tuned amounts for the boosts instead of the sliders in Options.\n"
                  "Turn it off to set each boost yourself.",
@@ -1710,17 +1777,22 @@ public:
             "Turn it off to use the sliders in Options.");
          if (reset_toggle(g_auto_highlight_boosts, kDefaultAutoHighlightBoosts, "AutoHighlightBoosts"))
             device_data.cb_luma_global_settings_dirty = true;
+         ImGui::EndDisabled();
       }
-      if (g_highlight_boosts && ImGui::TreeNodeEx("Options##Highlights"))
+      end_rows();
+      if (g_highlight_boosts && ImGui::TreeNodeEx("Options##Highlights", ImGuiTreeNodeFlags_SpanAvailWidth))
       {
+         begin_rows("##HighlightsOptionsRows");
          // The sliders stay visible but greyed out while Auto Boost drives the amounts
          ImGui::BeginDisabled(g_auto_highlight_boosts);
          auto boost_tooltip = [&](const char* text, const char* enthusiast_text)
          {
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            if (label_hovered || ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
                ImGui::SetTooltip("%s%s", g_enthusiast_tooltips ? enthusiast_text : text, g_auto_highlight_boosts ? "\n\nTurn off Auto Boost to adjust." : "");
          };
-         if (ImGui::SliderFloat("Light Pools##HDRLighting", &user_settings.HDRLighting, 0.f, 1.f, user_settings.HDRLighting > 0.f ? "%.2f" : "Off"))
+         row("Light Pools");
+         slider_width();
+         if (ImGui::SliderFloat("##HDRLighting", &user_settings.HDRLighting, 0.f, 1.f, user_settings.HDRLighting > 0.f ? "%.2f" : "Off"))
             float_setting_changed(user_settings.HDRLighting, "HDRLighting");
          boost_tooltip("The brightest patches of light that lamps cast on walls and floors were cut off flat in the original game's lighting.\n"
                  "This rebuilds them as smooth highlights that rise towards their center. 0 turns it off.",
@@ -1729,7 +1801,9 @@ public:
             "at the typical falloff slope and tends to 1 + 2x this value, all channels together. The distance is capped at 12 texels,\n"
             "so the largest discs set the peak.");
          reset_button(user_settings.HDRLighting, default_user_settings.HDRLighting, "HDRLighting");
-         if (ImGui::SliderFloat("Reflections##HDRReflections", &user_settings.HDRReflections, 0.f, 1.f, user_settings.HDRReflections > 0.f ? "%.2f" : "Off"))
+         row("Reflections");
+         slider_width();
+         if (ImGui::SliderFloat("##HDRReflections",&user_settings.HDRReflections, 0.f, 1.f, user_settings.HDRReflections > 0.f ? "%.2f" : "Off"))
             float_setting_changed(user_settings.HDRReflections, "HDRReflections");
          boost_tooltip("Shiny surfaces reflect a stored picture of their surroundings that can't go brighter than white.\n"
                  "This lets the brightest parts of those reflections, mostly reflected lamps, shine brighter, while the rest stays as it was. 0 turns it off.",
@@ -1737,12 +1811,16 @@ public:
             "gamma space) is expanded by a C1 quadratic that reaches 1 + 2x this value at white, hue preserving; the rest is unchanged.\n"
             "Capped at 2x, as steeper curves turn the 8-bit steps of the cube maps into visible bands.");
          reset_button(user_settings.HDRReflections, default_user_settings.HDRReflections, "HDRReflections");
-         if (ImGui::SliderFloat("Lamps & Screens Brightness##EmissiveBrightness", &user_settings.EmissiveBrightness, 1.f, 4.f, "%.2fx"))
+         row("Lamps & Screens Brightness");
+         slider_width();
+         if (ImGui::SliderFloat("##EmissiveBrightness",&user_settings.EmissiveBrightness, 1.f, 4.f, "%.2fx"))
             float_setting_changed(user_settings.EmissiveBrightness, "EmissiveBrightness");
          boost_tooltip("Overall brightness of lamps, screens and indicator lights, darker parts included. 1 matches the original game.",
             "Linear scale of the emissive term only (texture x Illumination x Color of self-illuminated materials); the lit part of the surface is untouched.");
          reset_button(user_settings.EmissiveBrightness, default_user_settings.EmissiveBrightness, "EmissiveBrightness");
-         if (ImGui::SliderFloat("Lamps & Screens Highlights##EmissiveHighlights", &user_settings.EmissiveHighlights, 1.f, 10.f, "%.1fx"))
+         row("Lamps & Screens Highlights");
+         slider_width();
+         if (ImGui::SliderFloat("##EmissiveHighlights",&user_settings.EmissiveHighlights, 1.f, 10.f, "%.1fx"))
             float_setting_changed(user_settings.EmissiveHighlights, "EmissiveHighlights");
          boost_tooltip("How bright the brightest parts of lamps and screens get (light panels, bulbs, screen text), while frames and darker areas stay as they are.\n"
                  "The centers of bright areas rise the most, so lamps get a natural hot spot with a hint of their color instead of a flat white shape.\n"
@@ -1752,14 +1830,18 @@ public:
             "half of the chroma of its surroundings in the texture. Added to the pixel as linear light.");
          reset_button(user_settings.EmissiveHighlights, default_user_settings.EmissiveHighlights, "EmissiveHighlights");
          ImGui::EndDisabled();
+         end_rows();
          ImGui::TreePop();
       }
+      ImGui::Spacing();
       ImGui::EndDisabled();
 
-      begin_section("Tone Mapping (Prism)", luma_tonemap && hdr, needs_hdr);
+      begin_section("Tone Mapping (Prism)", luma_tonemap && hdr, needs_hdr, "How the scene is mapped to your display's brightness.");
+      begin_rows("##PrismRows");
       {
          bool gamut_guard = settings.PrismGamutGuard > 0.5f;
-         if (ImGui::Checkbox("Gamut Guard##PrismGamutGuard", &gamut_guard))
+         row("Gamut Guard");
+         if (ImGui::Checkbox("##PrismGamutGuard", &gamut_guard))
          {
             settings.PrismGamutGuard = gamut_guard ? 1.f : 0.f;
             float_setting_changed(settings.PrismGamutGuard, "PrismGamutGuard");
@@ -1768,39 +1850,45 @@ public:
             "Prism gamut_expansion_guard.");
          reset_button(settings.PrismGamutGuard, defaults.PrismGamutGuard, "PrismGamutGuard");
       }
-      if (ImGui::TreeNodeEx("Options##Prism"))
+      end_rows();
+      if (ImGui::TreeNodeEx("Options##Prism", ImGuiTreeNodeFlags_SpanAvailWidth))
       {
-      auto prism_slider = [&](const char* label, float& value, float default_value, float min, float max, const char* name, const char* text, const char* enthusiast_text)
+      begin_rows("##PrismOptionsRows");
+      auto prism_slider = [&](const char* label, const char* id, float& value, float default_value, float min, float max, const char* name, const char* text, const char* enthusiast_text)
       {
-         if (ImGui::SliderFloat(label, &value, min, max, "%.2f"))
+         row(label);
+         slider_width();
+         if (ImGui::SliderFloat(id, &value, min, max, "%.2f"))
             float_setting_changed(value, name);
          tooltip(text, enthusiast_text);
          reset_button(value, default_value, name);
       };
-      prism_slider("Highlights##PrismHighlights", settings.PrismHighlights, defaults.PrismHighlights, 0.f, 2.f, "PrismHighlights",
+      prism_slider("Highlights", "##PrismHighlights", settings.PrismHighlights, defaults.PrismHighlights, 0.f, 2.f, "PrismHighlights",
          "Strength of the highlights.", "Prism highlight_intensity.");
-      prism_slider("Highlight Definition##PrismHighlightDefinition", settings.PrismHighlightDefinition, defaults.PrismHighlightDefinition, 0.f, 2.f, "PrismHighlightDefinition",
+      prism_slider("Highlight Definition", "##PrismHighlightDefinition", settings.PrismHighlightDefinition, defaults.PrismHighlightDefinition, 0.f, 2.f, "PrismHighlightDefinition",
          "How much detail is kept in the bright areas.", "Prism highlight_definition.");
-      prism_slider("Shadows##PrismShadows", settings.PrismShadows, defaults.PrismShadows, 0.f, 2.f, "PrismShadows",
+      prism_slider("Shadows", "##PrismShadows", settings.PrismShadows, defaults.PrismShadows, 0.f, 2.f, "PrismShadows",
          "Brightness of the shadows.", "Prism shadow_brightness.");
-      prism_slider("Shadow Softness##PrismShadowSoftness", settings.PrismShadowSoftness, defaults.PrismShadowSoftness, 0.f, 2.f, "PrismShadowSoftness",
+      prism_slider("Shadow Softness", "##PrismShadowSoftness", settings.PrismShadowSoftness, defaults.PrismShadowSoftness, 0.f, 2.f, "PrismShadowSoftness",
          "How smoothly the shadows roll off into the blacks.", "Prism shadow_softness.");
-      prism_slider("Contrast##PrismContrast", settings.PrismContrast, defaults.PrismContrast, 0.5f, 1.5f, "PrismContrast",
+      prism_slider("Contrast", "##PrismContrast", settings.PrismContrast, defaults.PrismContrast, 0.5f, 1.5f, "PrismContrast",
          "Overall contrast.", "Prism contrast.");
-      prism_slider("Saturation##PrismSaturation", settings.PrismSaturation, defaults.PrismSaturation, 0.f, 2.f, "PrismSaturation",
+      prism_slider("Saturation", "##PrismSaturation", settings.PrismSaturation, defaults.PrismSaturation, 0.f, 2.f, "PrismSaturation",
          "Overall color strength.", "Prism saturation.");
-      prism_slider("Highlight Saturation##PrismHighlightSaturation", settings.PrismHighlightSaturation, defaults.PrismHighlightSaturation, 0.f, 2.f, "PrismHighlightSaturation",
+      prism_slider("Highlight Saturation", "##PrismHighlightSaturation", settings.PrismHighlightSaturation, defaults.PrismHighlightSaturation, 0.f, 2.f, "PrismHighlightSaturation",
          "Color strength of the bright areas.", "Prism highlight_saturation.");
-      prism_slider("Blowout##PrismBlowout", settings.PrismBlowout, defaults.PrismBlowout, 0.f, 1.f, "PrismBlowout",
+      prism_slider("Blowout", "##PrismBlowout", settings.PrismBlowout, defaults.PrismBlowout, 0.f, 1.f, "PrismBlowout",
          "How much very bright colors wash out towards white.", "Prism blowout.");
-      prism_slider("Flare##PrismFlare", settings.PrismFlare, defaults.PrismFlare, 0.f, 1.f, "PrismFlare",
+      prism_slider("Flare", "##PrismFlare", settings.PrismFlare, defaults.PrismFlare, 0.f, 1.f, "PrismFlare",
          "Adds a veil of light lifting the darkest areas.", "The slider times 0.1 is passed to Prism as deep_shadow (flare).");
-      prism_slider("White Clip##PrismWhiteClip", settings.PrismWhiteClip, defaults.PrismWhiteClip, 10.f, 100.f, "PrismWhiteClip",
+      prism_slider("White Clip", "##PrismWhiteClip", settings.PrismWhiteClip, defaults.PrismWhiteClip, 10.f, 100.f, "PrismWhiteClip",
          "The scene brightness (in paper whites) that reaches the display peak. Lower values make highlights brighter, higher values keep more detail in very bright areas.", "Prism tone_map_white_clip, in paper whites.");
       {
          static const char* const primaries_names[] ={"SS2 (authored)", "Prism Default", "High Integration (wide colors)", "Low Integration"};
          int primaries = std::clamp(int(settings.PrismPrimaries + 0.5f), 0, 3);
-         if (ImGui::SliderInt("Primaries##PrismPrimaries", &primaries, 0, 3, primaries_names[primaries], ImGuiSliderFlags_NoInput))
+         row("Primaries");
+         slider_width();
+         if (ImGui::SliderInt("##PrismPrimaries",&primaries, 0, 3, primaries_names[primaries], ImGuiSliderFlags_NoInput))
          {
             settings.PrismPrimaries = float(primaries);
             float_setting_changed(settings.PrismPrimaries, "PrismPrimaries");
@@ -1809,13 +1897,17 @@ public:
             "Prism primaries mode: SS2 (authored) is the Prism Primary Tool preset for this game, Prism Default is the stock Prism set, High Integration spreads colors into the wide gamut, Low Integration does so less.");
          reset_button(settings.PrismPrimaries, defaults.PrismPrimaries, "PrismPrimaries");
       }
+      end_rows();
       ImGui::TreePop();
       }
+      ImGui::Spacing();
       ImGui::EndDisabled();
 
-      begin_section("Ambient Occlusion", luma_tonemap, needs_luma_tonemap);
+      begin_section("Ambient Occlusion", luma_tonemap, needs_luma_tonemap, "Soft contact shadows in corners and under objects.");
+      begin_rows("##AmbientOcclusionRows");
       bool xegtao = user_settings.AmbientOcclusion > 0.f;
-      if (ImGui::Checkbox("XeGTAO##AmbientOcclusion", &xegtao))
+      row("XeGTAO");
+      if (ImGui::Checkbox("##AmbientOcclusion", &xegtao))
       {
          user_settings.AmbientOcclusion = xegtao ? 1.f : 0.f;
          float_setting_changed(user_settings.AmbientOcclusion, "AmbientOcclusion");
@@ -1826,11 +1918,14 @@ public:
          "On: Intel's XeGTAO (ground truth AO) at full resolution, replacing the remaster's half resolution Intel ASSAO, with the game's own depth,\n"
          "normals and radius, and both denoise passes. Off: the game's ASSAO. Either way it's applied so that light above paper white isn't occluded.");
       reset_button(user_settings.AmbientOcclusion, default_user_settings.AmbientOcclusion, "AmbientOcclusion");
+      end_rows();
       ImGui::EndDisabled();
 
-      begin_section("Bloom", luma_tonemap, needs_luma_tonemap);
+      begin_section("Bloom", luma_tonemap, needs_luma_tonemap, "Glow around bright lights.");
+      begin_rows("##BloomRows");
       bool luma_bloom = settings.LumaBloom > 0.f;
-      if (ImGui::Checkbox("Luma Bloom##LumaBloom", &luma_bloom))
+      row("Luma Bloom");
+      if (ImGui::Checkbox("##LumaBloom", &luma_bloom))
       {
          settings.LumaBloom = luma_bloom ? 1.f : 0.f;
          float_setting_changed(settings.LumaBloom, "LumaBloom");
@@ -1839,28 +1934,38 @@ public:
          "Replaces the game's bloom with a Gaussian mip pyramid computed in linear HDR, its input rolled off to the display peak.\n"
          "Its source leaves out the mod's highlight boosts, so lights glow as much as in the original game rather than more.");
       reset_button(settings.LumaBloom, defaults.LumaBloom, "LumaBloom");
-      if (luma_bloom && ImGui::TreeNodeEx("Options##Bloom"))
+      end_rows();
+      if (luma_bloom && ImGui::TreeNodeEx("Options##Bloom", ImGuiTreeNodeFlags_SpanAvailWidth))
       {
-         if (ImGui::SliderFloat("Intensity##LumaBloomIntensity", &settings.LumaBloomIntensity, 0.f, 2.f, "%.2f"))
+         begin_rows("##BloomOptionsRows");
+         row("Intensity");
+         slider_width();
+         if (ImGui::SliderFloat("##LumaBloomIntensity",&settings.LumaBloomIntensity, 0.f, 2.f, "%.2f"))
             float_setting_changed(settings.LumaBloomIntensity, "LumaBloomIntensity");
          tooltip("How strong the glow is. At 1 it's about as strong as the game's own bloom.",
             "Multiplier of the bloom added to the scene, in linear. At 1 it adds about as much light as the game's bloom did.");
          reset_button(settings.LumaBloomIntensity, defaults.LumaBloomIntensity, "LumaBloomIntensity");
-         if (ImGui::SliderFloat("Threshold##LumaBloomThreshold", &settings.LumaBloomThreshold, 0.05f, 2.f, "%.2f"))
+         row("Threshold");
+         slider_width();
+         if (ImGui::SliderFloat("##LumaBloomThreshold",&settings.LumaBloomThreshold, 0.05f, 2.f, "%.2f"))
             float_setting_changed(settings.LumaBloomThreshold, "LumaBloomThreshold");
          tooltip("How bright something has to be before it glows. Lower values make more of the scene glow.",
             "Soft threshold on linear brightness, where 1 is paper white. The default (0.45) is the game's bloom threshold (0.7 in gamma space).");
          reset_button(settings.LumaBloomThreshold, defaults.LumaBloomThreshold, "LumaBloomThreshold");
+         end_rows();
          ImGui::TreePop();
       }
+      ImGui::Spacing();
       ImGui::EndDisabled();
 
-      begin_section("Motion Blur", true, "");
+      begin_section("Motion Blur", true, "", "Blur on moving objects and, optionally, on camera turns.");
       {
          namespace MB = SS2MotionBlur;
+         begin_rows("##MotionBlurRows");
          const auto save_mode = [&]() { reshade::set_config_value(runtime, NAME, "MotionBlur", MB::g_mode); };
          bool motion_blur = MB::g_mode != 0;
-         if (ImGui::Checkbox("Motion Blur##MotionBlur", &motion_blur))
+         row("Motion Blur");
+         if (ImGui::Checkbox("##MotionBlur", &motion_blur))
          {
             MB::g_mode = motion_blur ? (MB::g_camera_blur ? 2 : 1) : 0;
             save_mode();
@@ -1873,7 +1978,8 @@ public:
             MB::g_camera_blur = MB::g_mode == 2;
          ImGui::BeginDisabled(MB::g_mode == 0);
          bool camera_blur = MB::g_camera_blur;
-         if (ImGui::Checkbox("Camera Blur##MotionBlurCamera", &camera_blur))
+         row("Camera Blur", true);
+         if (ImGui::Checkbox("##MotionBlurCamera", &camera_blur))
          {
             MB::g_camera_blur = camera_blur;
             if (MB::g_mode != 0)
@@ -1889,11 +1995,14 @@ public:
             save_mode();
          }
          ImGui::EndDisabled();
-         if (ImGui::TreeNodeEx("Options##MotionBlur"))
+         end_rows();
+         if (ImGui::TreeNodeEx("Options##MotionBlur", ImGuiTreeNodeFlags_SpanAvailWidth))
          {
+            begin_rows("##MotionBlurOptionsRows");
             ImGui::BeginDisabled(MB::g_mode == 0);
             bool jimenez = MB::g_algorithm == 0;
-            if (ImGui::Checkbox("Jimenez Filter##MotionBlurAlgorithm", &jimenez))
+            row("Jimenez Filter");
+            if (ImGui::Checkbox("##MotionBlurAlgorithm", &jimenez))
             {
                MB::g_algorithm = jimenez ? 0 : 1;
                reshade::set_config_value(runtime, NAME, "MotionBlurAlgorithm", MB::g_algorithm);
@@ -1901,54 +2010,71 @@ public:
             tooltip("On: Call of Duty: Advanced Warfare's reconstruction, cleaner edges on moving objects. Off: Kino/Motion (McGuire).",
                "Only the final reconstruction pass differs; the velocity setup and the tile passes are shared.");
             reset_int(MB::g_algorithm, MB::kDefaultAlgorithm, "MotionBlurAlgorithm");
-            if (ImGui::Checkbox("Frame Rate Independent##MotionBlurFrameRateIndependent", &MB::g_frame_rate_independent))
+            row("Frame Rate Independent");
+            if (ImGui::Checkbox("##MotionBlurFrameRateIndependent",&MB::g_frame_rate_independent))
                reshade::set_config_value(runtime, NAME, "MotionBlurFrameRateIndependent", MB::g_frame_rate_independent);
             tooltip("Keeps the blur the same at any frame rate, as if the game ran at 60 fps. Off blurs only by the motion of a single frame, which is tiny at high frame rates.",
                "Scales the velocity by 1/60 s over the smoothed real frame time (clamped to 0.25x-8x).");
             reset_toggle(MB::g_frame_rate_independent, MB::kDefaultFrameRateIndependent, "MotionBlurFrameRateIndependent");
-            if (ImGui::SliderFloat("Shutter Angle##MotionBlurShutter", &MB::g_shutter, 0.f, 360.f, "%.0f deg"))
+            row("Shutter Angle");
+            slider_width();
+            if (ImGui::SliderFloat("##MotionBlurShutter",&MB::g_shutter, 0.f, 360.f, "%.0f deg"))
                reshade::set_config_value(runtime, NAME, "MotionBlurShutter", MB::g_shutter);
             tooltip("How long the virtual camera shutter stays open: longer streaks at higher values. 180 is the look of film.",
                "Kino's shutter angle: the blur length is the motion over the frame time times angle / 360, capped at 5% of the screen height.");
             reset_button(MB::g_shutter, MB::kDefaultShutter, "MotionBlurShutter");
-            if (ImGui::SliderFloat("Object Strength##MotionBlurObjectStrength", &MB::g_object_strength, 0.f, 4.f, "%.2fx"))
+            row("Object Strength");
+            slider_width();
+            if (ImGui::SliderFloat("##MotionBlurObjectStrength",&MB::g_object_strength, 0.f, 4.f, "%.2fx"))
                reshade::set_config_value(runtime, NAME, "MotionBlurObjectStrength", MB::g_object_strength);
             tooltip("How strongly characters, enemies and other moving things are blurred.",
                "Multiplier of the objects' own motion (the motion vector minus the camera's reprojected motion).");
             reset_button(MB::g_object_strength, MB::kDefaultObjectStrength, "MotionBlurObjectStrength");
-            if (ImGui::SliderFloat("Enemy Strength##MotionBlurEnemyStrength", &MB::g_enemy_strength, 0.f, 4.f, "%.2fx"))
+            row("Enemy Strength");
+            slider_width();
+            if (ImGui::SliderFloat("##MotionBlurEnemyStrength",&MB::g_enemy_strength, 0.f, 4.f, "%.2fx"))
                reshade::set_config_value(runtime, NAME, "MotionBlurEnemyStrength", MB::g_enemy_strength);
             tooltip("Motion blur of creatures (skinned characters). Turrets, cameras and other rigid objects follow Object Strength.",
                "Multiplier of the objects' own motion on the pixels the character mask marks (renderer MM draws of the world pass).");
             reset_button(MB::g_enemy_strength, MB::kDefaultEnemyStrength, "MotionBlurEnemyStrength");
             if (MB::g_mode == 2)
             {
-               if (ImGui::SliderFloat("Camera Strength##MotionBlurCameraStrength", &MB::g_camera_strength, 0.f, 2.f, "%.2fx"))
+               row("Camera Strength");
+               slider_width();
+               if (ImGui::SliderFloat("##MotionBlurCameraStrength",&MB::g_camera_strength, 0.f, 2.f, "%.2fx"))
                   reshade::set_config_value(runtime, NAME, "MotionBlurCameraStrength", MB::g_camera_strength);
                tooltip("How strongly the whole view is blurred when you turn or move.", "Multiplier of the camera's own motion (reprojected from the depth).");
                reset_button(MB::g_camera_strength, MB::kDefaultCameraStrength, "MotionBlurCameraStrength");
             }
-            if (ImGui::SliderFloat("Max Blur Length##MotionBlurMaxRadius", &MB::g_max_radius, 2.f, 10.f, "%.1f%%"))
+            row("Max Blur Length");
+            slider_width();
+            if (ImGui::SliderFloat("##MotionBlurMaxRadius",&MB::g_max_radius, 2.f, 10.f, "%.1f%%"))
                reshade::set_config_value(runtime, NAME, "MotionBlurMaxRadius", MB::g_max_radius);
             tooltip("The longest blur streak, as a share of the screen height.", "Kino's maximum blur radius (5% there); also sizes the TileMax tiles.");
             reset_button(MB::g_max_radius, MB::kDefaultMaxRadius, "MotionBlurMaxRadius");
             static const char* const quality_names[] = {"Low", "Medium", "High", "Ultra"};
             MB::g_quality = std::clamp(MB::g_quality, 0, MB::kQualityCount - 1);
-            if (ImGui::SliderInt("Quality##MotionBlurQuality", &MB::g_quality, 0, MB::kQualityCount - 1, quality_names[MB::g_quality], ImGuiSliderFlags_NoInput))
+            row("Quality");
+            slider_width();
+            if (ImGui::SliderInt("##MotionBlurQuality",&MB::g_quality, 0, MB::kQualityCount - 1, quality_names[MB::g_quality], ImGuiSliderFlags_NoInput))
                reshade::set_config_value(runtime, NAME, "MotionBlurQuality", MB::g_quality);
             tooltip("How many samples smooth the blur: higher is smoother and costs more.",
                "Kino's sample count: 8 / 16 / 32 / 64 (its loop runs half of that along each direction).");
             reset_int(MB::g_quality, MB::kDefaultQuality, "MotionBlurQuality");
             ImGui::EndDisabled();
+            end_rows();
             ImGui::TreePop();
          }
+         ImGui::Spacing();
       }
       ImGui::EndDisabled();
 
-      begin_section("Cutscene Videos", luma_tonemap, needs_luma_tonemap);
+      begin_section("Cutscene Videos", luma_tonemap, needs_luma_tonemap, "HDR for the game's pre-rendered videos.");
+      begin_rows("##CutsceneVideosRows");
       ImGui::BeginDisabled(!hdr);
       bool video_auto_hdr = settings.VideoAutoHDR > 0.f;
-      if (ImGui::Checkbox("Auto HDR##VideoAutoHDR", &video_auto_hdr))
+      row("Auto HDR");
+      if (ImGui::Checkbox("##VideoAutoHDR", &video_auto_hdr))
       {
          settings.VideoAutoHDR = video_auto_hdr ? video_auto_hdr_on : 0.f;
          float_setting_changed(settings.VideoAutoHDR, "VideoAutoHDR");
@@ -1960,14 +2086,17 @@ public:
          "and they're decoded as BT.709 above 576 lines and BT.601 below.");
       reset_button(settings.VideoAutoHDR, defaults.VideoAutoHDR, "VideoAutoHDR");
       ImGui::EndDisabled();
+      end_rows();
       ImGui::EndDisabled();
 
       // SDR only (hidden in HDR)
       if (!hdr)
       {
-         begin_section("SDR", luma_tonemap, needs_luma_tonemap);
+         begin_section("SDR", luma_tonemap, needs_luma_tonemap, "Options for SDR displays.");
+         begin_rows("##SDRRows");
          bool sdr_tonemap = settings.SDRTonemap > 0.f;
-         if (ImGui::Checkbox("SDR Tonemap##SDRTonemap", &sdr_tonemap))
+         row("SDR Tonemap");
+         if (ImGui::Checkbox("##SDRTonemap", &sdr_tonemap))
          {
             settings.SDRTonemap = sdr_tonemap ? 1.f : 0.f;
             float_setting_changed(settings.SDRTonemap, "SDRTonemap");
@@ -1980,7 +2109,8 @@ public:
             "shaders no longer clip each draw at white and the ambient occlusion leaves light above white alone, as in HDR.");
          reset_button(settings.SDRTonemap, defaults.SDRTonemap, "SDRTonemap");
          bool dithering = settings.Dithering > 0.f;
-         if (ImGui::Checkbox("Dithering##Dithering", &dithering))
+         row("Dithering");
+         if (ImGui::Checkbox("##Dithering", &dithering))
          {
             settings.Dithering = dithering ? 1.f : 0.f;
             float_setting_changed(settings.Dithering, "Dithering");
@@ -1989,15 +2119,20 @@ public:
             "Triangular noise of one 8 bit sRGB step on the final output, which the OS stores at 8 bits in SDR, varying every frame.\n"
             "The mod renders at 16 bits internally, so this removes the banding added by the last quantization.");
          reset_button(settings.Dithering, defaults.Dithering, "Dithering");
+         end_rows();
          ImGui::EndDisabled();
       }
 
-      ImGui::NewLine();
-      ImGui::Separator();
-      if (ImGui::Checkbox("Enthusiast Tooltips##EnthusiastTooltips", &g_enthusiast_tooltips))
+      ImGui::Spacing();
+      ImGui::Spacing();
+      ImGui::SeparatorText("Interface");
+      begin_rows("##InterfaceRows");
+      row("Enthusiast Tooltips");
+      if (ImGui::Checkbox("##EnthusiastTooltips", &g_enthusiast_tooltips))
          reshade::set_config_value(runtime, NAME, "EnthusiastTooltips", g_enthusiast_tooltips);
       tooltip("Shows technical descriptions of how each option works instead of these short ones.",
          "Technical descriptions of how each option works. Off shows short, plain ones.");
+      end_rows();
 
    }
 
