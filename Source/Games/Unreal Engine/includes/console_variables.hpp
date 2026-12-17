@@ -14,6 +14,7 @@
 // LUT size: r.LUT.Size controls allocation from UE 4.8. Through 5.1 it references GLUTSize and the shaders need matching size patches.
 // LUT redraw: "r.LUT.UpdateEveryFrame" (UE 5.3+) makes Unreal regenerate the combined LUT every frame.
 // UE4 resolution scale: set "r.ScreenPercentage" and "r.SecondaryScreenPercentage.GameViewport" to 100 where their globals are available.
+// Only override the primary scale when AA is disabled.
 
 #include <algorithm>
 #include <atomic>
@@ -58,6 +59,7 @@ namespace UE::ConsoleVariables
       Variable quality_ue4 = {L"r.PostProcessAAQuality"};
       Variable lut_size = {L"r.LUT.Size"};
       Variable lut_update_every_frame = {L"r.LUT.UpdateEveryFrame"};
+      float original_primary_scale[2] = {};
       Variable primary_screen_percentage = {L"r.ScreenPercentage"};
       Variable secondary_screen_percentage = {L"r.SecondaryScreenPercentage.GameViewport"};
    };
@@ -337,24 +339,41 @@ namespace UE::ConsoleVariables
    }
 
    // Call it once per frame from present, with the aspect ratio of the game's output.
-   inline void Update(double aspect_ratio, uint16_t engine_version)
+   inline void Update(uint16_t engine_version, double aspect_ratio, bool has_aa)
    {
       const bool enabled = state.enabled.load(std::memory_order_relaxed);
       const bool scale_shadows = state.scale_shadows.load(std::memory_order_relaxed);
       const bool redraw_lut = engine_version >= 503;
       // UE 4.0-4.2 only register r.ScreenPercentage through the console manager.
-      const bool force_primary_scale = engine_version >= 403 && engine_version < 500;
+      const bool supports_primary_scale = engine_version >= 403 && engine_version < 500;
       const bool force_secondary_scale = engine_version >= 419 && engine_version < 500;
-      if (enabled || scale_shadows || redraw_lut || force_primary_scale) Search(engine_version);
+      if (enabled || scale_shadows || redraw_lut || supports_primary_scale) Search(engine_version);
       if (!state.searched) return;
 
       if (redraw_lut)
          Override(state.lut_update_every_frame, true, 0, 0, 1);
 
-      if (force_primary_scale)
+      if (supports_primary_scale)
       {
-         if (float* values = GetValues(state.primary_screen_percentage, 1000.f))
-            values[0] = values[1] = 100.f;
+         const int32_t* method = GetValues(state.method_ue4);
+         const int32_t* quality = GetValues(state.quality_ue4);
+         const bool aa_off = (method && method[0] == 0 && method[1] == 0) || (quality && quality[0] == 0 && quality[1] == 0);
+         const bool force = aa_off && !enabled && !has_aa;
+         auto& primary = state.primary_screen_percentage;
+         if (float* values = GetValues(primary, 1000.f); values && (force || primary.overridden))
+         {
+            for (int i = 0; i < 2; ++i)
+            {
+               if (force)
+               {
+                  if (!primary.overridden || values[i] != 100.f) state.original_primary_scale[i] = values[i];
+                  values[i] = 100.f;
+               }
+               else if (values[i] == 100.f)
+                  values[i] = state.original_primary_scale[i];
+            }
+            primary.overridden = force;
+         }
       }
       if (force_secondary_scale)
       {

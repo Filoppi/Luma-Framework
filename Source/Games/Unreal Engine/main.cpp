@@ -300,6 +300,7 @@ struct GameDeviceDataUnrealEngine final : public GameDeviceData
    std::unique_ptr<SR::SuperResolutionImpl::DrawData> sr_draw_data;
    std::atomic<bool> found_per_view_globals = false;
    std::atomic<bool> camera_cut = false;
+   std::atomic<bool> drew_taa = false;
    // What SR drew this frame, re-used by other TAA passes of the same view (same source color)
    com_ptr<ID3D11Resource> sr_drawn_source;
    com_ptr<ID3D11Texture2D> sr_drawn_output; // The TAA output or "sr_output_color"
@@ -1897,6 +1898,7 @@ public:
             if (target_view) target_view->GetResource(&target_resource);
          }
 
+#if DEVELOPMENT || !ENABLE_SR
          if (target_resource)
          {
             uint4 rt_size;
@@ -1915,7 +1917,10 @@ public:
             const bool rt_sizes_match = (taa_rt_size.x >= rt_size.x && taa_rt_size.x <= Align4(rt_size.x)) && (taa_rt_size.y >= rt_size.y && taa_rt_size.y <= Align4(rt_size.y));
             if (game_device_data.sr_drawn_output && !rt_sizes_match)
             {
-               return DrawOrDispatchOverrideType::None;
+               // Pooled textures can be larger than the view. Continue looking for the LUT below.
+               static std::atomic<bool> logged_size_mismatch = false;
+               if (!logged_size_mismatch.exchange(true))
+                  reshade::log::message(reshade::log::level::info, std::format("UE: Tonemapper target {}x{}, SR output {}x{}.", rt_size.x, rt_size.y, taa_rt_size.x, taa_rt_size.y).c_str());
             }
 #else
             // Tonemapper writes to textures matching the backbuffer size, unless UE has secondary scaling active, in that case the resolution will be lower.
@@ -1930,6 +1935,7 @@ public:
             }
 #endif
          }
+#endif
 
          game_device_data.drew_tonemapper = true;
 
@@ -2239,6 +2245,9 @@ public:
             reshade::log::message(reshade::log::level::info, std::format("UE4: Detected UE4 TAA. Hash: 0x{:08X}", shader_hash).c_str());
          }
       }
+
+      if (is_taa)
+         game_device_data.drew_taa = true;
 
       // if we already drew SR this frame, copy dlss output to shader output (some games run different quality settings in the same frame?)
       if (is_taa && device_data.has_drawn_sr)
@@ -2698,7 +2707,13 @@ public:
       UE::GameSpeedHook::Update();
 
       // This is only safe during present as it changes cvars
-      UE::ConsoleVariables::Update(device_data.output_resolution.y > 0 ? double(device_data.output_resolution.x) / double(device_data.output_resolution.y) : 0.0, engine_version.value);
+#if ENABLE_SR
+      const bool has_aa = game_device_data.drew_taa.exchange(false) || (device_data.sr_type != SR::Type::None && !device_data.sr_suppressed);
+#else
+      // TAA isn't tracked without SR, rely on the AA cvars only
+      const bool has_aa = false;
+#endif
+      UE::ConsoleVariables::Update(engine_version.value, device_data.output_resolution.y > 0 ? double(device_data.output_resolution.x) / double(device_data.output_resolution.y) : 0.0, has_aa);
 
       // Re-fresh the LUT size every frame, just in case, and also disable it in case luma was currently off, which can happen during development.
       uint32_t target_combined_lut_size = upgraded_combined_lut_size;
