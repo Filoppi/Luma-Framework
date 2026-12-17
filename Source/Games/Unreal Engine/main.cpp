@@ -3387,6 +3387,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             reshade::api::format::r8g8b8a8_typeless,
             reshade::api::format::r8g8b8x8_unorm,
             reshade::api::format::b8g8r8a8_unorm,
+            // Note: this format can mess up any bink videos, especially in older versions of UE, where they were written to in a UNORM shader, and then read as a UNORM_SRGB shader in the UI.
             reshade::api::format::b8g8r8a8_typeless,
             reshade::api::format::b8g8r8x8_unorm,
             reshade::api::format::b8g8r8x8_typeless,

@@ -25,11 +25,11 @@ void main(
 {
   float4 r0,r1;
   r0.x = t1.Sample(s1_s, v0.zw).x;
-  r0.xyzw = cb0[6].xyzw * r0.xxxx;
+  r0.xyzw = cb0[6].xyzw * r0.x;
   r1.x = t0.Sample(s0_s, v0.xy).x;
-  r0.xyzw = r1.xxxx * cb0[9].xyzw + r0.xyzw;
+  r0.xyzw = r1.x * cb0[9].xyzw + r0.xyzw;
   r1.x = t2.Sample(s2_s, v0.zw).x;
-  r0.xyzw = r1.xxxx * cb0[7].xyzw + r0.xyzw;
+  r0.xyzw = r1.x * cb0[7].xyzw + r0.xyzw;
   r0.xyzw = cb0[8].xyzw + r0.xyzw;
   r0.xyzw = cb0[5].xyzw * r0.xyzw;
 
