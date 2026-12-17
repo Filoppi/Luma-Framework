@@ -26,6 +26,8 @@
 #include "object_identity.h"
 #include "motion_history.h"
 #include "motion_vectors.h"
+#include "motion_fill.h"
+#include "mv_warp_test.h"
 
 struct SS2GameDeviceData final : public GameDeviceData
 {
@@ -33,6 +35,13 @@ struct SS2GameDeviceData final : public GameDeviceData
    SS2MotionHistory::DeviceState motion_history;
    // The motion vector target and the per renderer b10 (see "motion_vectors.h")
    SS2MotionVectors::State motion_vectors;
+   // The camera motion fill of the pixels no model wrote (see "motion_fill.h")
+   SS2MotionFill::State motion_fill;
+#if DEVELOPMENT
+   // The motion vector acceptance test (see "mv_warp_test.h")
+   SS2MVWarpTest::State mv_warp_test;
+   uint64_t mv_warp_test_frame = UINT64_MAX; // The frame it last ran in
+#endif
 
    // Guards the lazily created textures and "lightmap_clipped_distances" (never held across draws)
    std::mutex resources_mutex;
@@ -823,6 +832,10 @@ public:
       default_luma_global_game_settings.AmbientOcclusionActive = cb_luma_global_settings.GameSettings.AmbientOcclusionActive = 0.f; // Set per frame
 
       native_shaders_definitions.emplace("SS2 Bloom Source CS"_h, ShaderDefinition{"Luma_SS2_BloomSource", reshade::api::pipeline_subobject_type::compute_shader});
+      native_shaders_definitions.emplace("SS2 MV Fill CS"_h, ShaderDefinition{"Luma_SS2_MVFill", reshade::api::pipeline_subobject_type::compute_shader});
+#if DEVELOPMENT
+      native_shaders_definitions.emplace("SS2 MV Warp Test CS"_h, ShaderDefinition{"Luma_SS2_MVWarpTest", reshade::api::pipeline_subobject_type::compute_shader});
+#endif
       // The display composition: Luma's (included unchanged) plus the HDR10 encoding and the output dithering ("Luma_SS2_DisplayComposition.hlsl")
       // Its HDR10 variant (PQ, reading the mod's float scene) is swapped in once the swapchain is known to be HDR10 (see "RedirectSwapchainDrawForHDR10()"):
       // the shaders compile at boot, before the display (and so the swapchain format) is known.
@@ -841,10 +854,26 @@ public:
       // The camera's constant buffer shadow (see "motion_history.h"), in all builds
       SS2MotionHistory::RegisterEvents();
       SS2MotionVectors::RegisterEvents();
+      // The fill runs right before the mid frame depth clear (the world depth is destroyed by it), see "motion_fill.h"
+      SS2MotionVectors::g_before_pass_one_clear = [](reshade::api::command_list* cmd_list, reshade::api::resource_view dsv)
+      {
+         reshade::api::device* device = cmd_list->get_device();
+         DeviceData& device_data = *device->get_private_data<DeviceData>();
+         auto& game_device_data = GetGameDeviceData(device_data);
+         const auto fill_cs = device_data.native_compute_shaders.find("SS2 MV Fill CS"_h);
+         if (fill_cs == device_data.native_compute_shaders.end())
+            return;
+         SS2MotionFill::Run(reinterpret_cast<ID3D11Device*>(device->get_native()), reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native()), game_device_data.motion_history, game_device_data.motion_vectors, game_device_data.motion_fill, fill_cs->second.get(), reinterpret_cast<ID3D11DepthStencilView*>(dsv.handle), device_data.uav_max_count, true);
+      };
 #if DEVELOPMENT
-      Mcp::RegisterToggles({{"MV Draws", &SS2MotionVectors::g_enable}});
+      Mcp::RegisterToggles({{"MV Draws", &SS2MotionVectors::g_enable}, {"MV Fill", &SS2MotionFill::g_enable}});
+      Mcp::RegisterCounters({{"mv.fill_runs", &SS2MotionFill::g_runs_last_frame}, {"mv.fill_at_clear", &SS2MotionFill::g_at_clear_last_frame}, {"mv.fill_at_prefilter", &SS2MotionFill::g_at_prefilter_last_frame}});
       Mcp::RegisterCounters({{"mv.drawn", &SS2MotionVectors::g_drawn_last_frame}, {"mv.no_object_history", &SS2MotionVectors::g_no_object_history_last_frame}, {"mv.refused_target", &SS2MotionVectors::g_refused_target_last_frame}, {"mv.refused_depth", &SS2MotionVectors::g_refused_depth_last_frame}, {"mv.drawn_blended", &SS2MotionVectors::g_drawn_blended_last_frame}, {"mv.blend_clones", &SS2MotionVectors::g_blend_clones}, {"mv.passes", &SS2MotionVectors::g_passes_last_frame}, {"mv.pass1_drawn", &SS2MotionVectors::g_pass1_drawn_last_frame}, {"mv.refused_not_custom", &SS2MotionVectors::g_refused_not_custom_last_frame}});
       Mcp::RegisterTextures({{"ss2.mv", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).motion_vectors.texture.get(); }}});
+      Mcp::RegisterToggles({{"MV Warp Test", &SS2MVWarpTest::g_enable}});
+      Mcp::RegisterCounters({{"mv.warp_runs", &SS2MVWarpTest::g_runs}});
+      Mcp::RegisterTextures({{"ss2.mv_object_motion", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).motion_fill.object_motion.get(); }}});
+      Mcp::RegisterTextures({{"ss2.mv_warp", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).mv_warp_test.output.get(); }}});
 #endif
 #if DEVELOPMENT
       Mcp::RegisterCounters({{"mv.prev_valid_md", &SS2MotionHistory::g_prev_valid_last_frame[0]}, {"mv.prev_valid_mm", &SS2MotionHistory::g_prev_valid_last_frame[1]}, {"mv.remap_valid_md", &SS2MotionHistory::g_remap_valid_last_frame[0]}, {"mv.remap_valid_mm", &SS2MotionHistory::g_remap_valid_last_frame[1]}, {"mv.resized", &SS2MotionHistory::g_resized_last_frame}, {"mv.buffer_mismatch", &SS2MotionHistory::g_buffer_mismatch_last_frame}, {"mv.camera_valid", &SS2MotionHistory::g_camera_valid_last_frame}, {"mv.camera_moved", &SS2MotionHistory::g_camera_moved_last_frame}, {"mv.cb_shadows", &SS2MotionHistory::g_cb_shadows_last_frame}});
@@ -885,6 +914,7 @@ public:
       {
          GetGameDeviceData(device_data).motion_history.Release();
          GetGameDeviceData(device_data).motion_vectors.Release();
+         GetGameDeviceData(device_data).motion_fill.Release();
       }
       Game::OnDestroyDeviceData(device_data);
    }
@@ -1201,6 +1231,33 @@ public:
       // The blurs ("PostProcess_DarkGaussian") are only skipped between a skipped prefilter and the final composite, in case they're used elsewhere.
       static const uint32_t bloom_prefilter_hashes[] = {Shader::Hash_StrToNum("4BE50809"), Shader::Hash_StrToNum("24B72854")};
       static const uint32_t bloom_blur_hash = Shader::Hash_StrToNum("E9016EBC");
+      // Motion vector fill, if the mid frame depth clear didn't already run it this frame (before the acceptance test, which reads the vectors)
+      if (SS2MotionFill::g_enable && !SS2MotionFill::g_ran_this_frame.load() && original_shader_hashes.Contains(bloom_prefilter_hashes[0], reshade::api::shader_stage::pixel))
+      {
+         const auto fill_cs = device_data.native_compute_shaders.find("SS2 MV Fill CS"_h);
+         ComPtr<ID3D11DepthStencilView> fill_dsv;
+         {
+            const std::lock_guard lock(game_device_data.motion_vectors.mutex);
+            fill_dsv = game_device_data.motion_vectors.scene_dsv;
+         }
+         if (fill_cs != device_data.native_compute_shaders.end() && fill_dsv)
+            SS2MotionFill::Run(native_device, native_device_context, game_device_data.motion_history, game_device_data.motion_vectors, game_device_data.motion_fill, fill_cs->second.get(), fill_dsv.get(), device_data.uav_max_count, false);
+      }
+#if DEVELOPMENT
+      // Motion vector acceptance test, once per frame before the bloom prefilter (also when Luma Bloom then skips it)
+      if (SS2MVWarpTest::g_enable && game_device_data.scene_render_target && game_device_data.frame != game_device_data.mv_warp_test_frame && original_shader_hashes.Contains(bloom_prefilter_hashes[0], reshade::api::shader_stage::pixel))
+      {
+         game_device_data.mv_warp_test_frame = game_device_data.frame;
+         const auto warp_cs = device_data.native_compute_shaders.find("SS2 MV Warp Test CS"_h);
+         ComPtr<ID3D11ShaderResourceView> mv_srv;
+         {
+            const std::lock_guard lock(game_device_data.motion_vectors.mutex);
+            mv_srv = game_device_data.motion_vectors.srv;
+         }
+         if (warp_cs != device_data.native_compute_shaders.end())
+            SS2MVWarpTest::Run(native_device, native_device_context, game_device_data.mv_warp_test, game_device_data.scene_render_target, mv_srv.get(), game_device_data.motion_fill.object_motion_srv.get(), warp_cs->second.get(), device_data.sampler_state_linear.get());
+      }
+#endif
       if (is_final_composite)
          game_device_data.skipping_game_bloom = false;
       else if (luma_tonemap && cb_luma_global_settings.GameSettings.LumaBloom > 0.f)
@@ -1288,6 +1345,7 @@ public:
       auto& game_device_data = GetGameDeviceData(device_data);
       SS2MotionHistory::OnPresent(native_device, game_device_data.motion_history);
       SS2MotionVectors::OnPresent(game_device_data.motion_vectors);
+      SS2MotionFill::OnPresent();
 
       device_data.has_drawn_main_post_processing = false;
       game_device_data.has_drawn_luma_bloom = false;

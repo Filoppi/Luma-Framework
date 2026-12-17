@@ -48,11 +48,16 @@ namespace SS2MotionVectors
    inline std::atomic<uint32_t> g_pass = 0;
 
    // The "clear_depth_stencil_view" event: a depth clear of the scene's depth buffer after the frame's first world draw starts the next pass
-   inline bool OnClearDepthStencilView(reshade::api::command_list* /*cmd_list*/, reshade::api::resource_view dsv, const float* depth, const uint8_t* /*stencil*/, uint32_t /*rect_count*/, const reshade::api::rect* /*rects*/)
+   // Set by the game mod: called right before the clear that starts pass 1 (the world depth still intact), for the motion vector fill (see "motion_fill.h")
+   inline void (*g_before_pass_one_clear)(reshade::api::command_list* cmd_list, reshade::api::resource_view dsv) = nullptr;
+
+   inline bool OnClearDepthStencilView(reshade::api::command_list* cmd_list, reshade::api::resource_view dsv, const float* depth, const uint8_t* /*stencil*/, uint32_t /*rect_count*/, const reshade::api::rect* /*rects*/)
    {
       if (depth && dsv.handle != 0 && g_world_seen.load() && dsv.handle == g_scene_dsv.load())
       {
          uint32_t pass = g_pass.load();
+         if (pass == 0 && g_before_pass_one_clear)
+            g_before_pass_one_clear(cmd_list, dsv);
          while (pass < uint32_t(kMaxPasses - 1) && !g_pass.compare_exchange_weak(pass, pass + 1)) {}
       }
       return false; // Never cancels the clear
@@ -86,6 +91,7 @@ namespace SS2MotionVectors
       ComPtr<ID3D11UnorderedAccessView> uav; // Null without typed load support (the fill needs it)
       UINT width = 0, height = 0;
       bool cleared = false; // The sentinel clear of this frame happened
+      ComPtr<ID3D11DepthStencilView> scene_dsv; // The depth view bound at the frame's first world draw (for the fill's fallback)
       ComPtr<ID3D11Buffer> constants_buffer[2][kMaxPasses];
       bool constants_updated[2][kMaxPasses] = {}; // Uploaded this frame
 
@@ -97,6 +103,7 @@ namespace SS2MotionVectors
          srv.reset();
          rtv.reset();
          texture.reset();
+         scene_dsv.reset();
          for (int r = 0; r < 2; r++)
          {
             for (int p = 0; p < kMaxPasses; p++)
@@ -248,6 +255,7 @@ namespace SS2MotionVectors
       {
          const std::lock_guard lock(state.mutex);
          mv_rtv = state.rtv;
+         state.scene_dsv = scene_dsv;
          state.cleared = true;
       }
       g_pass = 0;
@@ -455,6 +463,7 @@ namespace SS2MotionVectors
       g_refused_not_custom_last_frame = std::exchange(g_refused_not_custom_frame, 0);
       const std::lock_guard lock(state.mutex);
       state.cleared = false;
+      state.scene_dsv.reset();
       for (auto& updated : state.constants_updated)
          std::fill(std::begin(updated), std::end(updated), false);
    }
