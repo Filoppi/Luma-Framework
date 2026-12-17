@@ -24,6 +24,7 @@
 #include "..\..\Core\core.hpp"
 #include <mutex>
 #include "object_identity.h"
+#include "jitter.h"
 #include "motion_history.h"
 #include "sprite_history.h"
 #include "motion_vectors.h"
@@ -890,7 +891,8 @@ public:
       Mcp::RegisterCounters({{"mv.fill_runs", &SS2MotionFill::g_runs_last_frame}, {"mv.fill_at_clear", &SS2MotionFill::g_at_clear_last_frame}, {"mv.fill_at_prefilter", &SS2MotionFill::g_at_prefilter_last_frame}});
       Mcp::RegisterCounters({{"mv.drawn", &SS2MotionVectors::g_drawn_last_frame}, {"mv.no_object_history", &SS2MotionVectors::g_no_object_history_last_frame}, {"mv.refused_target", &SS2MotionVectors::g_refused_target_last_frame}, {"mv.refused_depth", &SS2MotionVectors::g_refused_depth_last_frame}, {"mv.drawn_blended", &SS2MotionVectors::g_drawn_blended_last_frame}, {"mv.blend_clones", &SS2MotionVectors::g_blend_clones}, {"mv.passes", &SS2MotionVectors::g_passes_last_frame}, {"mv.pass1_drawn", &SS2MotionVectors::g_pass1_drawn_last_frame}, {"mv.refused_not_custom", &SS2MotionVectors::g_refused_not_custom_last_frame}});
       Mcp::RegisterTextures({{"ss2.mv", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).motion_vectors.texture.get(); }}});
-      Mcp::RegisterToggles({{"MV Warp Test", &SS2MVWarpTest::g_enable}});
+      Mcp::RegisterToggles({{"MV Warp Test", &SS2MVWarpTest::g_enable}, {"MV Jitter", &SS2Jitter::g_toggle}});
+      Mcp::RegisterCounters({{"jitter.patched_writes", &SS2Jitter::g_patched_writes_last_frame}, {"jitter.skipped_ortho", &SS2Jitter::g_skipped_ortho_last_frame}, {"jitter.index", &SS2Jitter::g_index_last_frame}});
       Mcp::RegisterToggles({{"Sprite MV", &SS2SpriteMotionVectors::g_enable}, {"Sprite MV Force", &SS2SpriteMotionVectors::g_force}, {"Sprite MV Strict Coverage", &SS2SpriteMotionVectors::g_strict_coverage}});
       Mcp::RegisterCounters({{"mv.sprite_eligible", &SS2SpriteMotionVectors::g_eligible_last_frame}, {"mv.sprite_drawn", &SS2SpriteMotionVectors::g_drawn_last_frame}, {"mv.sprite_no_history", &SS2SpriteMotionVectors::g_no_history_last_frame}, {"mv.sprite_refused_depth", &SS2SpriteMotionVectors::g_refused_depth_last_frame}});
       Mcp::RegisterCounters({{"mv.warp_runs", &SS2MVWarpTest::g_runs}});
@@ -1388,6 +1390,7 @@ public:
       SS2MotionVectors::OnPresent(game_device_data.motion_vectors);
       SS2SpriteMotionVectors::OnPresent(game_device_data.sprite_motion_vectors);
       SS2MotionFill::OnPresent();
+      SS2Jitter::OnPresent(float(device_data.output_resolution.x), float(device_data.output_resolution.y));
       SS2SceneDepth::OnPresent();
 
       // Release visible summary of the motion vector system (all builds), once every 600 frames, last finished frame's values
@@ -1396,13 +1399,13 @@ public:
          if (++summary_frame % 600 == 0)
          {
             const std::string summary = std::format(
-               "[SS2 MV] identity hook {}, objects matched {} no history {}, model MV draws {} (blended {}, no object history {}) refused {} (target {}, depth {}, not custom {}), fill runs {} (at clear {}, at prefilter {}), camera valid {}, sprite hooks {}/7, sprite draws {}/{} eligible (no history {}), scene depth composites {}",
+               "[SS2 MV] identity hook {}, objects matched {} no history {}, model MV draws {} (blended {}, no object history {}) refused {} (target {}, depth {}, not custom {}), fill runs {} (at clear {}, at prefilter {}), camera valid {}, jitter {} (phases {}, patched writes {}), sprite hooks {}/7, sprite draws {}/{} eligible (no history {}), scene depth composites {}",
                SS2ObjectIdentity::g_hook_installed, SS2ObjectIdentity::g_matched_last_frame, SS2ObjectIdentity::g_no_history_last_frame,
                SS2MotionVectors::g_drawn_last_frame, SS2MotionVectors::g_drawn_blended_last_frame, SS2MotionVectors::g_no_object_history_last_frame,
                SS2MotionVectors::g_refused_target_last_frame + SS2MotionVectors::g_refused_depth_last_frame + SS2MotionVectors::g_refused_not_custom_last_frame,
                SS2MotionVectors::g_refused_target_last_frame, SS2MotionVectors::g_refused_depth_last_frame, SS2MotionVectors::g_refused_not_custom_last_frame,
                SS2MotionFill::g_runs_last_frame, SS2MotionFill::g_at_clear_last_frame, SS2MotionFill::g_at_prefilter_last_frame,
-               SS2MotionHistory::g_camera_valid_last_frame, SS2SpriteHistory::g_hooks_installed,
+               SS2MotionHistory::g_camera_valid_last_frame, SS2Jitter::IsActive(), SS2Jitter::GetJitterPhases(), SS2Jitter::g_patched_writes_last_frame, SS2SpriteHistory::g_hooks_installed,
                SS2SpriteMotionVectors::g_drawn_last_frame, SS2SpriteMotionVectors::g_eligible_last_frame, SS2SpriteMotionVectors::g_no_history_last_frame,
                SS2SceneDepth::g_composited_last_frame);
             reshade::log::message(reshade::log::level::info, summary.c_str());

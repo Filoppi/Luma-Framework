@@ -19,6 +19,8 @@
 #include <utility>
 #include <vector>
 
+#include "jitter.h"
+
 namespace SS2MotionHistory
 {
    constexpr uint32_t kModelVertexShaders[2][2] = {{0x6FEB3DA7, 0}, {0x7C33A70C, 0x7FCE6D95}}; // MD, MM (0 = unused)
@@ -77,6 +79,24 @@ namespace SS2MotionHistory
          D3D11_BUFFER_DESC desc = {};
          static_cast<ID3D11Buffer*>(resource)->GetDesc(&desc);
          return (desc.BindFlags & D3D11_BIND_CONSTANT_BUFFER) != 0 && desc.ByteWidth == kRenderViewByteWidth;
+      }
+
+      constexpr size_t kProjectionBytes = 4 * 16; // Rows 0-3
+
+      // Writes the jittered rows 0-3 of the camera in "bytes" (the whole 976 bytes, unjittered) to "destination" (the first 64 bytes of the GPU copy)
+      inline bool JitterProjection(uint8_t* destination, const std::vector<uint8_t>& bytes)
+      {
+         if (!SS2Jitter::IsActive() || bytes.size() != kRenderViewByteWidth)
+            return false;
+         float rows[16];
+         std::memcpy(rows, bytes.data(), sizeof(rows));
+         float width, height;
+         std::memcpy(&width, bytes.data() + 52 * 16 + 12, sizeof(float)); // Row 52.w
+         std::memcpy(&height, bytes.data() + 53 * 16, sizeof(float));      // Row 53.x
+         if (!SS2Jitter::PatchProjectionRows(rows, width, height))
+            return false;
+         std::memcpy(destination, rows, sizeof(rows));
+         return true;
       }
 
       inline bool SrvDescEqual(const D3D11_SHADER_RESOURCE_VIEW_DESC& a, const D3D11_SHADER_RESOURCE_VIEW_DESC& b)
@@ -157,18 +177,24 @@ namespace SS2MotionHistory
       if (it == Detail::g_shadows.end() || !it->second.mapped)
          return;
       Detail::Shadow& shadow = it->second;
-      std::memcpy(std::exchange(shadow.mapped, nullptr), shadow.staging.data(), shadow.mapped_length);
+      uint8_t* const mapped = static_cast<uint8_t*>(std::exchange(shadow.mapped, nullptr));
+      std::memcpy(mapped, shadow.staging.data(), shadow.mapped_length);
       std::memcpy(shadow.bytes.data() + shadow.mapped_offset, shadow.staging.data(), shadow.mapped_length);
+      // The GPU copy of the projection rows gets the jitter (when the write covers them), the shadow keeps the game's values
+      if (shadow.mapped_offset == 0 && shadow.mapped_length >= Detail::kProjectionBytes)
+         Detail::JitterProjection(mapped, shadow.bytes);
       if (shadow.mapped_offset == 0 && shadow.mapped_length == shadow.bytes.size())
          shadow.valid = true; // A whole rewrite: the shadow is the game's view of the buffer
    }
 
+   inline thread_local bool t_reissuing_update = false; // The reissued update raises the event again
+
    // The "update_buffer_region" event (before an UpdateSubresource runs): the shadow takes the written range. Never cancels the update.
    inline bool OnUpdateBufferRegion(reshade::api::device* /*device*/, const void* data, reshade::api::resource resource, uint64_t offset, uint64_t size)
    {
-      if (!data || offset >= kRenderViewByteWidth || !Detail::IsRenderViewBuffer(resource.handle))
+      if (t_reissuing_update || !data || offset >= kRenderViewByteWidth || !Detail::IsRenderViewBuffer(resource.handle))
          return false;
-      const std::lock_guard lock(Detail::g_shadows_mutex);
+      std::unique_lock lock(Detail::g_shadows_mutex);
       Detail::Shadow& shadow = Detail::g_shadows[resource.handle];
       if (shadow.bytes.size() != kRenderViewByteWidth)
       {
@@ -180,7 +206,28 @@ namespace SS2MotionHistory
       const uint64_t copy_size = (std::min)(size, uint64_t(kRenderViewByteWidth) - offset);
       std::memcpy(shadow.bytes.data() + offset, data, size_t(copy_size));
       shadow.valid = shadow.valid || (offset == 0 && copy_size == kRenderViewByteWidth);
-      return false;
+      if (offset != 0 || copy_size != kRenderViewByteWidth || !SS2Jitter::IsActive())
+         return false;
+      // A whole buffer update: cancel it and issue the same one with the jittered projection rows (the shadow keeps the unjittered ones)
+      uint8_t patched[kRenderViewByteWidth];
+      std::memcpy(patched, shadow.bytes.data(), kRenderViewByteWidth);
+      if (!Detail::JitterProjection(patched, shadow.bytes))
+         return false;
+      ID3D11Resource* const buffer = reinterpret_cast<ID3D11Resource*>(uintptr_t(resource.handle));
+      ID3D11Device* native_device = nullptr;
+      buffer->GetDevice(&native_device);
+      if (!native_device)
+         return false;
+      ComPtr<ID3D11DeviceContext> context;
+      native_device->GetImmediateContext(context.put());
+      native_device->Release();
+      if (!context)
+         return false;
+      lock.unlock(); // Never held across a D3D call
+      t_reissuing_update = true;
+      context->UpdateSubresource(buffer, 0, nullptr, patched, 0, 0);
+      t_reissuing_update = false;
+      return true;
    }
 
    // The "destroy_resource" event: a destroyed buffer's address can come back for another buffer, so its shadow goes (a mapped one is kept: the game

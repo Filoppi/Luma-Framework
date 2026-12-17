@@ -323,6 +323,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="object_identity.h" />
+    <ClInclude Include="jitter.h" />
     <ClInclude Include="motion_history.h" />
     <ClInclude Include="sprite_history.h" />
     <ClInclude Include="motion_vectors.h" />
