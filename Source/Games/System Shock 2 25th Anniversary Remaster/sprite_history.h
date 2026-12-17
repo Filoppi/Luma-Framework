@@ -12,6 +12,13 @@
 //
 // Threading: all state is guarded by "Detail::mutex"; it is never held while calling the original game functions. The camera is read from the motion
 // history's "DeviceState" (its own mutex, taken before ours is, never inside it), whose pointer arrives with "OnFramePresented()".
+// ASSUMPTIONS (not detectable from here, verified only by the game's current build): the batcher is uploaded ONCE per frame (a second upload in a frame is
+// logged once and its snapshot replaces the first), the hooks fire on the sim / render thread of the game and the GPU side runs after the upload of the same frame.
+// "current_object" is thread_local and only meaningful for bitmaps added inside the object dispatch on the same thread.
+
+#include <Windows.h>
+#include <include/reshade.hpp>
+#include "../../Core/hooks/Hooks.h" // ENABLE_SAFETYHOOK and SafetyHook
 
 #include <algorithm>
 #include <array>
@@ -19,13 +26,18 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <format>
+#include <functional>
 #include <map>
 #include <mutex>
-#include <set>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include "motion_history.h"
+#include "pe_scan.h"
 
 namespace SS2SpriteHistory
 {
@@ -42,6 +54,8 @@ namespace SS2SpriteHistory
    inline uint32_t g_gt_mean_milli_last_frame = 0;
    inline uint32_t g_gt_max_milli_last_frame = 0;
    inline uint32_t g_hooks_installed = 0; // Expected 7: upload, object dispatch, bitmap add, group begin, type 5 list, update, launch
+   // DEVELOPMENT only (ignored in release): the per particle diagnostics and the ground truth comparison ("gt_*" counters, the "[SS2 Particle Diag]" log). Off by default: they cost a map insert per particle.
+   inline bool g_diagnostics = false;
 
 #if ENABLE_SAFETYHOOK
 
@@ -53,20 +67,44 @@ namespace SS2SpriteHistory
       constexpr double kFitTolerance = 0.05; // World units: the largest rigid fit residual of a group that is trusted
       constexpr int32_t kRenderTypeIndexed = 5; // The type whose quads are listed by the handler (depth sorted)
 
+      constexpr int64_t kMaxGroupAgeFrames = 60;   // Cross frame group records not touched for this long are purged
+      constexpr float kMaxRewindSeconds = 0.25f;   // A larger accumulated dt is not rewound (a hitch, or a gap in the group's history)
+      constexpr double kStaticTolerance = 0.002;   // World units: last frame's emitter transform still explains every quad this well, so the fit is skipped (float precision of the positions is well below it)
+
       using Vec3 = std::array<float, 3>;
       using GroupKey = std::pair<uintptr_t, int32_t>; // Group, object id
+
+      struct GroupKeyHash
+      {
+         size_t operator()(const GroupKey& key) const noexcept { return std::hash<uint64_t>()(static_cast<uint64_t>(key.first) * 0x9E3779B97F4A7C15ull ^ static_cast<uint64_t>(static_cast<uint32_t>(key.second))); }
+      };
+
+      // A bitmap sprite's history key: (object id, order within the object in the frame)
+      inline uint64_t BitmapKey(int32_t object, uint32_t order) { return (static_cast<uint64_t>(static_cast<uint32_t>(object)) << 32) | order; }
+
+      // A set of slot indices as a bitset (the slots launched since the previous Begin)
+      struct SlotSet
+      {
+         std::vector<uint64_t> words;
+         void Insert(uint32_t slot)
+         {
+            const size_t word = slot >> 6;
+            if (word >= words.size())
+               words.resize(word + 1, 0);
+            words[word] |= 1ull << (slot & 63);
+         }
+         bool Contains(uint32_t slot) const
+         {
+            const size_t word = slot >> 6;
+            return word < words.size() && (words[word] & (1ull << (slot & 63))) != 0;
+         }
+      };
 
       // The emitter's rigid transform: world = R * local + t (R row major)
       struct Rigid
       {
          double r[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
          double t[3] = {0, 0, 0};
-      };
-
-      struct Section
-      {
-         const uint8_t* begin;
-         size_t size;
       };
 
       struct BitmapRecord
@@ -88,18 +126,24 @@ namespace SS2SpriteHistory
          int32_t live = 0;
          float gravity[3] = {};
          std::vector<float> pos, vel;
-         double dt_sum = 0.0;              // Sum of the ParticleUpdate dt between the previous Begin of this group and this one
-         uint32_t updates = 0;             // Number of those updates
-         std::set<uint32_t> relaunched;    // The slots launched between the previous Begin and this one
-         int32_t prev_live = 0;            // The live count at the previous Begin (slots from it on are new particles), 0 if never seen
+         double dt_sum = 0.0;              // Sum of the ParticleUpdate dt between the previous Begin of this group and this one (0 if the previous Begin was not last frame)
+         SlotSet relaunched;               // The slots launched between the previous Begin and this one
+         int32_t prev_live = 0;            // The live count at the previous Begin (slots from it on are new particles), 0 if never seen or not seen last frame
       };
 
       // What ParticleUpdate / LaunchParticle did to a group since its last Begin (consumed there)
       struct Accum
       {
          double dt_sum = 0.0;
-         uint32_t updates = 0;
-         std::set<uint32_t> relaunched;
+         SlotSet relaunched;
+         int64_t last_touched = 0; // Frame of the last update or launch (purged when old)
+      };
+
+      // The live count of a group at its last Begin, and the frame of that Begin
+      struct BeginInfo
+      {
+         int32_t live = 0;
+         int64_t frame = -1000000;
       };
 
       // The camera basis of a pass: rows 4-6 .xyz of the "RenderView"
@@ -129,26 +173,54 @@ namespace SS2SpriteHistory
       inline std::atomic<SS2MotionHistory::DeviceState*> camera_source = nullptr;
       inline thread_local int32_t current_object = -1; // The object the engine is dispatching on this thread
       inline uint32_t frame = 0;
+      // Demand driven: the history is only built while the GPU side asked for it within the last "kWantedGraceFrames" frames (set by "NoteWanted()", which the sprite MV draw calls before "GetPrevPositions()").
+      // Lock free: the hooks (game threads) and the render thread both read it.
+      inline constexpr int64_t kWantedGraceFrames = 120;
+      inline std::atomic<int64_t> frame_atomic = 0;                  // Mirror of "frame" for the lock free check
+      inline std::atomic<int64_t> last_wanted_frame = -1000000;      // Never wanted
+      inline std::atomic<bool> upload_skipped_inactive = false;      // This frame's upload was skipped (not wanted yet): the history built so far is incomplete
+      inline bool IsActive() { return frame_atomic.load(std::memory_order_relaxed) - last_wanted_frame.load(std::memory_order_relaxed) <= kWantedGraceFrames; }
 
       // This frame's records, reset at present
       inline std::vector<BitmapRecord> bitmaps;
-      inline std::map<int32_t, uint32_t> bitmap_orders;
+      inline std::unordered_map<int32_t, uint32_t> bitmap_orders;
       inline std::vector<GroupRecord> groups;
       inline std::unordered_map<uintptr_t, std::vector<int32_t>> group_lists; // Type 5: the slot of each quad
-      // Across frames: simulation since the group's last Begin, and the live count at that Begin
+      // Emptied vectors of the previous frames' group records and lists, kept with their capacity so the hooks don't allocate per group per frame (all under "mutex")
+      constexpr size_t kMaxPooledVectors = 256;
+      inline std::vector<std::vector<float>> float_pool;
+      inline std::vector<std::vector<int32_t>> slot_pool;
+      template <typename T>
+      inline std::vector<T> TakePooled(std::vector<std::vector<T>>& pool)
+      {
+         if (pool.empty())
+            return {};
+         std::vector<T> out = std::move(pool.back());
+         pool.pop_back();
+         out.clear();
+         return out;
+      }
+      template <typename T>
+      inline void ReturnPooled(std::vector<std::vector<T>>& pool, std::vector<T>&& v)
+      {
+         if (v.capacity() != 0 && pool.size() < kMaxPooledVectors)
+            pool.push_back(std::move(v));
+      }
+      // Across frames: simulation since the group's last Begin, and the live count (and frame) of that Begin
       inline std::unordered_map<uintptr_t, Accum> accums;
-      inline std::unordered_map<uintptr_t, int32_t> begin_live;
+      inline std::unordered_map<uintptr_t, BeginInfo> begin_info;
       // History across frames
-      inline std::map<std::pair<int32_t, uint32_t>, Vec3> centres_current, centres_previous; // Bitmap centres by (object id, order)
-      inline std::map<GroupKey, Rigid> rigids_current, rigids_previous;                      // Particle emitter transforms by (group, object id)
+      inline std::unordered_map<uint64_t, Vec3> centres_current, centres_previous;                       // Bitmap centres by "BitmapKey(object id, order)"
+      inline std::unordered_map<GroupKey, Rigid, GroupKeyHash> rigids_current, rigids_previous;           // Particle emitter transforms by (group, object id)
       // The output
       inline std::vector<float> prev_xyz;
       inline uint32_t prev_count = 0;
       inline uint32_t snapshot_frame = 0xFFFFFFFF; // The frame "prev_xyz" belongs to
       inline bool snapshot_done = false;
+      inline uint32_t uploads_this_frame = 0;
       inline Counters counters;
       // Scratch, kept to avoid allocating every frame
-      inline std::vector<uint8_t> vertex_copy;
+      inline std::vector<float> current_xyz;
 #if DEVELOPMENT
       // Ground truth: last frame's world quad centre of every (group, slot) and the live count of every group
       inline std::map<std::pair<uintptr_t, uint32_t>, Vec3> gt_current, gt_previous;
@@ -159,18 +231,8 @@ namespace SS2SpriteHistory
       inline safetyhook::InlineHook dispatch_hook, bitmap_hook, begin_hook;
 
       // The reads below touch the game's memory, so they are in functions of their own with no C++ objects (required by __try)
-      inline bool SafeCopy(void* destination, const void* source, size_t size)
-      {
-         __try
-         {
-            memcpy(destination, source, size);
-            return true;
-         }
-         __except (EXCEPTION_EXECUTE_HANDLER)
-         {
-            return false;
-         }
-      }
+      using SS2PEScan::SafeCopy;
+      using SS2PEScan::SafeReadU32;
 
       inline bool SafeReadGroupHeader(uintptr_t group, uint32_t& start, int32_t& quads, int32_t& render_type, int32_t& motion)
       {
@@ -206,11 +268,6 @@ namespace SS2SpriteHistory
          }
       }
 
-      inline bool SafeReadU32(uintptr_t address, uint32_t& out)
-      {
-         return SafeCopy(&out, reinterpret_cast<const void*>(address), sizeof(out));
-      }
-
       inline void Log(reshade::log::level level, const std::string& text)
       {
          reshade::log::message(level, ("[SS2 Sprite History] " + text).c_str());
@@ -234,9 +291,11 @@ namespace SS2SpriteHistory
             return;
          SS2MotionHistory::Camera camera_current, camera_previous;
          {
+            // The per frame cameras (read at the first world draw and its value of last frame) come first: they are refreshed every frame, whereas a pass camera is only
+            // recorded by a pass that drew an eligible model or sprite (it can be several frames old, MV-3). The pass cameras are the fallback.
             const std::lock_guard lock(state->mutex);
-            camera_current = state->pass_current[0].valid ? state->pass_current[0] : state->current_camera;
-            camera_previous = state->pass_previous[0].valid ? state->pass_previous[0] : state->previous_camera;
+            camera_current = state->current_camera.valid ? state->current_camera : state->pass_current[0];
+            camera_previous = state->previous_camera.valid ? state->previous_camera : state->pass_previous[0];
          }
          current = BasisOf(camera_current);
          previous = BasisOf(camera_previous);
@@ -286,7 +345,8 @@ namespace SS2SpriteHistory
       };
 
       inline std::vector<uint8_t> outlier_flags;
-      inline std::vector<Quad> inlier_quads;
+      inline std::vector<uint32_t> inlier_indices;
+      inline std::vector<Quad> quad_scratch;
 
       inline Vec3 ApplyRigid(const Rigid& m, const Vec3& v)
       {
@@ -346,21 +406,44 @@ namespace SS2SpriteHistory
             w[i] = a[i * N + i];
       }
 
-      // Least squares rigid fit local -> centre over the quads (Horn's quaternion method: always a proper rotation, det = +1).
+      // The middle eigenvalue of a symmetric 3x3 matrix (row major), closed form (the trigonometric solution): all that the collinearity test needs
+      inline double MiddleEigenvalue3(const double (&a)[9])
+      {
+         const double q = (a[0] + a[4] + a[8]) / 3.0;
+         const double off = a[1] * a[1] + a[2] * a[2] + a[5] * a[5];
+         const double p2 = (a[0] - q) * (a[0] - q) + (a[4] - q) * (a[4] - q) + (a[8] - q) * (a[8] - q) + 2.0 * off;
+         if (!(p2 > 0.0))
+            return q; // Multiple of the identity (or all zero)
+         const double p = std::sqrt(p2 / 6.0);
+         double b[9];
+         for (int i = 0; i < 9; i++)
+            b[i] = (a[i] - ((i % 4) == 0 ? q : 0.0)) / p; // (A - qI) / p
+         const double det = b[0] * (b[4] * b[8] - b[5] * b[7]) - b[1] * (b[3] * b[8] - b[5] * b[6]) + b[2] * (b[3] * b[7] - b[4] * b[6]);
+         const double phi = std::acos((std::clamp)(det * 0.5, -1.0, 1.0)) / 3.0;
+         const double largest = q + 2.0 * p * std::cos(phi);
+         const double smallest = q + 2.0 * p * std::cos(phi + 2.0 * 3.14159265358979323846 / 3.0);
+         return 3.0 * q - largest - smallest;
+      }
+
+      // Least squares rigid fit local -> centre over the quads (Horn's quaternion method: always a proper rotation, det = +1), all of them or only "indices" of them.
       // False when there are fewer than 3 quads or the centred local cloud is (nearly) collinear (middle singular value <= 1e-4).
       // "residual" is the largest distance between R * local + t and the quad centre.
-      inline bool FitRigid(const std::vector<Quad>& quads, Rigid& out, double& residual)
+      inline bool FitRigid(const std::vector<Quad>& all_quads, const std::vector<uint32_t>* indices, Rigid& out, double& residual)
       {
-         const size_t n = quads.size();
+         const size_t n = indices != nullptr ? indices->size() : all_quads.size();
          if (n < 3)
             return false;
+         const auto quad_at = [&](size_t k) -> const Quad& { return all_quads[indices != nullptr ? (*indices)[k] : k]; };
          double pc[3] = {}, cc[3] = {};
-         for (const Quad& q : quads)
+         for (size_t k = 0; k < n; k++)
+         {
+            const Quad& q = quad_at(k);
             for (int c = 0; c < 3; c++)
             {
                pc[c] += q.local[c];
                cc[c] += q.centre[c];
             }
+         }
          for (int c = 0; c < 3; c++)
          {
             pc[c] /= static_cast<double>(n);
@@ -368,8 +451,9 @@ namespace SS2SpriteHistory
          }
          double s[9] = {};    // sum (p - pc) (c - cc)^T
          double cov[9] = {};  // sum (p - pc) (p - pc)^T
-         for (const Quad& q : quads)
+         for (size_t k = 0; k < n; k++)
          {
+            const Quad& q = quad_at(k);
             double p[3], c[3];
             for (int i = 0; i < 3; i++)
             {
@@ -384,12 +468,8 @@ namespace SS2SpriteHistory
                }
          }
          {
-            double w[3], v[9];
-            double copy[9];
-            memcpy(copy, cov, sizeof(copy));
-            JacobiEigen<3>(copy, w, v);
             // The middle eigenvalue: a planar cloud (e.g. a flat launch area) still fixes the rotation, only a collinear one doesn't
-            const double middle = w[0] + w[1] + w[2] - (std::min)({w[0], w[1], w[2]}) - (std::max)({w[0], w[1], w[2]});
+            const double middle = MiddleEigenvalue3(cov);
             if (!(middle > 0.0) || std::sqrt(middle) <= 1e-4)
                return false;
          }
@@ -425,8 +505,9 @@ namespace SS2SpriteHistory
          for (int i = 0; i < 3; i++)
             m.t[i] = cc[i] - (m.r[i * 3] * pc[0] + m.r[i * 3 + 1] * pc[1] + m.r[i * 3 + 2] * pc[2]);
          double max_residual = 0.0;
-         for (const Quad& q : quads)
+         for (size_t k = 0; k < n; k++)
          {
+            const Quad& q = quad_at(k);
             double sum = 0.0;
             for (int i = 0; i < 3; i++)
             {
@@ -442,6 +523,25 @@ namespace SS2SpriteHistory
          return true;
       }
 
+      // The largest distance between "m" applied to the local position and the quad centre, over all quads
+      inline double MaxResidual(const Rigid& m, const std::vector<Quad>& quads)
+      {
+         double max_residual = 0.0;
+         for (const Quad& q : quads)
+         {
+            const Vec3 fitted = ApplyRigid(m, q.local);
+            double d2 = 0.0;
+            for (int c = 0; c < 3; c++)
+            {
+               const double d = static_cast<double>(fitted[c]) - q.centre[c];
+               d2 += d * d;
+            }
+            max_residual = (std::max)(max_residual, std::sqrt(d2));
+         }
+         return max_residual;
+      }
+
+#if DEVELOPMENT
       // The rotation angle of R in degrees
       inline double RotationDegrees(const Rigid& m)
       {
@@ -449,7 +549,6 @@ namespace SS2SpriteHistory
          return std::acos((std::clamp)((trace - 1.0) * 0.5, -1.0, 1.0)) * (180.0 / 3.14159265358979323846);
       }
 
-#if DEVELOPMENT
       struct GroupDiag
       {
          int32_t render_type, motion, launch, live;
@@ -544,13 +643,25 @@ namespace SS2SpriteHistory
       // The batcher's upload (rcx = batcher + 8): every vertex of the frame exists, the prev array is built here
       inline void OnUpload(safetyhook::Context& ctx)
       {
+         if (!IsActive())
+         {
+            upload_skipped_inactive.store(true, std::memory_order_relaxed);
+            return;
+         }
          const uintptr_t r = static_cast<uintptr_t>(ctx.rcx) - 8;
          Basis current_basis, previous_basis;
          ReadBases(current_basis, previous_basis);
+         // The re-expression of the billboard corners needs the camera of the world pass at the upload (read at the first world draw): if the upload ever precedes it, the corners stay as they are
+         static std::atomic<bool> logged_invalid_basis = false;
+         if (!current_basis.valid && !logged_invalid_basis.exchange(true))
+            Log(reshade::log::level::warning, "no current camera at the batcher upload (it ran before the first world draw?): the corners of the camera facing quads are not re-expressed");
 
          const std::lock_guard lock(mutex);
          batcher.store(r);
          counters = Counters{};
+         static bool logged_multiple_uploads = false;
+         if (++uploads_this_frame > 1 && !std::exchange(logged_multiple_uploads, true))
+            Log(reshade::log::level::warning, "the batcher was uploaded more than once in a frame: only the last snapshot is kept, the GPU copy of the first may be stale");
 
          uint32_t count = 0;
          uintptr_t array = 0;
@@ -559,16 +670,14 @@ namespace SS2SpriteHistory
             prev_count = 0;
             return;
          }
-         vertex_copy.resize(static_cast<size_t>(count) * kVertexStride);
-         if (!SafeCopy(vertex_copy.data(), reinterpret_cast<const void*>(array), vertex_copy.size()))
+         // One strided read of the positions (the first 12 bytes of each vertex) straight into the persistent array
+         current_xyz.resize(static_cast<size_t>(count) * 3);
+         if (!SS2PEScan::SafeCopyStrided(current_xyz.data(), reinterpret_cast<const void*>(array), count, sizeof(float) * 3, kVertexStride))
          {
             prev_count = 0;
             return;
          }
-         std::vector<float> current_xyz(static_cast<size_t>(count) * 3);
-         for (uint32_t i = 0; i < count; i++)
-            memcpy(&current_xyz[static_cast<size_t>(i) * 3], vertex_copy.data() + static_cast<size_t>(i) * kVertexStride, sizeof(float) * 3);
-         prev_xyz = current_xyz; // Vertices without a tracked owner stay on their current position
+         prev_xyz.assign(current_xyz.begin(), current_xyz.end()); // Vertices without a tracked owner stay on their current position
          prev_count = count;
          snapshot_frame = frame;
          snapshot_done = true;
@@ -580,8 +689,10 @@ namespace SS2SpriteHistory
             if (static_cast<uint64_t>(bitmap.start) + 4 > count)
                continue;
             counters.bitmaps++;
+            if (bitmap.object < 0)
+               continue; // Added outside the object dispatch: its order key is not stable, so no history (previous = current)
             const Vec3 centre = QuadCentre(current_xyz, bitmap.start);
-            const std::pair<int32_t, uint32_t> key{bitmap.object, bitmap.order};
+            const uint64_t key = BitmapKey(bitmap.object, bitmap.order);
             centres_current[key] = centre;
             const auto it = centres_previous.find(key);
             if (it == centres_previous.end())
@@ -591,7 +702,7 @@ namespace SS2SpriteHistory
          }
 
          // Particle groups
-         std::vector<Quad> quads;
+         std::vector<Quad>& quads = quad_scratch;
 #if DEVELOPMENT
          uint32_t diag_groups = 0;
          bool particle_diag_done = false;
@@ -605,8 +716,7 @@ namespace SS2SpriteHistory
             const std::vector<float>& positions_copy = group.pos;
             const std::vector<float>& velocities_copy = group.vel;
             // A slot without particle history: launched since the previous Begin, or past the previous live count (emitted since)
-            const auto no_history = [&](uint32_t slot) { return group.relaunched.count(slot) != 0 || static_cast<int32_t>(slot) >= group.prev_live; };
-            counters.groups++;
+            const auto no_history = [&](uint32_t slot) { return group.relaunched.Contains(slot) || static_cast<int32_t>(slot) >= group.prev_live; };
 
             const std::vector<int32_t>* list = nullptr;
             if (group.render_type == kRenderTypeIndexed)
@@ -614,15 +724,18 @@ namespace SS2SpriteHistory
                const auto it = group_lists.find(group.group);
                if (it != group_lists.end())
                   list = &it->second;
+               else
+                  continue; // The quad order is the depth sorted list: without it the slot of a quad is unknown (pairing quad j with slot j would be wrong)
             }
+            counters.groups++;
             const uint32_t quad_count = list != nullptr ? (std::min)(group.quads, static_cast<uint32_t>(list->size())) : group.quads;
             // Total dt of the updates since the previous Begin. With more than one update this is the same integrator over the sum: gravity makes it approximate
             const float dt = static_cast<float>(group.dt_sum);
             // "[P+0x50]" is the group's motion (0 = immobile emitter), not the particles': SimRange integrates every slot except in mode 2, where velocity and gravity move the host object instead
-            const bool rewind = group.motion != 2 && std::isfinite(dt) && dt > 0.f && dt < 10.f;
+            const bool rewind = group.motion != 2 && std::isfinite(dt) && dt > 0.f && dt <= kMaxRewindSeconds;
 
 #if DEVELOPMENT
-            if (live >= 10)
+            if (g_diagnostics && live >= 10)
             {
                int32_t life[10] = {};
                const bool have_life = SafeReadLife(group.group, life, 10);
@@ -697,7 +810,8 @@ namespace SS2SpriteHistory
             if (quads.empty())
                continue;
 
-            // The emitter transform of the group (the quads are in world space, the slots in the emitter's space): a rigid fit, else last frame's, else a translation
+            // The emitter transform of the group (the quads are in world space, the slots in the emitter's space): last frame's if it still explains every quad (a static emitter, no fit),
+            // else a rigid fit, else the previous rotation (or none) with a translation solved from the quads
             const GroupKey key{group.group, group.object};
             const auto previous_it = rigids_previous.find(key);
             Rigid transform;
@@ -706,8 +820,16 @@ namespace SS2SpriteHistory
             outlier_flags.assign(quads.size(), 0);
             uint32_t group_outliers = 0;
             bool trusted = false;
-            if (FitRigid(quads, transform, residual))
+            bool fit_exists = false; // A fit was possible (3 or more quads, not collinear), whether or not it was good
+            if (previous_it != rigids_previous.end() && (residual = MaxResidual(previous_it->second, quads)) <= kStaticTolerance)
             {
+               transform = previous_it->second;
+               trusted = true;
+               state = "static";
+            }
+            else if (FitRigid(quads, nullptr, transform, residual))
+            {
+               fit_exists = true;
                if (residual <= kFitTolerance)
                   trusted = true;
                else
@@ -716,22 +838,25 @@ namespace SS2SpriteHistory
                   Rigid trial = transform;
                   for (int iteration = 0; iteration < 3; iteration++)
                   {
-                     inlier_quads.clear();
+                     inlier_indices.clear();
                      for (size_t i = 0; i < quads.size(); i++)
                      {
                         const Vec3 fitted = ApplyRigid(trial, quads[i].local);
                         double d2 = 0.0;
                         for (int c = 0; c < 3; c++)
-                           d2 += std::pow(static_cast<double>(fitted[c]) - quads[i].centre[c], 2.0);
+                        {
+                           const double d = static_cast<double>(fitted[c]) - quads[i].centre[c];
+                           d2 += d * d;
+                        }
                         outlier_flags[i] = std::sqrt(d2) > kFitTolerance ? 1 : 0;
                         if (outlier_flags[i] == 0)
-                           inlier_quads.push_back(quads[i]);
+                           inlier_indices.push_back(static_cast<uint32_t>(i));
                      }
-                     if (inlier_quads.size() < 3 || inlier_quads.size() * 4 < quads.size() * 3)
+                     if (inlier_indices.size() < 3 || inlier_indices.size() * 4 < quads.size() * 3)
                         break;
                      Rigid refit;
                      double refit_residual = 0.0;
-                     if (!FitRigid(inlier_quads, refit, refit_residual))
+                     if (!FitRigid(quads, &inlier_indices, refit, refit_residual))
                         break;
                      trial = refit;
                      if (refit_residual <= kFitTolerance)
@@ -749,37 +874,31 @@ namespace SS2SpriteHistory
             }
             if (!trusted)
             {
-               bool translation_only = true;
-               if (residual > kFitTolerance)
+               // No usable fit (fewer than 3 live quads, collinear, or a bad one): keep the previous rotation if there is one and solve only the translation, t = mean(centre - R * local)
+               transform = Rigid{};
+               if (previous_it != rigids_previous.end())
+                  std::memcpy(transform.r, previous_it->second.r, sizeof(transform.r));
+               const auto solve_translation = [&]()
                {
-                  counters.fit_bad++;
-                  state = "bad";
-               }
-               else if (previous_it != rigids_previous.end())
-               {
-                  transform = previous_it->second;
-                  state = "reuse";
-                  translation_only = false;
-               }
-               else
-                  state = "translation";
-               if (translation_only)
-               {
-                  transform = Rigid{};
                   double sum[3] = {};
                   for (const Quad& quad : quads)
-                     for (int c = 0; c < 3; c++)
-                        sum[c] += static_cast<double>(quad.centre[c]) - quad.local[c];
-                  for (int c = 0; c < 3; c++)
-                     transform.t[c] = sum[c] / static_cast<double>(quads.size());
-                  residual = 0.0;
-                  for (const Quad& quad : quads)
+                     for (int i = 0; i < 3; i++)
+                        sum[i] += static_cast<double>(quad.centre[i]) - (transform.r[i * 3] * quad.local[0] + transform.r[i * 3 + 1] * quad.local[1] + transform.r[i * 3 + 2] * quad.local[2]);
+                  for (int i = 0; i < 3; i++)
+                     transform.t[i] = sum[i] / static_cast<double>(quads.size());
+                  residual = MaxResidual(transform, quads);
+               };
+               solve_translation();
+               state = previous_it != rigids_previous.end() ? "rotation kept" : "translation";
+               if (fit_exists)
+               {
+                  // A fit exists but disagrees with the slots (counted): trust the previous rotation only if it explains the quads, else a plain translation
+                  counters.fit_bad++;
+                  state = "bad";
+                  if (residual > kFitTolerance)
                   {
-                     const Vec3 fitted = ApplyRigid(transform, quad.local);
-                     double d2 = 0.0;
-                     for (int c = 0; c < 3; c++)
-                        d2 += std::pow(static_cast<double>(fitted[c]) - quad.centre[c], 2.0);
-                     residual = (std::max)(residual, std::sqrt(d2));
+                     transform = Rigid{};
+                     solve_translation();
                   }
                }
             }
@@ -796,9 +915,13 @@ namespace SS2SpriteHistory
             rigids_current[key] = transform;
 
 #if DEVELOPMENT
-            live_current[group.group] = group.live;
-            const auto live_it = live_previous.find(group.group);
-            const bool live_stable = live_it != live_previous.end() && group.live >= live_it->second; // No swap-remove since last frame
+            bool live_stable = false;
+            if (g_diagnostics)
+            {
+               live_current[group.group] = group.live;
+               const auto live_it = live_previous.find(group.group);
+               live_stable = live_it != live_previous.end() && group.live >= live_it->second; // No swap-remove since last frame
+            }
 #endif
             for (size_t i = 0; i < quads.size(); i++)
             {
@@ -806,8 +929,9 @@ namespace SS2SpriteHistory
                const Vec3 prev_centre = ApplyRigid(transform_previous, quad.local_prev);
 #if DEVELOPMENT
                const std::pair<uintptr_t, uint32_t> slot_key{group.group, static_cast<uint32_t>(quad.slot)};
-               gt_current[slot_key] = quad.centre;
-               if (trusted && outlier_flags[i] == 0 && live_stable && previous_it != rigids_previous.end() && !no_history(static_cast<uint32_t>(quad.slot)))
+               if (g_diagnostics)
+                  gt_current[slot_key] = quad.centre;
+               if (g_diagnostics && trusted && outlier_flags[i] == 0 && live_stable && previous_it != rigids_previous.end() && !no_history(static_cast<uint32_t>(quad.slot)))
                {
                   const auto truth = gt_previous.find(slot_key);
                   if (truth != gt_previous.end())
@@ -836,13 +960,22 @@ namespace SS2SpriteHistory
          const uintptr_t group = static_cast<uintptr_t>(ctx.rcx);
          const uintptr_t list = static_cast<uintptr_t>(ctx.rdx);
          uint32_t count = 0;
+         if (!IsActive())
+            return;
          if (group == 0 || list == 0 || !SafeReadU32(list, count) || count == 0 || count > kMaxQuads)
             return;
-         std::vector<int32_t> slots(count);
+         std::vector<int32_t> slots;
+         {
+            const std::lock_guard lock(mutex);
+            slots = TakePooled(slot_pool);
+         }
+         slots.resize(count);
          if (!SafeCopy(slots.data(), reinterpret_cast<const void*>(list + 4), slots.size() * sizeof(int32_t)))
             return;
          const std::lock_guard lock(mutex);
-         group_lists[group] = std::move(slots);
+         std::vector<int32_t>& stored = group_lists[group];
+         ReturnPooled(slot_pool, std::move(stored)); // A second list for the same group in one frame: the first one's storage is recycled
+         stored = std::move(slots);
       }
 
       // ParticleUpdate (rcx = group, xmm1 = dt in seconds)
@@ -850,25 +983,37 @@ namespace SS2SpriteHistory
       {
          const uintptr_t group = static_cast<uintptr_t>(ctx.rcx);
          const float dt = ctx.xmm1.f32[0];
+         if (!IsActive())
+            return;
          const std::lock_guard lock(mutex);
          if (std::isfinite(dt) && dt > 0.f)
          {
             Accum& accum = accums[group];
             accum.dt_sum += dt;
-            accum.updates++;
+            accum.last_touched = frame_atomic.load(std::memory_order_relaxed);
          }
 #if DEVELOPMENT
-         auto& updates = diag_updates[group];
-         updates.first++;
-         updates.second += dt;
+         if (g_diagnostics)
+         {
+            auto& updates = diag_updates[group];
+            updates.first++;
+            updates.second += dt;
+         }
 #endif
       }
 
       // LaunchParticle (rcx = group, edx = slot): the slot is a new particle, no history
       inline void OnLaunch(safetyhook::Context& ctx)
       {
+         if (!IsActive())
+            return;
+         const uint32_t slot = static_cast<uint32_t>(ctx.rdx);
+         if (slot >= kMaxQuads)
+            return;
          const std::lock_guard lock(mutex);
-         accums[static_cast<uintptr_t>(ctx.rcx)].relaunched.insert(static_cast<uint32_t>(ctx.rdx));
+         Accum& accum = accums[static_cast<uintptr_t>(ctx.rcx)];
+         accum.relaunched.Insert(slot);
+         accum.last_touched = frame_atomic.load(std::memory_order_relaxed);
       }
 
       struct ObjectScope
@@ -888,6 +1033,8 @@ namespace SS2SpriteHistory
       // The bitmap sprite add: the 4 vertices it allocates start at the batcher's vertex count before the call
       inline uint64_t BitmapDetour(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8)
       {
+         if (!IsActive())
+            return bitmap_hook.call<uint64_t>(a1, a2, a3, a4, a5, a6, a7, a8);
          const uintptr_t r = batcher.load();
          uint32_t before = 0, after = 0;
          const bool have_before = r != 0 && SafeReadU32(r + 0x48, before);
@@ -896,7 +1043,7 @@ namespace SS2SpriteHistory
          {
             const int32_t object = current_object;
             const std::lock_guard lock(mutex);
-            bitmaps.push_back({before, object, bitmap_orders[object]++});
+            bitmaps.push_back({before, object, object >= 0 ? bitmap_orders[object]++ : 0u}); // Object -1 (outside the dispatch): recorded for the counters only, it gets no history
          }
          return result;
       }
@@ -905,6 +1052,8 @@ namespace SS2SpriteHistory
       inline uint64_t BeginDetour(uint64_t a1)
       {
          const uint64_t result = begin_hook.call<uint64_t>(a1);
+         if (!IsActive())
+            return result;
          uint32_t start = 0;
          int32_t quads = 0, render_type = 0, motion = 0;
          if (a1 != 0 && SafeReadGroupHeader(static_cast<uintptr_t>(a1), start, quads, render_type, motion) && start != 0xFFFFFFFF && quads > 0 && static_cast<uint32_t>(quads) <= kMaxQuads &&
@@ -921,6 +1070,11 @@ namespace SS2SpriteHistory
             GroupData data = {};
             if (SafeReadGroupData(record.group, data) && data.positions != 0 && data.velocities != 0 && data.live > 0 && static_cast<uint32_t>(data.live) <= kMaxQuads)
             {
+               {
+                  const std::lock_guard lock(mutex);
+                  record.pos = TakePooled(float_pool);
+                  record.vel = TakePooled(float_pool);
+               }
                record.pos.resize(static_cast<size_t>(data.live) * 3);
                record.vel.resize(static_cast<size_t>(data.live) * 3);
                if (SafeCopy(record.pos.data(), reinterpret_cast<const void*>(data.positions), record.pos.size() * sizeof(float)) &&
@@ -937,72 +1091,23 @@ namespace SS2SpriteHistory
                }
             }
             const std::lock_guard lock(mutex);
+            const int64_t now = frame_atomic.load(std::memory_order_relaxed);
             Accum& accum = accums[record.group];
-            record.dt_sum = accum.dt_sum;
-            record.updates = accum.updates;
-            record.relaunched = std::move(accum.relaunched);
+            BeginInfo& info = begin_info.try_emplace(record.group).first->second;
+            // Only a group that was Begin'd last frame (or earlier in this one) has a usable history: after a gap (culled, or a new group at a reused address) the simulation
+            // since its last Begin spans more than the previous camera does, and its slots are not those of the last Begin
+            if (info.frame >= now - 1)
+            {
+               record.dt_sum = accum.dt_sum;
+               record.relaunched = std::move(accum.relaunched);
+               record.prev_live = info.live;
+            }
             accum = Accum{};
-            const auto live_it = begin_live.find(record.group);
-            record.prev_live = live_it != begin_live.end() ? live_it->second : 0;
-            begin_live[record.group] = record.live;
+            info.live = record.live;
+            info.frame = now;
             groups.push_back(std::move(record));
          }
          return result;
-      }
-
-      inline bool FindSection(const uint8_t* base, const IMAGE_SECTION_HEADER* sections, WORD count, const char* name, Section& out)
-      {
-         for (WORD i = 0; i < count; i++)
-         {
-            if (strncmp(reinterpret_cast<const char*>(sections[i].Name), name, 8) == 0)
-            {
-               out.begin = base + sections[i].VirtualAddress;
-               out.size = sections[i].Misc.VirtualSize;
-               return true;
-            }
-         }
-         return false;
-      }
-
-      // "48 89 ?? 5C": hex bytes, "??" is a wildcard. Returns the number of hits and the first one
-      inline size_t ScanText(const Section& text, const char* signature, const uint8_t*& first)
-      {
-         std::vector<uint8_t> bytes;
-         std::vector<bool> wildcard;
-         for (const char* c = signature; *c != '\0';)
-         {
-            if (*c == ' ')
-            {
-               c++;
-               continue;
-            }
-            if (c[0] == '?')
-            {
-               bytes.push_back(0);
-               wildcard.push_back(true);
-               c += 2;
-            }
-            else
-            {
-               bytes.push_back(static_cast<uint8_t>(std::stoul(std::string(c, 2), nullptr, 16)));
-               wildcard.push_back(false);
-               c += 2;
-            }
-         }
-         size_t hits = 0;
-         first = nullptr;
-         const size_t length = bytes.size();
-         if (text.size < length || length == 0)
-            return 0;
-         for (size_t i = 0; i + length <= text.size; i++)
-         {
-            size_t j = 0;
-            while (j < length && (wildcard[j] || text.begin[i + j] == bytes[j]))
-               j++;
-            if (j == length && hits++ == 0)
-               first = text.begin + i;
-         }
-         return hits;
       }
 
       struct Target
@@ -1027,17 +1132,10 @@ namespace SS2SpriteHistory
          Detail::Log(reshade::log::level::warning, "no main module, hooks off");
          return;
       }
-      const IMAGE_DOS_HEADER* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-      const IMAGE_NT_HEADERS64* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
-      if (dos->e_magic != IMAGE_DOS_SIGNATURE || nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+      SS2PEScan::Section text;
+      if (!SS2PEScan::FindSection(base, ".text", text))
       {
-         Detail::Log(reshade::log::level::warning, "main module is not a x64 PE, hooks off");
-         return;
-      }
-      Detail::Section text = {};
-      if (!Detail::FindSection(base, IMAGE_FIRST_SECTION(nt), nt->FileHeader.NumberOfSections, ".text", text))
-      {
-         Detail::Log(reshade::log::level::warning, ".text not found, hooks off");
+         Detail::Log(reshade::log::level::warning, "main module is not a x64 PE or has no .text, hooks off");
          return;
       }
 
@@ -1054,7 +1152,7 @@ namespace SS2SpriteHistory
       bool all_found = true;
       for (Detail::Target& target : targets)
       {
-         const size_t hits = Detail::ScanText(text, target.signature, target.address);
+         const size_t hits = SS2PEScan::Scan(text, target.signature, target.address, 2); // 2: only "exactly one" matters
          if (hits != 1)
          {
             Detail::Log(reshade::log::level::warning, std::format("signature of '{}' has {} hits (expected 1)", target.name, hits));
@@ -1116,10 +1214,26 @@ namespace SS2SpriteHistory
       if (camera_source != nullptr)
          Detail::camera_source.store(camera_source);
       const std::lock_guard lock(Detail::mutex);
+      // Not wanted (anymore), or this frame's upload was skipped because it wasn't wanted yet: drop every cross frame history, so a later reactivation never pairs a pre gap snapshot with a post gap one.
+      // The first active frame then has no history (zero object motion, "GetPrevPositions()" is false), the second one onwards pairs two consecutive complete frames.
+      if (Detail::upload_skipped_inactive.exchange(false) || !Detail::IsActive())
+      {
+         Detail::snapshot_done = false;
+         Detail::prev_count = 0;
+         Detail::prev_xyz.clear();
+         Detail::centres_previous.clear();
+         Detail::rigids_previous.clear();
+         Detail::accums.clear();
+         Detail::begin_info.clear();
+#if DEVELOPMENT
+         Detail::gt_previous.clear();
+         Detail::live_previous.clear();
+#endif
+      }
       if (Detail::snapshot_done) // No upload this frame keeps the last known history
       {
-         Detail::centres_previous = std::move(Detail::centres_current);
-         Detail::rigids_previous = std::move(Detail::rigids_current);
+         std::swap(Detail::centres_previous, Detail::centres_current); // (swapped, not moved: the maps keep their buckets, "current" is cleared below)
+         std::swap(Detail::rigids_previous, Detail::rigids_current);
 #if DEVELOPMENT
          Detail::gt_previous = std::move(Detail::gt_current);
          Detail::live_previous = std::move(Detail::live_current);
@@ -1130,10 +1244,28 @@ namespace SS2SpriteHistory
       Detail::live_current.clear();
       Detail::diag_updates.clear();
 #endif
+      // Cross frame group records of groups that stopped being seen (destroyed, or far away for a long time) are dropped, so the maps don't grow with every group address ever used
+      if (Detail::frame % 60 == 0)
+      {
+         const int64_t oldest = static_cast<int64_t>(Detail::frame) - Detail::kMaxGroupAgeFrames;
+         std::erase_if(Detail::begin_info, [&](const auto& entry) { return entry.second.frame < oldest; });
+         std::erase_if(Detail::accums, [&](const auto& entry) { return entry.second.last_touched < oldest; });
+#if DEVELOPMENT
+         std::erase_if(Detail::diag_slots, [&](const auto& entry) { return !Detail::live_previous.contains(entry.first.first) && !Detail::live_current.contains(entry.first.first); });
+#endif
+      }
+      Detail::uploads_this_frame = 0;
       Detail::centres_current.clear();
       Detail::rigids_current.clear();
       Detail::bitmaps.clear();
       Detail::bitmap_orders.clear();
+      for (Detail::GroupRecord& group : Detail::groups) // Recycle the records' and lists' storage for the next frame
+      {
+         Detail::ReturnPooled(Detail::float_pool, std::move(group.pos));
+         Detail::ReturnPooled(Detail::float_pool, std::move(group.vel));
+      }
+      for (auto& entry : Detail::group_lists)
+         Detail::ReturnPooled(Detail::slot_pool, std::move(entry.second));
       Detail::groups.clear();
       Detail::group_lists.clear();
       const Detail::Counters counters = Detail::snapshot_done ? Detail::counters : Detail::Counters{};
@@ -1151,6 +1283,7 @@ namespace SS2SpriteHistory
       Detail::snapshot_done = false;
       Detail::counters = Detail::Counters{};
       ++Detail::frame;
+      Detail::frame_atomic.store(static_cast<int64_t>(Detail::frame), std::memory_order_relaxed);
 #if DEVELOPMENT
       if (Detail::frame % 300 == 0)
       {
@@ -1160,13 +1293,39 @@ namespace SS2SpriteHistory
 #endif
    }
 
+   // The GPU side wants the previous positions this frame (call before "GetPrevPositions()", at every eligible draw): keeps the history pipeline running
+   inline void NoteWanted()
+   {
+      Detail::last_wanted_frame.store(Detail::frame_atomic.load(std::memory_order_relaxed), std::memory_order_relaxed);
+   }
+
+   // For the GPU side: the vertex count of this frame's previous positions (what "CopyPrevPositions()" will write), false before this frame's upload. Lets the caller map its buffer first.
+   inline bool PeekPrevPositionCount(uint32_t& out_vertex_count)
+   {
+      const std::lock_guard lock(Detail::mutex);
+      if (Detail::snapshot_frame != Detail::frame || Detail::prev_count == 0 || Detail::prev_xyz.size() < static_cast<size_t>(Detail::prev_count) * 3)
+         return false;
+      out_vertex_count = Detail::prev_count;
+      return true;
+   }
+
+   // Copies this frame's previous positions (xyz per vertex, 12 bytes each) straight into the caller's memory (a mapped buffer of at least "vertex_count" * 12 bytes). False if the history changed since the peek.
+   inline bool CopyPrevPositions(void* destination, uint32_t vertex_count)
+   {
+      const std::lock_guard lock(Detail::mutex);
+      if (destination == nullptr || Detail::snapshot_frame != Detail::frame || Detail::prev_count != vertex_count || Detail::prev_xyz.size() < static_cast<size_t>(vertex_count) * 3)
+         return false;
+      std::memcpy(destination, Detail::prev_xyz.data(), static_cast<size_t>(vertex_count) * 3 * sizeof(float));
+      return true;
+   }
+
    // For the GPU side: the previous world position (xyz per vertex, the batcher's vertex index) of this frame's vertices. False before this frame's upload.
    inline bool GetPrevPositions(std::vector<float>& out_xyz, uint32_t& out_vertex_count, uint64_t& out_frame)
    {
       const std::lock_guard lock(Detail::mutex);
       if (Detail::snapshot_frame != Detail::frame || Detail::prev_count == 0 || Detail::prev_xyz.size() < static_cast<size_t>(Detail::prev_count) * 3)
          return false;
-      out_xyz = Detail::prev_xyz;
+      out_xyz.assign(Detail::prev_xyz.begin(), Detail::prev_xyz.begin() + static_cast<size_t>(Detail::prev_count) * 3); // Into the caller's (persistent) vector: no allocation after the first frames
       out_vertex_count = Detail::prev_count;
       out_frame = Detail::frame;
       return true;
@@ -1176,7 +1335,10 @@ namespace SS2SpriteHistory
 
    inline void Install() {}
    inline void OnFramePresented(SS2MotionHistory::DeviceState* = nullptr) {}
+   inline void NoteWanted() {}
    inline bool GetPrevPositions(std::vector<float>&, uint32_t&, uint64_t&) { return false; }
+   inline bool PeekPrevPositionCount(uint32_t&) { return false; }
+   inline bool CopyPrevPositions(void*, uint32_t) { return false; }
 
 #endif
 } // namespace SS2SpriteHistory

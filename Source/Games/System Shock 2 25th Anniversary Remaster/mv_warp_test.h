@@ -17,7 +17,10 @@ namespace SS2MVWarpTest
    {
       ComPtr<ID3D11Texture2D> previous_scene; // Last frame's scene, same size and format as the scene
       ComPtr<ID3D11ShaderResourceView> previous_scene_srv;
+      ComPtr<ID3D11ShaderResourceView> current_scene_srv; // A view of the scene texture itself (cached per resource)
+      ComPtr<ID3D11Resource> current_scene_resource;      // The texture it views (kept alive, so its address can't come back for another resource)
       ComPtr<ID3D11Texture2D> current_scene_copy; // Only when the scene can't be read as a shader resource
+      ComPtr<ID3D11ShaderResourceView> current_scene_copy_srv;
       ComPtr<ID3D11Texture2D> output;
       ComPtr<ID3D11UnorderedAccessView> output_uav;
       ComPtr<ID3D11Buffer> constants;
@@ -60,10 +63,11 @@ namespace SS2MVWarpTest
       }
    } // namespace Detail
 
-   // "scene_resource": the frame's scene render target. "mv_srv": the motion vector target (its size is checked against the scene's).
-   inline void Run(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, State& state, ID3D11Resource* scene_resource, ID3D11ShaderResourceView* mv_srv, ID3D11ShaderResourceView* object_motion_srv, ID3D11ComputeShader* cs, ID3D11SamplerState* linear_clamp_sampler)
+   // "scene_resource": the frame's scene render target. "mv_srv": the motion vector target (its size is checked against the scene's), "mv_state": its state (optional: when given, the sentinel clear is required).
+   inline void Run(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, State& state, ID3D11Resource* scene_resource, ID3D11ShaderResourceView* mv_srv, ID3D11ShaderResourceView* object_motion_srv, ID3D11ComputeShader* cs, ID3D11SamplerState* linear_clamp_sampler, const SS2MotionVectors::State* mv_state = nullptr)
    {
-      if (!g_enable || !scene_resource || !mv_srv || !object_motion_srv || !cs || !linear_clamp_sampler)
+      // The motion vectors are only valid while they are produced (the host also passes a target only after this frame's sentinel clear)
+      if (!g_enable || !SS2MotionVectors::IsActive() || (mv_state && !mv_state->sentinel_cleared.load(std::memory_order_relaxed)) || !scene_resource || !mv_srv || !object_motion_srv || !cs || !linear_clamp_sampler)
          return;
 
       ComPtr<ID3D11Texture2D> scene_texture;
@@ -87,21 +91,38 @@ namespace SS2MVWarpTest
       if (!Detail::EnsureTextures(native_device, state, scene_desc))
          return;
 
-      // The current scene as a shader resource: the previous copy has the same desc, so when the scene can't be read directly it's copied to a readable texture first
-      ComPtr<ID3D11ShaderResourceView> current_srv;
-      if ((scene_desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0 || FAILED(native_device->CreateShaderResourceView(scene_texture.get(), nullptr, current_srv.put())))
+      // The current scene as a shader resource (the view is cached per texture): the previous copy has the same desc, so when the scene can't be read directly
+      // it's copied to a readable texture first
+      ID3D11ShaderResourceView* current_srv = nullptr;
+      if (state.current_scene_srv && state.current_scene_resource.get() == scene_texture.get())
+         current_srv = state.current_scene_srv.get();
+      else
       {
-         current_srv.reset();
+         state.current_scene_srv.reset();
+         state.current_scene_resource.reset();
+         ComPtr<ID3D11ShaderResourceView> srv;
+         if ((scene_desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0 && SUCCEEDED(native_device->CreateShaderResourceView(scene_texture.get(), nullptr, srv.put())))
+         {
+            state.current_scene_resource = scene_texture.get();
+            state.current_scene_srv = std::move(srv);
+            current_srv = state.current_scene_srv.get();
+         }
+      }
+      if (!current_srv)
+      {
          if (!state.current_scene_copy)
          {
             D3D11_TEXTURE2D_DESC copy_desc;
             state.previous_scene->GetDesc(&copy_desc);
-            if (FAILED(native_device->CreateTexture2D(&copy_desc, nullptr, state.current_scene_copy.put())))
+            if (FAILED(native_device->CreateTexture2D(&copy_desc, nullptr, state.current_scene_copy.put())) || FAILED(native_device->CreateShaderResourceView(state.current_scene_copy.get(), nullptr, state.current_scene_copy_srv.put())))
+            {
+               state.current_scene_copy.reset();
+               state.current_scene_copy_srv.reset();
                return;
+            }
          }
          native_device_context->CopyResource(state.current_scene_copy.get(), scene_texture.get());
-         if (FAILED(native_device->CreateShaderResourceView(state.current_scene_copy.get(), nullptr, current_srv.put())))
-            return;
+         current_srv = state.current_scene_copy_srv.get();
       }
 
       if (state.has_previous)
@@ -109,10 +130,15 @@ namespace SS2MVWarpTest
          const uint32_t constants[4] = {scene_desc.Width, scene_desc.Height, 0, 0};
          native_device_context->UpdateSubresource(state.constants.get(), 0, nullptr, constants, 0, 0);
 
+         // The scene and the motion vectors are bound render targets (and can't be read while they are): the output merger is emptied and put back after
+         const UINT uav_max_count = (native_device->GetFeatureLevel() >= D3D_FEATURE_LEVEL_11_1) ? D3D11_1_UAV_SLOT_COUNT : D3D11_PS_CS_UAV_REGISTER_COUNT;
+         DrawStateStack<DrawStateStackType::FullGraphics> graphics_state;
+         graphics_state.Cache(native_device_context, uav_max_count);
          DrawStateStack<DrawStateStackType::Compute> compute_state;
          compute_state.Cache(native_device_context, 4); // Only u0 is touched
 
-         ID3D11ShaderResourceView* const srvs[4] = {current_srv.get(), state.previous_scene_srv.get(), mv_srv, object_motion_srv};
+         native_device_context->OMSetRenderTargets(0, nullptr, nullptr);
+         ID3D11ShaderResourceView* const srvs[4] = {current_srv, state.previous_scene_srv.get(), mv_srv, object_motion_srv};
          ID3D11UnorderedAccessView* const uav = state.output_uav.get();
          ID3D11Buffer* const constants_buffer = state.constants.get();
          native_device_context->CSSetShader(cs, nullptr, 0);
@@ -130,6 +156,7 @@ namespace SS2MVWarpTest
          native_device_context->CSSetShaderResources(0, 4, null_srvs);
 
          compute_state.Restore(native_device_context);
+         graphics_state.Restore(native_device_context);
          g_runs++;
       }
 

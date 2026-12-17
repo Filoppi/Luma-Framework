@@ -9,12 +9,26 @@
 // The same VS also draws the HUD, which never targets the scene with depth and so is never eligible.
 //
 // Threading: "State::mutex" and "g_capture.mutex" guard the maps and flags, never held across a D3D call (ReShade raises events from inside them).
+// Needs Core ("core.hpp": ComPtr, DeviceData, the shader caches) included first, as every file of this mod does.
 
+#include <d3d11.h>
+#include <include/reshade.hpp>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <format>
+#include <functional>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
+
+#include "motion_history.h"
+#include "motion_vectors.h"
 #include "sprite_history.h"
 
 namespace SS2SpriteMotionVectors
@@ -27,6 +41,7 @@ namespace SS2SpriteMotionVectors
    constexpr UINT kBatcherVertexStride = 24;      // Slot 0: float3 position, float2 uv, RGBA8 colour
    constexpr UINT kPreviousPositionStride = 12;   // float3
    constexpr int kConstantsSet = 2;               // The sprites' b10 (see "SS2MotionVectors::kConstantsSets")
+   constexpr size_t kMaxAugmentedLayouts = 256;   // The cache of augmented layouts is dropped past this (it holds the game's layouts alive)
 
    // Dev toggles and the "mv.sprite_*" counters (MCP): the last finished frame's values
    inline bool g_enable = true;          // "Sprite MV": off, nothing here happens
@@ -133,7 +148,17 @@ namespace SS2SpriteMotionVectors
       bool frame_checked = false;  // The history was fetched this frame
       bool frame_valid = false;    // ... and uploaded
       uint32_t vertex_count = 0;   // Vertices in the uploaded history
-      uint64_t history_frame = 0;
+      bool was_active = false;     // The consumers wanted the sprite vectors at the last present (the edge to inactive releases the caches below)
+      // Frame constant answers cached by the D3D object (each held, so its address isn't reused): the last RTV tested as "the scene", the last depth stencil state, the last bound vertex buffer's size
+      ComPtr<ID3D11RenderTargetView> scene_rtv_cache;
+      UINT scene_cache_width = 0, scene_cache_height = 0;
+      bool scene_cache_ok = false;
+      ComPtr<ID3D11DepthStencilState> depth_state_cache;
+      bool depth_state_cache_valid = false;
+      bool depth_state_cache_written = false; // Depth test enabled and depth written
+      bool depth_state_cache_test = false;    // Depth test enabled
+      ComPtr<ID3D11Buffer> vertex_buffer_cache;
+      UINT vertex_buffer_cache_bytes = 0;
       // The game's layouts plus PREVPOS, by the original layout (held, so its address isn't reused). Null "augmented": it couldn't be created.
       struct AugmentedLayout
       {
@@ -149,6 +174,11 @@ namespace SS2SpriteMotionVectors
          previous_buffer.reset();
          previous_buffer_bytes = 0;
          input_layouts.clear();
+         scene_rtv_cache.reset();
+         depth_state_cache.reset();
+         vertex_buffer_cache.reset();
+         scene_cache_ok = depth_state_cache_valid = depth_state_cache_written = depth_state_cache_test = false;
+         scene_cache_width = scene_cache_height = vertex_buffer_cache_bytes = 0;
          frame_checked = frame_valid = false;
       }
    };
@@ -164,10 +194,9 @@ namespace SS2SpriteMotionVectors
             if (std::exchange(state.frame_checked, true))
                return state.frame_valid;
          }
-         std::vector<float> positions;
+         // The history is copied once, straight into the mapped buffer (the count is peeked first so the buffer can be sized and mapped before the copy)
          uint32_t count = 0;
-         uint64_t frame = 0;
-         bool valid = SS2SpriteHistory::GetPrevPositions(positions, count, frame) && count > 0 && positions.size() >= size_t(count) * 3;
+         bool valid = SS2SpriteHistory::PeekPrevPositionCount(count) && count > 0;
          if (valid)
          {
             const UINT bytes = count * kPreviousPositionStride;
@@ -199,8 +228,9 @@ namespace SS2SpriteMotionVectors
             D3D11_MAPPED_SUBRESOURCE mapped = {};
             if (valid && SUCCEEDED(native_device_context->Map(buffer.get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
             {
-               std::memcpy(mapped.pData, positions.data(), size_t(bytes));
+               const bool copied = SS2SpriteHistory::CopyPrevPositions(mapped.pData, count);
                native_device_context->Unmap(buffer.get(), 0);
+               valid = copied;
             }
             else
                valid = false;
@@ -208,12 +238,11 @@ namespace SS2SpriteMotionVectors
          const std::lock_guard lock(state.mutex);
          state.frame_valid = valid;
          state.vertex_count = valid ? count : 0;
-         state.history_frame = frame;
          return valid;
       }
 
       // The game's layout plus PREVPOS (slot 1, offset 0), created against the mod's vertex shader. Null if it can't be made. Call without the lock.
-      inline ComPtr<ID3D11InputLayout> GetAugmentedLayout(ID3D11Device* native_device, State& state, DeviceData& device_data, const ComPtr<ID3D11InputLayout>& original)
+      inline ComPtr<ID3D11InputLayout> GetAugmentedLayout(ID3D11Device* native_device, State& state, const ComPtr<ID3D11InputLayout>& original)
       {
          {
             const std::lock_guard lock(state.mutex);
@@ -227,6 +256,17 @@ namespace SS2SpriteMotionVectors
             if (it == g_capture.input_layout_elements.end())
                return nullptr; // Not captured (yet): the draw is left alone, not cached
             elements = it->second;
+         }
+         // The mod's second vertex stream goes to slot 1: a game layout that already reads that slot can't be augmented (the draw is left alone)
+         for (const InputElement& element : elements)
+         {
+            if (element.desc.InputSlot == kPreviousPositionSlot)
+            {
+               LogOnce(reshade::log::level::warning, "the game's input layout already uses vertex buffer slot 1: sprites with it get no motion vectors");
+               const std::lock_guard lock(state.mutex);
+               state.input_layouts.try_emplace(original.get(), State::AugmentedLayout{original, {}});
+               return nullptr;
+            }
          }
          // The bytecode of the mod's vertex shader (Luma's cache of the compiled native shaders)
          std::vector<uint8_t> bytecode;
@@ -264,8 +304,13 @@ namespace SS2SpriteMotionVectors
          }
          else
             return nullptr; // The shader isn't compiled yet: try again next draw
-         const std::lock_guard lock(state.mutex);
-         state.input_layouts.try_emplace(original.get(), State::AugmentedLayout{original, augmented});
+         decltype(state.input_layouts) dropped; // Destroyed after the lock is released (the release of a game layout raises ReShade events)
+         {
+            const std::lock_guard lock(state.mutex);
+            if (state.input_layouts.size() >= kMaxAugmentedLayouts)
+               dropped.swap(state.input_layouts);
+            state.input_layouts.try_emplace(original.get(), State::AugmentedLayout{original, augmented});
+         }
          return augmented;
       }
    } // namespace Detail
@@ -274,13 +319,16 @@ namespace SS2SpriteMotionVectors
    // else it returns "None" and the caller draws it normally.
    inline DrawOrDispatchOverrideType TryDraw(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data, SS2MotionHistory::DeviceState& history, SS2MotionVectors::State& mv_state, State& state, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, const std::function<void()>& original_draw_dispatch_func)
    {
-      if (!g_enable || !SS2MotionVectors::g_enable || !original_draw_dispatch_func || !original_shader_hashes.Contains(kVertexShaderHash, reshade::api::shader_stage::vertex))
+      if (!g_enable || !SS2MotionVectors::IsActive() || !mv_state.sentinel_cleared.load(std::memory_order_relaxed) || !original_draw_dispatch_func || !original_shader_hashes.Contains(kVertexShaderHash, reshade::api::shader_stage::vertex))
          return DrawOrDispatchOverrideType::None;
       int variant = -1;
       for (int i = 0; i < 2; i++)
       {
          if (original_shader_hashes.Contains(kPixelShaderHashes[i], reshade::api::shader_stage::pixel))
+         {
             variant = i;
+            break;
+         }
       }
       if (variant < 0)
          return DrawOrDispatchOverrideType::None;
@@ -300,6 +348,9 @@ namespace SS2SpriteMotionVectors
          if (rtvs[i])
             rtvs[i]->Release();
       }
+      // Without a depth buffer the draw can never be eligible (depth must be written or tested): reject before any further query (the HUD draws)
+      if (!original_rtv || !dsv || other_targets)
+         return DrawOrDispatchOverrideType::None;
       ComPtr<ID3D11RenderTargetView> mv_rtv;
       UINT mv_width, mv_height;
       {
@@ -308,8 +359,17 @@ namespace SS2SpriteMotionVectors
          mv_width = mv_state.width;
          mv_height = mv_state.height;
       }
-      if (!original_rtv || !mv_rtv || other_targets)
+      if (!mv_rtv)
          return DrawOrDispatchOverrideType::None;
+      // Is RT0 the scene? (format and size are properties of the view's resource, so the answer is cached by the RTV, held so its address isn't reused)
+      bool is_scene;
+      bool scene_cached;
+      {
+         const std::lock_guard lock(state.mutex);
+         scene_cached = state.scene_rtv_cache.get() == original_rtv.get() && state.scene_cache_width == mv_width && state.scene_cache_height == mv_height;
+         is_scene = scene_cached && state.scene_cache_ok;
+      }
+      if (!scene_cached)
       {
          ComPtr<ID3D11Resource> resource;
          original_rtv->GetResource(resource.put());
@@ -318,25 +378,49 @@ namespace SS2SpriteMotionVectors
          if (!resource || FAILED(resource->QueryInterface(texture.put())))
             return DrawOrDispatchOverrideType::None;
          texture->GetDesc(&desc);
-         if (desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT || desc.SampleDesc.Count != 1 || desc.Width != mv_width || desc.Height != mv_height)
-            return DrawOrDispatchOverrideType::None; // Not the scene (the HUD, off screen draws)
+         is_scene = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && desc.SampleDesc.Count == 1 && desc.Width == mv_width && desc.Height == mv_height;
+         const std::lock_guard lock(state.mutex);
+         state.scene_rtv_cache = original_rtv;
+         state.scene_cache_width = mv_width;
+         state.scene_cache_height = mv_height;
+         state.scene_cache_ok = is_scene;
       }
+      if (!is_scene)
+         return DrawOrDispatchOverrideType::None; // Not the scene (the HUD, off screen draws)
       g_eligible_frame++;
 
-      // Depth: written (or just tested with the dev toggle)
-      bool depth_ok = false;
+      // Depth: written (or just tested with the dev toggle). Whether a depth stencil state writes depth is cached by the state object (held).
       ComPtr<ID3D11DepthStencilState> depth_state;
-      if (dsv)
       {
          UINT stencil_ref;
          native_device_context->OMGetDepthStencilState(depth_state.put(), &stencil_ref);
+      }
+      bool depth_cached, depth_enabled = false, depth_test_on = false; // Depth test on and depth written; depth test on
+      {
+         const std::lock_guard lock(state.mutex);
+         depth_cached = state.depth_state_cache_valid && state.depth_state_cache.get() == depth_state.get();
+         if (depth_cached)
+         {
+            depth_enabled = state.depth_state_cache_written;
+            depth_test_on = state.depth_state_cache_test;
+         }
+      }
+      if (!depth_cached)
+      {
          D3D11_DEPTH_STENCIL_DESC depth_desc = {};
          if (depth_state)
             depth_state->GetDesc(&depth_desc);
          else
             depth_desc = CD3D11_DEPTH_STENCIL_DESC(D3D11_DEFAULT); // The default state: depth on, written
-         depth_ok = depth_desc.DepthEnable && (depth_desc.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ALL || g_force);
+         depth_enabled = depth_desc.DepthEnable && depth_desc.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ALL;
+         depth_test_on = depth_desc.DepthEnable;
+         const std::lock_guard lock(state.mutex);
+         state.depth_state_cache = depth_state;
+         state.depth_state_cache_valid = true;
+         state.depth_state_cache_written = depth_enabled;
+         state.depth_state_cache_test = depth_test_on;
       }
+      const bool depth_ok = depth_enabled || (g_force && depth_test_on);
       if (!depth_ok)
       {
          g_refused_depth_frame++;
@@ -352,6 +436,7 @@ namespace SS2SpriteMotionVectors
       }
 
       // The previous positions: valid, and covering the vertices the draw can index (the bound buffer's size is the upper bound)
+      SS2SpriteHistory::NoteWanted(); // Keeps the CPU history pipeline running (demand driven), before the fetch
       if (!Detail::UploadPreviousPositions(native_device, native_device_context, state))
       {
          g_no_history_frame++;
@@ -374,11 +459,33 @@ namespace SS2SpriteMotionVectors
          g_no_history_frame++;
          return DrawOrDispatchOverrideType::None;
       }
+      // The previous positions are indexed like the batcher's buffer from its start: a draw reading its vertices from a non zero offset would pair them with the wrong positions (always checked)
+      if (bound_offset != 0)
+      {
+         LogOnce(reshade::log::level::warning, "a sprite draw binds its vertex buffer at a non zero offset: no motion vectors for it (the previous positions assume offset 0)");
+         g_no_history_frame++;
+         return DrawOrDispatchOverrideType::None;
+      }
       if (g_strict_coverage)
       {
-         D3D11_BUFFER_DESC vertex_buffer_desc;
-         bound_vertex_buffer->GetDesc(&vertex_buffer_desc);
-         const uint32_t bound_vertices = vertex_buffer_desc.ByteWidth > bound_offset ? (vertex_buffer_desc.ByteWidth - bound_offset) / kBatcherVertexStride : 0;
+         // The size of a buffer never changes: asked once per buffer (the cache holds it, so its address isn't reused)
+         UINT byte_width = 0;
+         bool size_cached;
+         {
+            const std::lock_guard lock(state.mutex);
+            size_cached = state.vertex_buffer_cache.get() == bound_vertex_buffer.get();
+            byte_width = state.vertex_buffer_cache_bytes;
+         }
+         if (!size_cached)
+         {
+            D3D11_BUFFER_DESC vertex_buffer_desc = {};
+            bound_vertex_buffer->GetDesc(&vertex_buffer_desc);
+            byte_width = vertex_buffer_desc.ByteWidth;
+            const std::lock_guard lock(state.mutex);
+            state.vertex_buffer_cache = bound_vertex_buffer;
+            state.vertex_buffer_cache_bytes = byte_width;
+         }
+         const uint32_t bound_vertices = byte_width / kBatcherVertexStride;
          if (vertex_count < bound_vertices)
          {
             g_no_history_frame++;
@@ -388,7 +495,7 @@ namespace SS2SpriteMotionVectors
 
       ComPtr<ID3D11InputLayout> original_layout;
       native_device_context->IAGetInputLayout(original_layout.put());
-      const ComPtr<ID3D11InputLayout> draw_layout = original_layout ? Detail::GetAugmentedLayout(native_device, state, device_data, original_layout) : nullptr;
+      const ComPtr<ID3D11InputLayout> draw_layout = original_layout ? Detail::GetAugmentedLayout(native_device, state, original_layout) : nullptr;
       if (!draw_layout)
       {
          g_no_history_frame++;
@@ -471,8 +578,27 @@ namespace SS2SpriteMotionVectors
       g_drawn_last_frame = std::exchange(g_drawn_frame, 0);
       g_no_history_last_frame = std::exchange(g_no_history_frame, 0);
       g_refused_depth_last_frame = std::exchange(g_refused_depth_frame, 0);
+      // The active to inactive edge: the per feature state is released (it pins game objects and a buffer), recreated on demand when the vectors are wanted again
+      const bool active = g_enable && SS2MotionVectors::IsActive();
+      ComPtr<ID3D11Buffer> dropped_buffer, dropped_vertex_buffer;
+      ComPtr<ID3D11RenderTargetView> dropped_rtv;
+      ComPtr<ID3D11DepthStencilState> dropped_depth_state;
+      decltype(state.input_layouts) dropped_layouts; // Destroyed after the lock is released (the release of a game object raises ReShade events)
       const std::lock_guard lock(state.mutex);
       state.frame_checked = false;
       state.frame_valid = false;
+      if (std::exchange(state.was_active, active) && !active)
+      {
+         dropped_buffer = std::move(state.previous_buffer);
+         dropped_vertex_buffer = std::move(state.vertex_buffer_cache);
+         dropped_rtv = std::move(state.scene_rtv_cache);
+         dropped_depth_state = std::move(state.depth_state_cache);
+         dropped_layouts.swap(state.input_layouts);
+         state.previous_buffer_bytes = 0;
+         state.vertex_count = 0;
+         state.vertex_buffer_cache_bytes = 0;
+         state.scene_cache_width = state.scene_cache_height = 0;
+         state.scene_cache_ok = state.depth_state_cache_valid = state.depth_state_cache_written = state.depth_state_cache_test = false;
+      }
    }
 } // namespace SS2SpriteMotionVectors

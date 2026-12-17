@@ -1,5 +1,5 @@
 // System Shock 2: 25th Anniversary Remaster - Dark model vertex shader, rigid/jointed objects (DarkMDModel with shape keys): doors, items, weapons...
-// A faithful translation of the original (0x6FEB3DA7): with "ENABLE_SS2_MOTION_VECTORS 0" it compiles to the same instructions.
+// A faithful translation of the original (0x6FEB3DA7): with "ENABLE_SS2_MOTION_VECTORS 0" (and SS2_MV_VANILLA_DIFF_ONLY) it compiles to the same instructions.
 // Luma: it also outputs the vertex's world position of the previous frame (PREVWORLDPOS0), from the previous draw commands, nodes and shape key
 // weights of the same object (t8, t9, t11), for the motion vectors written by the object pixel shaders. Objects without history output the current one.
 #include "Includes/DarkModelVS.hlsl"
@@ -7,17 +7,24 @@
 StructuredBuffer<float4x4> normalNodesArray : register(t3);
 
 #if ENABLE_SS2_MOTION_VECTORS
-// The vertex's world position of the previous frame (same skinning as below, previous draw command and nodes)
-float3 PreviousWorldPosition(int prevIndex, float3 position, uint nTransformID, uint shapeKeyIndex)
+// The vertex's world position of the previous frame (same skinning as below, previous draw command and nodes).
+// "currentOffsetPosition" is this frame's shape key offset of the vertex: when the previous draw command has the same shape key parameters (uniform per
+// draw, the common case) it is reused instead of loading and blending the shape keys a second time.
+float3 PreviousWorldPosition(int prevIndex, float3 position, uint nTransformID, uint shapeKeyIndex, float3 currentOffsetPosition)
 {
 	const darkMDDrawCmd_s cmd = prevDrawCommandsArray[prevIndex];
-	const uint shapeKeyID = cmd.sk.uTexU + shapeKeyIndex;
-	const uint sk_u = shapeKeyID & (kShapekeys_TextureWidth - 1);
-	const uint sk_v = (shapeKeyID >> kShapekeys_TextureWidthShift) << kShapekeys_TexInfoShift;
-	float3 offset_position = uTex_tShapeKeyTex.Load(int3(sk_u, sk_v + cmd.sk.uSKParam[0] + 0, 0)).xyz * cmd.sk.uSKWeight[0];
-	[loop]
-	for (int i = 1; i < 4; i++)
-		offset_position += uTex_tShapeKeyTex.Load(int3(sk_u, sk_v + cmd.sk.uSKParam[i] + 0, 0)).xyz * cmd.sk.uSKWeight[i];
+	const DarkModelShapeKeyParams currentSk = drawCommandsArray[nDrawIndex].sk;
+	float3 offset_position = currentOffsetPosition;
+	if (!(all(cmd.sk.uSKParam == currentSk.uSKParam) && all(cmd.sk.uSKWeight == currentSk.uSKWeight) && cmd.sk.uTexU == currentSk.uTexU))
+	{
+		const uint shapeKeyID = cmd.sk.uTexU + shapeKeyIndex;
+		const uint sk_u = shapeKeyID & (kShapekeys_TextureWidth - 1);
+		const uint sk_v = (shapeKeyID >> kShapekeys_TextureWidthShift) << kShapekeys_TexInfoShift;
+		offset_position = uTex_tShapeKeyTex.Load(int3(sk_u, sk_v + cmd.sk.uSKParam[0] + 0, 0)).xyz * cmd.sk.uSKWeight[0];
+		[loop]
+		for (int i = 1; i < 4; i++)
+			offset_position += uTex_tShapeKeyTex.Load(int3(sk_u, sk_v + cmd.sk.uSKParam[i] + 0, 0)).xyz * cmd.sk.uSKWeight[i];
+	}
 	return mul(prevNodesArray[cmd.nTransformStart + nTransformID], float4(position + offset_position, 1.0)).xyz;
 }
 #endif
@@ -98,6 +105,6 @@ void main(
 
 #if ENABLE_SS2_MOTION_VECTORS
 	const int prevIndex = SS2MV_ObjectHistoryValid != 0 ? prevDrawIndexRemap[nDrawIndex] : -1;
-	o6 = prevIndex >= 0 ? PreviousWorldPosition(prevIndex, v0, nTransformID, v4) : vertexPosition.xyz;
+	o6 = prevIndex >= 0 ? PreviousWorldPosition(prevIndex, v0, nTransformID, v4, offset_position) : vertexPosition.xyz;
 #endif
 }

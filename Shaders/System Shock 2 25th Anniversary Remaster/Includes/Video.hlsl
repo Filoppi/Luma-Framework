@@ -4,6 +4,10 @@
 // Video decoding helpers (Luma path only). "VideoYCbCrToRGB()" is in HDR.hlsl.
 #include "HDR.hlsl"
 
+static const float VideoDebandFullTurn = 6.2831853; // 2 pi: the deband offset's random angle, in radians
+static const float VideoHDMinHeight = 576.0; // Videos taller than this (the luma plane's height) are decoded as BT.709, the others as BT.601 (see "VideoYCbCrToRGB()")
+static const float VideoDebandReferenceHeight = 1080.0; // The video height the deband range of 16 texels is for
+
 // Each video shader defines this (it knows its planes): returns 8 bit limited range Y'CbCr as UNORM, chroma bicubic or bilinear.
 float3 SampleVideoYCbCr(float2 uv, bool bicubicChroma);
 
@@ -59,7 +63,7 @@ float3 DebandVideoYCbCr(float3 ycbcr, float2 uv, float2 lumaSize, float strength
 		return ycbcr;
 
 	const float threshold = strength * (2.0 / 255.0);
-	const float range = 16.0 * (lumaSize.y / 1080.0);
+	const float range = 16.0 * (lumaSize.y / VideoDebandReferenceHeight);
 	const float frameSeed = frac(LumaSettings.FrameIndex * 0.6180339887) + 0.5;
 
 	[unroll]
@@ -67,7 +71,7 @@ float3 DebandVideoYCbCr(float3 ycbcr, float2 uv, float2 lumaSize, float strength
 	{
 		const float3 random = NRand3(uv + i * 0.3719, frameSeed);
 		const float distance = max(range * (i / 2.0) * random.x, 1.0);
-		const float angle = random.y * 6.2831853;
+		const float angle = random.y * VideoDebandFullTurn;
 		float2 offset;
 		sincos(angle, offset.y, offset.x);
 		offset *= distance / lumaSize;
@@ -85,7 +89,7 @@ float3 DebandVideoYCbCr(float3 ycbcr, float2 uv, float2 lumaSize, float strength
 float3 VideoYCbCrToOutputRGB(float3 ycbcr, float2 uv, float2 lumaSize)
 {
 	ycbcr = DebandVideoYCbCr(ycbcr, uv, lumaSize, LumaSettings.GameSettings.VideoDeband);
-	float3 rgb = saturate(VideoYCbCrToRGB(ycbcr, lumaSize.y > 576.0));
+	float3 rgb = saturate(VideoYCbCrToRGB(ycbcr, lumaSize.y > VideoHDMinHeight));
 	if (LumaSettings.DisplayMode == 1 && LumaSettings.GameSettings.VideoAutoHDR > 0.0)
 	{
 		float3 linearColor = DecodeForHDR(rgb);

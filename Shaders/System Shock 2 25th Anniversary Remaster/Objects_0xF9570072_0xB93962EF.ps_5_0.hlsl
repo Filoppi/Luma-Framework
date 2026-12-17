@@ -10,11 +10,7 @@
 #define DARK_MATERIAL_PARAMS_REGISTER b2
 #endif
 #include "Includes/SS2MotionVectors.hlsl"
-#if ENABLE_SS2_MOTION_VECTORS
-// The motion vector is the second render target, so the boost mask UAVs move to u2/u3
-#define BOOST_MASK_OPAQUE_REGISTER u2
-#define BOOST_MASK_BLENDED_REGISTER u3
-#endif
+// The boost mask UAVs are at u2/u3 (DarkMaterial.hlsl's defaults): the motion vector is the second render target, UAVs share the output slot space
 #include "Includes/DarkMaterial.hlsl"
 
 #if _B93962EF
@@ -114,12 +110,23 @@ void main(
 	}
 #endif
 
+#if TONEMAP_TYPE >= 1
+	// Both incidence maps share the angle and the distance, only their max distance differs
+	float2 incidenceBase = 0.0;
+	if (uAlphaIncidenceMap == 1 || uColorIncidenceMap == 1)
+		incidenceBase = DarkIncidenceBase(v1, v2);
+#define ALPHA_INCIDENCE_COORDS DarkIncidenceCoordsFromBase(incidenceBase, uAlphaIncidenceMaxDist)
+#define COLOR_INCIDENCE_COORDS DarkIncidenceCoordsFromBase(incidenceBase, uColorIncidenceMaxDist)
+#else
+#define ALPHA_INCIDENCE_COORDS DarkIncidenceCoords(v1, v2, uAlphaIncidenceMaxDist)
+#define COLOR_INCIDENCE_COORDS DarkIncidenceCoords(v1, v2, uColorIncidenceMaxDist)
+#endif
 	float alphaIncidence = 1.0;
 	if (uAlphaIncidenceMap == 1)
-		alphaIncidence = uTex_tAlphaIncidenceMap.SampleLevel(uSampletAlphaIncidenceMap, DarkIncidenceCoords(v1, v2, uAlphaIncidenceMaxDist), 0).x;
+		alphaIncidence = uTex_tAlphaIncidenceMap.SampleLevel(uSampletAlphaIncidenceMap, ALPHA_INCIDENCE_COORDS, 0).x;
 	float3 colorIncidence = 1.0;
 	if (uColorIncidenceMap == 1)
-		colorIncidence = uTex_tColorIncidenceMap.SampleLevel(uSampletColorIncidenceMap, DarkIncidenceCoords(v1, v2, uColorIncidenceMaxDist), 0).xyz;
+		colorIncidence = uTex_tColorIncidenceMap.SampleLevel(uSampletColorIncidenceMap, COLOR_INCIDENCE_COORDS, 0).xyz;
 
 	o0.w = alphaIncidence * base.w;
 	const float3 color = base.xyz * colorIncidence - v5.xyz;
@@ -136,7 +143,10 @@ void main(
 
 #if ENABLE_SS2_MOTION_VECTORS
 	// Motion vector (UV space, previous minus current) of this pixel's surface point: the interpolated world position and last frame's one
-	// (the same one for objects without history), projected per pixel with this frame's and last frame's camera
-	oMotion = SS2MV_Motion(v2, vPrevWorldPos);
+	// (the same one for objects without history), projected per pixel with this frame's and last frame's camera. Skipped (and not written) when b10 isn't
+	// the mod's: the draw has no motion vector target.
+	oMotion = 0.0;
+	if (SS2MV_Enabled != 0)
+		oMotion = SS2MV_Motion(v2, vPrevWorldPos);
 #endif
 }

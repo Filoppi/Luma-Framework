@@ -1,5 +1,5 @@
 // System Shock 2: 25th Anniversary Remaster - Dark model vertex shader, enhanced skinned characters (DarkEMMModel: 4 weighted bones with bind offsets and
-// shape keys). A faithful translation of the original (0x7FCE6D95): with "ENABLE_SS2_MOTION_VECTORS 0" it compiles to the same instructions.
+// shape keys). A faithful translation of the original (0x7FCE6D95): with "ENABLE_SS2_MOTION_VECTORS 0" (and SS2_MV_VANILLA_DIFF_ONLY) it compiles to the same instructions.
 // Luma: it also outputs the vertex's world position of the previous frame (PREVWORLDPOS0), from the previous draw command (shape key weights),
 // nodes and bind offsets of the same object (t8, t9, t10, t11), for the motion vectors written by the object pixel shaders. Objects without
 // history output the current one.
@@ -103,13 +103,18 @@ void main(
 	if (prevIndex >= 0)
 	{
 		const darkMDDrawCmd_s prevCmd = prevDrawCommandsArray[prevIndex];
-		const uint prevShapeKeyID = prevCmd.sk.uTexU + v5;
-		const uint prev_sk_u = prevShapeKeyID & (kShapekeys_TextureWidth - 1);
-		const uint prev_sk_v = (prevShapeKeyID >> kShapekeys_TextureWidthShift) << kShapekeys_TexInfoShift;
-		float3 prevOffsetPosition = uTex_tShapeKeyTex.Load(int3(prev_sk_u, prev_sk_v + prevCmd.sk.uSKParam[0] + 0, 0)).xyz * prevCmd.sk.uSKWeight[0];
-		[loop]
-		for (int k = 1; k < 4; k++)
-			prevOffsetPosition += uTex_tShapeKeyTex.Load(int3(prev_sk_u, prev_sk_v + prevCmd.sk.uSKParam[k] + 0, 0)).xyz * prevCmd.sk.uSKWeight[k];
+		// The same shape key parameters as this frame's command (uniform per draw, the common case): reuse this frame's offset
+		float3 prevOffsetPosition = offset_position;
+		if (!(all(prevCmd.sk.uSKParam == drawCommandsArray[nDrawIndex].sk.uSKParam) && all(prevCmd.sk.uSKWeight == drawCommandsArray[nDrawIndex].sk.uSKWeight) && prevCmd.sk.uTexU == drawCommandsArray[nDrawIndex].sk.uTexU))
+		{
+			const uint prevShapeKeyID = prevCmd.sk.uTexU + v5;
+			const uint prev_sk_u = prevShapeKeyID & (kShapekeys_TextureWidth - 1);
+			const uint prev_sk_v = (prevShapeKeyID >> kShapekeys_TextureWidthShift) << kShapekeys_TexInfoShift;
+			prevOffsetPosition = uTex_tShapeKeyTex.Load(int3(prev_sk_u, prev_sk_v + prevCmd.sk.uSKParam[0] + 0, 0)).xyz * prevCmd.sk.uSKWeight[0];
+			[loop]
+			for (int k = 1; k < 4; k++)
+				prevOffsetPosition += uTex_tShapeKeyTex.Load(int3(prev_sk_u, prev_sk_v + prevCmd.sk.uSKParam[k] + 0, 0)).xyz * prevCmd.sk.uSKWeight[k];
+		}
 		const float4 prevVertex = float4(v0 + prevOffsetPosition, 1.0);
 
 		float4 prevPosition = 0.0;

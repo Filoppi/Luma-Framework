@@ -26,6 +26,11 @@ Texture2D<float4> uTex_tAlphaIncidenceMap : register(t5);
 Texture2D<float4> uTex_tColorIncidenceMap : register(t6);
 Texture2D<float> lumaLightmapClippedDistance : register(t7); // Bound by the mod (null when "HDR Lighting" is off), same layout as the lightmap atlas
 
+// The lightmap atlas is 1024x1024 texels
+static const float LightmapAtlasSize = 1024.0;
+static const float LightmapAtlasTexelSize = 0.000977; // The original's truncated 1 / 1024, as in the dump
+static const float OneSixth = 0.166667; // The original's truncated 1 / 6, as in the dump
+
 #if _80336E8B
 float3 SampleLightmap(float2 uv)
 {
@@ -35,23 +40,23 @@ float3 SampleLightmap(float2 uv)
 // Cubic B-spline filter: 4 bilinear taps on the 1024 texel lightmap atlas
 float3 SampleLightmap(float2 uv)
 {
-	const float2 texelPosition = uv * 1024.0 + 0.5;
+	const float2 texelPosition = uv * LightmapAtlasSize + 0.5;
 	const float2 texelBase = floor(texelPosition);
 	const float2 f = frac(texelPosition);
 	const float2 f2 = f * f;
 	const float4 slope = f.xxyy * float4(3.0, -3.0, 3.0, -3.0) + float4(-6.0, 3.0, -6.0, 3.0); // x: 3f - 6, y: 3 - 3f (per axis)
 
 	const float2 w0 = f * ((3.0 - f) * f - 3.0) + 1.0; // (1 - f)^3, before the 1/6 scale
-	const float2 w1 = (f2 * slope.xz + 4.0) * 0.166667;
-	const float2 w01 = w0 * 0.166667 + w1;
+	const float2 w1 = (f2 * slope.xz + 4.0) * OneSixth;
+	const float2 w01 = w0 * OneSixth + w1;
 	const float2 w2 = f * (f * slope.yw + 3.0) + 1.0;
-	const float2 w3 = (f * f2) * 0.166667;
-	const float2 w23 = w2 * 0.166667 + w3;
+	const float2 w3 = (f * f2) * OneSixth;
+	const float2 w23 = w2 * OneSixth + w3;
 	const float2 pos0 = texelBase + w1 / w01;
 	const float2 pos1 = texelBase + w3 / w23;
 
-	const float4 coordsTop = (float4(pos0.x, pos0.y, pos1.x, pos0.y) + float4(-1.5, -1.5, 0.5, -1.5)) * 0.000977;
-	const float4 coordsBottom = (float4(pos0.x, pos1.y, pos1.x, pos1.y) + float4(-1.5, 0.5, 0.5, 0.5)) * 0.000977;
+	const float4 coordsTop = (float4(pos0.x, pos0.y, pos1.x, pos0.y) + float4(-1.5, -1.5, 0.5, -1.5)) * LightmapAtlasTexelSize;
+	const float4 coordsBottom = (float4(pos0.x, pos1.y, pos1.x, pos1.y) + float4(-1.5, 0.5, 0.5, 0.5)) * LightmapAtlasTexelSize;
 	const float3 tap00 = uTex_tLightMapTexture.SampleLevel(uSampletLightMapTexture, coordsTop.xy, 0).rgb;
 	const float3 tap10 = uTex_tLightMapTexture.SampleLevel(uSampletLightMapTexture, coordsTop.zw, 0).rgb;
 	const float3 tap01 = uTex_tLightMapTexture.SampleLevel(uSampletLightMapTexture, coordsBottom.xy, 0).rgb;
@@ -61,6 +66,19 @@ float3 SampleLightmap(float2 uv)
 	return w01.y * row0 + w23.y * row1;
 }
 #endif
+
+// One dynamic light's contribution (unclamped, as the original)
+float3 DarkLightContribution(DarkLight light, float3 normal, float3 worldPos)
+{
+	const float3 toLight = light.position.xyz - worldPos;
+	const float nDotL = max(dot(normal, toLight), 0.0);
+	const float distanceSquared = dot(toLight, toLight);
+	const float remaining = light.position.w - distanceSquared;
+	const float inRange = remaining >= 0.0 ? 1.0 : 0.0;
+	const float denominator = max(distanceSquared * light.position.w, 0.0001);
+	const float attenuation = remaining * (inRange * light.color.w * nDotL) / denominator;
+	return attenuation * light.color.rgb;
+}
 
 #if TONEMAP_TYPE >= 1
 [earlydepthstencil] // For the boost mask writes, so only the visible surfaces write it (the shader neither discards nor writes depth: nothing else changes)
@@ -123,25 +141,24 @@ void main(
 		// Dynamic lights
 		float3 dynamic = 0.0;
 		uint lightBits = x5;
+#if TONEMAP_TYPE >= 1 // Walks the set bits only (lowest first, the same order and sum as the bit by bit walk), most pixels have 0-3 lights
+		while (lightBits != 0)
+		{
+			const uint lightIndex = firstbitlow(lightBits);
+			lightBits &= lightBits - 1;
+			dynamic += DarkLightContribution(lightsArray[lightIndex], v1.xyz, v2.xyz);
+		}
+#else
 		uint lightIndex = 0;
 		while (lightBits != 0)
 		{
 			[branch]
 			if (lightBits & 1)
-			{
-				const DarkLight light = lightsArray[lightIndex];
-				const float3 toLight = light.position.xyz - v2.xyz;
-				const float nDotL = max(dot(v1.xyz, toLight), 0.0);
-				const float distanceSquared = dot(toLight, toLight);
-				const float remaining = light.position.w - distanceSquared;
-				const float inRange = remaining >= 0.0 ? 1.0 : 0.0;
-				const float denominator = max(distanceSquared * light.position.w, 0.0001);
-				const float attenuation = remaining * (inRange * light.color.w * nDotL) / denominator;
-				dynamic += attenuation * light.color.rgb;
-			}
+				dynamic += DarkLightContribution(lightsArray[lightIndex], v1.xyz, v2.xyz);
 			lightIndex++;
 			lightBits >>= 1;
 		}
+#endif
 		lighting = dynamic + lightmap;
 #if TONEMAP_TYPE >= 1
 		vanillaLighting = dynamic + vanillaLightmap + animated;
@@ -152,12 +169,23 @@ void main(
 		lighting = 1.0;
 	}
 
+#if TONEMAP_TYPE >= 1
+	// Both incidence maps share the angle and the distance, only their max distance differs
+	float2 incidenceBase = 0.0;
+	if (uAlphaIncidenceMap == 1 || uColorIncidenceMap == 1)
+		incidenceBase = DarkIncidenceBase(v1, v2);
+#define ALPHA_INCIDENCE_COORDS DarkIncidenceCoordsFromBase(incidenceBase, uAlphaIncidenceMaxDist)
+#define COLOR_INCIDENCE_COORDS DarkIncidenceCoordsFromBase(incidenceBase, uColorIncidenceMaxDist)
+#else
+#define ALPHA_INCIDENCE_COORDS DarkIncidenceCoords(v1, v2, uAlphaIncidenceMaxDist)
+#define COLOR_INCIDENCE_COORDS DarkIncidenceCoords(v1, v2, uColorIncidenceMaxDist)
+#endif
 	float alphaIncidence = 1.0;
 	if (uAlphaIncidenceMap == 1)
-		alphaIncidence = uTex_tAlphaIncidenceMap.SampleLevel(uSampletAlphaIncidenceMap, DarkIncidenceCoords(v1, v2, uAlphaIncidenceMaxDist), 0).x;
+		alphaIncidence = uTex_tAlphaIncidenceMap.SampleLevel(uSampletAlphaIncidenceMap, ALPHA_INCIDENCE_COORDS, 0).x;
 	float3 colorIncidence = 1.0;
 	if (uColorIncidenceMap == 1)
-		colorIncidence = uTex_tColorIncidenceMap.SampleLevel(uSampletColorIncidenceMap, DarkIncidenceCoords(v1, v2, uColorIncidenceMaxDist), 0).xyz;
+		colorIncidence = uTex_tColorIncidenceMap.SampleLevel(uSampletColorIncidenceMap, COLOR_INCIDENCE_COORDS, 0).xyz;
 
 	float4 color = float4(colorIncidence, alphaIncidence) * base;
 	color *= float4(lighting, 1.0);

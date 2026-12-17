@@ -1,7 +1,7 @@
 // System Shock 2: 25th Anniversary Remaster - bloom prefilter ("PostProcess_Bloom", inferred to be the "r_bloom" bloom): keep the pixels brighter than the threshold.
 // Same as the Dark bloom prefilter: clamp the input back to the vanilla (8 bit) range so the bloom energy matches vanilla.
 #include "Includes/Common.hlsl"
-#include "Includes/HDR.hlsl"
+#include "Includes/DevFlags.hlsl" // "IsBypassed()"
 
 cbuffer PostProcess_Bloom : register(b0)
 {

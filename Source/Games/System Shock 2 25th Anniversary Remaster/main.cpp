@@ -33,6 +33,7 @@
 #include "mv_warp_test.h"
 #include "scene_depth.h"
 #include "super_resolution.h"
+#include "motion_blur.h"
 
 struct SS2GameDeviceData final : public GameDeviceData
 {
@@ -48,6 +49,8 @@ struct SS2GameDeviceData final : public GameDeviceData
    SS2SceneDepth::State scene_depth;
    // The upscaler's output texture and history bookkeeping (see "super_resolution.h")
    SS2SR::State super_resolution;
+   // The per object motion blur's textures (see "motion_blur.h")
+   SS2MotionBlur::State motion_blur;
 #if DEVELOPMENT
    // The motion vector acceptance test (see "mv_warp_test.h")
    SS2MVWarpTest::State mv_warp_test;
@@ -58,6 +61,7 @@ struct SS2GameDeviceData final : public GameDeviceData
    std::mutex resources_mutex;
 
    // Luma Bloom
+   ComPtr<ID3D11SamplerState> bloom_linear_sampler; // Linear clamp, bound at PS s2 for the final composites ("SS2_BLOOM_LINEAR_SAMPLER" in HDR.hlsl), created once
    bool has_drawn_luma_bloom = false;
    bool skipping_game_bloom = false;                  // Luma Bloom replaces the game's: its passes are skipped from its prefilter to the final composite
    ComPtr<ID3D11Texture2D> luma_bloom_source_texture; // Linear, Karis averaged scene (the bloom's input)
@@ -81,7 +85,7 @@ struct SS2GameDeviceData final : public GameDeviceData
    std::unordered_map<ID3D11Resource*, LightmapClippedDistance> lightmap_clipped_distances; // Keyed by the atlas, entries unused for a while are dropped in "OnPresent()"
 
    // HDR10 output: the game's draws on the swapchain go to this float texture instead (a 10 bit UNORM swapchain would clip the scene at SDR white),
-   // which the display composition reads (see "RedirectSwapchainDrawForHDR10()")
+   // which the display composition reads (see the HDR10 redirect in "OnDrawOrDispatch()")
    ComPtr<ID3D11Texture2D> hdr10_scene_texture;
    ComPtr<ID3D11RenderTargetView> hdr10_scene_rtv;
    ComPtr<ID3D11ShaderResourceView> hdr10_scene_srv;
@@ -110,19 +114,21 @@ struct SS2GameDeviceData final : public GameDeviceData
    ComPtr<ID3D11ShaderResourceView> ao_scene_copy_srv;
 
    // Boost mask: the world and objects shaders write, per pixel, how much of it their boosts above SDR white make up (HDR lighting, HDR reflections,
-   // emissives, see "WriteBoostMask()"), so the final composite's hue and saturation correction and the Luma Bloom source leave the boosts alone.
+   // emissives, see "WriteBoostMask()" in Includes/DarkMaterial.hlsl), so the Luma Bloom source leaves the boosts alone.
    // Same size as the scene.
    ComPtr<ID3D11Texture2D> boost_mask_texture;
    ComPtr<ID3D11UnorderedAccessView> boost_mask_uav;
    ComPtr<ID3D11ShaderResourceView> boost_mask_srv;
    uint64_t boost_mask_frame = UINT64_MAX;        // The frame it was cleared and written in
-   ID3D11Resource* scene_render_target = nullptr; // The world shader's render target this frame (only compared)
+   ComPtr<ID3D11Resource> scene_render_target; // The world shader's render target this frame (held: super resolution, motion blur and the warp test use it later in the frame), reset in "OnPresent()"
 };
 
 namespace
 {
    // Free texture slot of the final composites that add the bloom (they declare t0 scene and t1 bloom)
    constexpr UINT luma_bloom_slot = 2;
+   // Free sampler slot of the same composites (see "SS2_BLOOM_LINEAR_SAMPLER" in HDR.hlsl)
+   constexpr UINT bloom_linear_sampler_slot = 2;
    // Free texture slot of the world shader (it declares t0-t6)
    constexpr UINT lightmap_clipped_distance_slot = 7;
    // Gaussian sigma per bloom mip (in mip texels, so resolution independent). Wider than the Mass Effect Luma mod's { 1.5, 2, 2, 2, 1, 0.5 }:
@@ -147,11 +153,33 @@ namespace
    // HDR10 output: the float scene, read by the display composition (its HLSL hardcodes t64, see "Luma_SS2_DisplayComposition.hlsl").
    // A slot neither the game nor the core's composition (t0-t4) uses, so the binding from the frame's last swapchain draw lasts until "Present()".
    constexpr UINT hdr10_scene_slot = 64;
-   constexpr uint32_t dev_bypass_bloom_unboosted_source = 1u << 6; // "SS2_BYPASS_BLOOM_UNBOOSTED_SOURCE" in HDR.hlsl
+   constexpr uint32_t dev_bypass_bloom_unboosted_source = 1u << 6; // "SS2_BYPASS_BLOOM_UNBOOSTED_SOURCE" in Includes/DevFlags.hlsl
+   constexpr uint32_t dev_debug_show_boosts = 1u << 5;             // "SS2_DEBUG_SHOW_BOOSTS" in Includes/DevFlags.hlsl (also makes the boost mask be read)
 
    // The Dark material shaders (all replaced): world, lightmapped or unlit (bilinear and bicubic lightmap variants), and objects (plain and alpha tested)
-   constexpr uint32_t world_pixel_shader_hashes[] = {0x80336E8B, 0xA6CC80BC};
-   constexpr uint32_t objects_pixel_shader_hashes[] = {0xF9570072, 0xB93962EF};
+   constexpr uint32_t world_pixel_shader_hashes[] = {0x80336E8B, 0xA6CC80BC}; // shader_hash::world_lightmapped, world_lightmapped_bicubic
+   constexpr uint32_t objects_pixel_shader_hashes[] = {0xF9570072, 0xB93962EF}; // shader_hash::objects, objects_alpha_test
+
+   // The game's shaders the draw logic and the dev shader names refer to, spelled once
+   namespace shader_hash
+   {
+      constexpr uint32_t final_scene_bloom = 0x93E05B4E;       // Final composite: scene + bloom
+      constexpr uint32_t final_scene_bloom_gamma = 0x1F1F3F87; // Scene + bloom, in game gamma
+      constexpr uint32_t final_scene_gamma = 0xD6D950D3;       // Scene, in game gamma
+      constexpr uint32_t final_scene_copy = 0x63BCDC30;        // Scene copy (only the final composite when it writes the swapchain)
+      constexpr uint32_t bloom_prefilter_dark = 0x4BE50809;    // Dark bloom prefilter
+      constexpr uint32_t bloom_prefilter = 0x24B72854;
+      constexpr uint32_t bloom_blur_dark_gaussian = 0xE9016EBC; // "PostProcess_DarkGaussian" (no replacement file, identified by this name only)
+      constexpr uint32_t smaa_edge = 0xF86F9178;
+      constexpr uint32_t smaa_weights = 0x574B67AC; // No replacement file, identified by this name only
+      constexpr uint32_t smaa_blend = 0x0247DB4D;
+      constexpr uint32_t world_lightmapped = 0x80336E8B;
+      constexpr uint32_t world_lightmapped_bicubic = 0xA6CC80BC;
+      constexpr uint32_t objects = 0xF9570072;
+      constexpr uint32_t objects_alpha_test = 0xB93962EF;
+      constexpr uint32_t video_yuv_3_planes = 0x23763395;
+      constexpr uint32_t video_yuv_2_planes = 0xB7DA5C77;
+   } // namespace shader_hash
    // DEVELOPMENT slider: XeGTAO's darkness dial (visibility ^ power), to calibrate against the game's ASSAO live
    float g_xegtao_final_value_power = 1.f;
    // "Asset Highlight Boost": the boosts above SDR white (light pools, reflections, lamps and screens); off is vanilla
@@ -190,108 +218,6 @@ namespace
    constexpr float video_auto_hdr_on = 1.f;
    constexpr float video_deband_on = 0.5f;
 
-   // Highlight boosts scaled to the display ("UpdateAppliedHighlightBoosts()").
-   // The sliders are what the boosts do on the display they were tuned on. On any other peak or paper white, each boost's reference highlight (a white
-   // surface at the deepest light pool, the whitest reflection, the whitest lamp texel) is put at the same perceptual (PQ) position between paper white and
-   // the peak that it had there, after the highlight rolloff. The rolloff is strictly increasing, so it's inverted by bisection.
-   constexpr double highlight_boosts_reference_peak_nits = 1060.0;
-   constexpr double highlight_boosts_reference_paper_white_nits = 203.0;
-   constexpr uint32_t dev_bypass_highlight_boosts_peak_scaling = 1u << 7; // "SS2_BYPASS_HIGHLIGHT_BOOSTS_PEAK_SCALING" in HDR.hlsl
-   constexpr float reflection_boost_max = 2.f;                            // The slider's top (HDRReflections 1): the reflections' quadratic gets steep, 8 bit cube maps band above it
-
-   // Mirrors "FinalSceneToHDR()": "Tonemap::CInfinityRollOff::Apply()" by max channel, anchored at paper white (1), strength 1.5, in paper whites
-   double HighlightRolloff(double x, double peak)
-   {
-      constexpr double anchor = 1.0;
-      constexpr double strength = 1.5;
-      peak = (std::max)(peak, 1.001);
-      const double distance = x - anchor;
-      if (distance <= 0.0)
-         return x;
-      const double shoulder = peak - anchor;
-      const double inverse_position = shoulder / (strength * distance);
-      return anchor + shoulder / (strength * inverse_position + std::exp2(-inverse_position));
-   }
-   // The input that "HighlightRolloff()" maps to "y" (which must be below the peak)
-   double InverseHighlightRolloff(double y, double peak)
-   {
-      if (y <= 1.0)
-         return y;
-      double low = 1.0, high = 2.0;
-      while (HighlightRolloff(high, peak) < y && high < 1e6)
-         high *= 2.0;
-      for (int i = 0; i < 64; i++)
-      {
-         const double middle = 0.5 * (low + high);
-         (HighlightRolloff(middle, peak) < y ? low : high) = middle;
-      }
-      return 0.5 * (low + high);
-   }
-   double NitsToPQ(double nits)
-   {
-      constexpr double m1 = 2610.0 / 16384.0, m2 = 2523.0 / 4096.0 * 128.0, c1 = 3424.0 / 4096.0, c2 = 2413.0 / 4096.0 * 32.0, c3 = 2392.0 / 4096.0 * 32.0;
-      const double y = std::pow((std::max)(nits, 0.0) / 10000.0, m1);
-      return std::pow((c1 + c2 * y) / (1.0 + c3 * y), m2);
-   }
-   double PQToNits(double pq)
-   {
-      constexpr double m1 = 2610.0 / 16384.0, m2 = 2523.0 / 4096.0 * 128.0, c1 = 3424.0 / 4096.0, c2 = 2413.0 / 4096.0 * 32.0, c3 = 2392.0 / 4096.0 * 32.0;
-      const double p = std::pow((std::max)(pq, 0.0), 1.0 / m2);
-      return 10000.0 * std::pow((std::max)(p - c1, 0.0) / (c2 - c3 * p), 1.0 / m1);
-   }
-   // A highlight at "reference_scale" paper whites (before the rolloff) on the reference display, to the scale that lands at the same perceptual position
-   // between paper white and the peak on this one. 1 stays 1, and a display with no headroom gets no boost.
-   double ScaleHighlightToDisplay(double reference_scale, double peak_nits, double paper_white_nits)
-   {
-      if (reference_scale <= 1.0 || paper_white_nits <= 0.0)
-         return reference_scale;
-      const double peak = peak_nits / paper_white_nits;
-      if (peak <= 1.001)
-         return 1.0;
-      constexpr double reference_peak = highlight_boosts_reference_peak_nits / highlight_boosts_reference_paper_white_nits;
-      const double reference_nits = HighlightRolloff(reference_scale, reference_peak) * highlight_boosts_reference_paper_white_nits;
-      const double reference_paper_white_pq = NitsToPQ(highlight_boosts_reference_paper_white_nits);
-      const double position = (NitsToPQ(reference_nits) - reference_paper_white_pq) / (NitsToPQ(highlight_boosts_reference_peak_nits) - reference_paper_white_pq);
-      const double paper_white_pq = NitsToPQ(paper_white_nits);
-      const double target_nits = PQToNits(paper_white_pq + position * (NitsToPQ(peak_nits) - paper_white_pq));
-      return InverseHighlightRolloff(target_nits / paper_white_nits, peak);
-   }
-   // What the deepest light pools reach (in gamma space): "GetLightmapHDRScale()" at the 12 texel distance cap of "Luma_SS2_LightmapReconstruct.hlsl"
-   double DeepestLightPoolScale(double boost)
-   {
-      return boost > 0.0 ? 1.0 + boost * (1.0 - std::exp(-0.06 * 12.0 / boost)) : 1.0;
-   }
-
-   // The scene's gamma above SDR white (>= 1) to linear and back, as "DecodeForHDR()" and "EncodeLikeDisplayComposition()" do it there:
-   // with "GAMMA_CORRECTION_RANGE_TYPE" 1 the excess above 1 follows the vanilla curve (sRGB by default, which is ~4% brighter than gamma 2.2 at 1.5
-   // and ~14% at 3), unless "GAMMA_CORRECTION_TYPE" >= 2 (gamma 2.2 throughout).
-   bool SceneHighlightsAreSRGB()
-   {
-      return GetShaderDefineCompiledNumericalValue(GAMMA_CORRECTION_TYPE_HASH) < 2 && GetShaderDefineCompiledNumericalValue(VANILLA_ENCODING_TYPE_HASH) == 0;
-   }
-   double DecodeSceneHighlight(double gamma, bool srgb)
-   {
-      gamma = (std::max)(gamma, 1.0);
-      return srgb ? std::pow((gamma + 0.055) / 1.055, 2.4) : std::pow(gamma, 2.2);
-   }
-   double EncodeSceneHighlight(double linear, bool srgb)
-   {
-      linear = (std::max)(linear, 1.0);
-      return srgb ? 1.055 * std::pow(linear, 1.0 / 2.4) - 0.055 : std::pow(linear, 1.0 / 2.2);
-   }
-
-   // Mirrors "RemapEmissiveExcess()" in DarkMaterial.hlsl: the emissives' brightness above paper white ("excess", in paper whites) goes through
-   // e / (1 + curve * e), which leaves everything up to paper white as it is, has slope 1 there (no kink), and puts the whitest texels
-   // ("top_excess") where "UpdateAppliedHighlightBoosts()" wants them. Past them (only possible with an Illumination above 1) it continues linearly.
-   double RemapEmissiveExcess(double excess, double curve, double top_excess)
-   {
-      if (curve == 0.0 || excess <= 0.0)
-         return excess;
-      const double e = (std::min)(excess, top_excess);
-      const double denominator = 1.0 + curve * e;
-      return e / denominator + (excess - e) / (denominator * denominator);
-   }
-
    // The settings the game's shaders don't read: plain C++ state, saved in ReShade.ini like the others. The Applied* boosts carry the light pool,
    // reflection and emissive ones over to the shaders (see "UpdateAppliedHighlightBoosts()"), and "AmbientOcclusion" picks the AO the apply reads.
    struct SS2UserSettings
@@ -299,71 +225,31 @@ namespace
       float HDRLighting;        // 0-1: clipped lightmap reconstruction, boost 0-2 (the dome tends to 1 + boost; the 12 texel distance cap stops it at ~1.51x at 0.5, ~1.60x at 1)
       float HDRReflections;     // 0-1: cube map reflection expansion, max boost 0-2
       float EmissiveBrightness; // 1-4: linear scale of the self-illuminated objects' own light (1 = vanilla)
-      float EmissiveHighlights; // 1-10: linear brightness their whitest texels reach (1 = vanilla), see "GetEmissiveBoost()"
+      float EmissiveHighlights; // 1-10: linear brightness their whitest texels reach (1 = vanilla), see "GetEmissiveBoost()" in the shader includes
       float AmbientOcclusion;   // 0 = the game's ASSAO, 1 = XeGTAO (the user's toggle)
    };
    SS2UserSettings default_user_settings = {};
    SS2UserSettings user_settings = {};
 
-   // Sets the boosts the shaders apply ("Applied*"): none with the Asset Highlight Boost off, the tuned defaults with Auto Boost on, the sliders otherwise,
-   // carried over from the reference display to the current peak and paper white (all are 1:1 on the reference display).
-   // The light pools and reflections are boosted in the scene's gamma space, the emissives in linear.
-   void UpdateAppliedHighlightBoostsValues(const SS2UserSettings& user, CB::LumaGameSettings& settings, float peak_nits, float paper_white_nits, bool scale_to_display)
+   // Sets the boosts the shaders apply ("Applied*"), scene referred (the Prism tone mapper maps them to the display): none with the Asset Highlight Boost off,
+   // the tuned defaults with Auto Boost on, the sliders otherwise.
+   void UpdateAppliedHighlightBoostsValues(const SS2UserSettings& user, CB::LumaGameSettings& settings)
    {
       const SS2UserSettings& source = g_auto_highlight_boosts ? default_user_settings : user;
-      const double light_pool_boost = g_highlight_boosts ? source.HDRLighting * 2.0 : 0.0;
-      const double reflection_boost = g_highlight_boosts ? source.HDRReflections * 2.0 : 0.0;
-      const float emissive_brightness = g_highlight_boosts ? (std::max)(source.EmissiveBrightness, 1.f) : 1.f;
-      const float emissive_highlights = g_highlight_boosts ? (std::max)(source.EmissiveHighlights, 1.f) : 1.f;
-      settings.AppliedLightPoolBoost = float(light_pool_boost);
-      settings.AppliedReflectionBoost = float(reflection_boost);
-      settings.AppliedEmissiveBrightness = emissive_brightness;
-      settings.AppliedEmissiveHighlights = emissive_highlights;
-      settings.AppliedEmissiveExcessCurve = 0.f;
-      if (!scale_to_display)
-         return;
-      const bool srgb = SceneHighlightsAreSRGB();
+      settings.AppliedLightPoolBoost = g_highlight_boosts ? source.HDRLighting * 2.f : 0.f;
+      settings.AppliedReflectionBoost = g_highlight_boosts ? source.HDRReflections * 2.f : 0.f;
+      settings.AppliedEmissiveBrightness = g_highlight_boosts ? (std::max)(source.EmissiveBrightness, 1.f) : 1.f;
+      settings.AppliedEmissiveHighlights = g_highlight_boosts ? (std::max)(source.EmissiveHighlights, 1.f) : 1.f;
+   }
 
-      // Light pools: only ever lowered (raising the boost barely moves them, the 12 texel distance cap limits them). A lower boost keeps the edge slope.
-      if (light_pool_boost > 0.0)
-      {
-         const double reference_scale = DecodeSceneHighlight(DeepestLightPoolScale(light_pool_boost), srgb);
-         const double target_scale = ScaleHighlightToDisplay(reference_scale, peak_nits, paper_white_nits);
-         if (target_scale < reference_scale)
-         {
-            double low = 0.0, high = light_pool_boost;
-            for (int i = 0; i < 48; i++)
-            {
-               const double middle = 0.5 * (low + high);
-               (DecodeSceneHighlight(DeepestLightPoolScale(middle), srgb) < target_scale ? low : high) = middle;
-            }
-            settings.AppliedLightPoolBoost = float((std::max)(0.5 * (low + high), 1e-3)); // Never 0, which would be "off"
-         }
-      }
-      // Reflections: their whitest texel reaches (1 + boost) in gamma space
-      if (reflection_boost > 0.0)
-      {
-         const double target_scale = ScaleHighlightToDisplay(DecodeSceneHighlight(1.0 + reflection_boost, srgb), peak_nits, paper_white_nits);
-         settings.AppliedReflectionBoost = float(std::clamp(EncodeSceneHighlight(target_scale, srgb) - 1.0, 0.0, double(reflection_boost_max)));
-      }
-      // Emissives: the sliders' boost is applied as set (their whitest texels reach brightness * highlights in linear), then only what's above
-      // paper white is remapped, so the parts that stay below it (frames, housings, screen backgrounds) are the same on every display.
-      const double emissive_top_excess = double(emissive_brightness) * emissive_highlights - 1.0;
-      if (emissive_top_excess > 1e-4)
-      {
-         const double target_excess = (std::max)(ScaleHighlightToDisplay(1.0 + emissive_top_excess, peak_nits, paper_white_nits) - 1.0, 1e-4);
-         settings.AppliedEmissiveExcessCurve = float((emissive_top_excess / target_excess - 1.0) / emissive_top_excess);
-      }
+   // Carries the boosts over to "settings" (see "UpdateAppliedHighlightBoostsValues()"). Returns whether any Applied* value changed (the cbuffer then needs an upload).
+   bool UpdateAppliedHighlightBoosts(const SS2UserSettings& user, CB::LumaGameSettings& settings)
+   {
+      const CB::LumaGameSettings previous = settings;
+      UpdateAppliedHighlightBoostsValues(user, settings);
+      return std::memcmp(&previous, &settings, sizeof(settings)) != 0;
    }
 } // namespace
-
-// Carries the boosts over to "settings" (see "UpdateAppliedHighlightBoostsValues()"). Returns whether any Applied* value changed (the cbuffer then needs an upload).
-bool UpdateAppliedHighlightBoosts(const SS2UserSettings& user, CB::LumaGameSettings& settings, float peak_nits, float paper_white_nits, bool scale_to_display)
-{
-   const CB::LumaGameSettings previous = settings;
-   UpdateAppliedHighlightBoostsValues(user, settings, peak_nits, paper_white_nits, scale_to_display);
-   return std::memcmp(&previous, &settings, sizeof(settings)) != 0;
-}
 
 class SS2Game final : public Game
 {
@@ -478,11 +364,20 @@ class SS2Game final : public Game
       D3D11_TEXTURE2D_DESC atlas_desc;
       atlas_texture->GetDesc(&atlas_desc);
 
-      std::unique_lock resources_lock(game_device_data.resources_mutex);
-      auto& entry = game_device_data.lightmap_clipped_distances[atlas_resource.get()];
-      if (!entry.texture || entry.width != atlas_desc.Width || entry.height != atlas_desc.Height)
+      // The mutex is never held across the D3D11 creates (they raise ReShade resource events that could re-enter mod handlers): look up, create unlocked, publish
+      SS2GameDeviceData::LightmapClippedDistance* entry_ptr = nullptr;
       {
-         entry = {};
+         const std::lock_guard resources_lock(game_device_data.resources_mutex);
+         const auto it = game_device_data.lightmap_clipped_distances.find(atlas_resource.get());
+         if (it != game_device_data.lightmap_clipped_distances.end() && it->second.texture && it->second.width == atlas_desc.Width && it->second.height == atlas_desc.Height)
+         {
+            it->second.last_used_frame = game_device_data.frame;
+            entry_ptr = &it->second;
+         }
+      }
+      if (!entry_ptr)
+      {
+         SS2GameDeviceData::LightmapClippedDistance created;
          D3D11_TEXTURE2D_DESC desc = {};
          desc.Width = atlas_desc.Width;
          desc.Height = atlas_desc.Height;
@@ -491,21 +386,32 @@ class SS2Game final : public Game
          desc.Format = DXGI_FORMAT_R16_FLOAT;
          desc.SampleDesc.Count = 1;
          desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-         if (FAILED(native_device->CreateTexture2D(&desc, nullptr, entry.texture.put())) || FAILED(native_device->CreateUnorderedAccessView(entry.texture.get(), nullptr, entry.uav.put())) || FAILED(native_device->CreateShaderResourceView(entry.texture.get(), nullptr, entry.srv.put())))
+         const bool created_ok = SUCCEEDED(native_device->CreateTexture2D(&desc, nullptr, created.texture.put())) && SUCCEEDED(native_device->CreateUnorderedAccessView(created.texture.get(), nullptr, created.uav.put())) && SUCCEEDED(native_device->CreateShaderResourceView(created.texture.get(), nullptr, created.srv.put()));
+         const std::lock_guard resources_lock(game_device_data.resources_mutex);
+         if (!created_ok)
          {
             game_device_data.lightmap_clipped_distances.erase(atlas_resource.get());
             return nullptr;
          }
-         entry.atlas = atlas_resource;
-         entry.width = atlas_desc.Width;
-         entry.height = atlas_desc.Height;
+         created.atlas = atlas_resource;
+         created.width = atlas_desc.Width;
+         created.height = atlas_desc.Height;
+         created.last_used_frame = game_device_data.frame;
+         entry_ptr = &(game_device_data.lightmap_clipped_distances[atlas_resource.get()] = std::move(created)); // Replaces any stale entry (the old textures are released here)
       }
-      entry.last_used_frame = game_device_data.frame;
+      SS2GameDeviceData::LightmapClippedDistance& entry = *entry_ptr; // Only the render thread adds or removes entries (the draws below run without the lock)
 
-      resources_lock.unlock(); // The draws below run without it
       // An immutable atlas can't change, so it's computed once. Any other is computed once per frame, so lightmap updates are picked up
       // (it's ~1M texels with an early out on the not clipped ones).
       const bool atlas_immutable = atlas_desc.Usage == D3D11_USAGE_IMMUTABLE;
+      static bool logged_atlas_usage = false;
+      if (!logged_atlas_usage)
+      {
+         // To confirm whether the clipped distance pass runs once or every frame (a non immutable atlas is recomputed each frame)
+         logged_atlas_usage = true;
+         const std::string message = std::format("SS2: lightmap atlas {}x{} usage {} ({})", atlas_desc.Width, atlas_desc.Height, (int)atlas_desc.Usage, atlas_immutable ? "computed once" : "recomputed every frame");
+         reshade::log::message(reshade::log::level::info, message.c_str());
+      }
       ID3D11ComputeShader* const reconstruct_shader = reconstruct_cs->second.get();
       if (entry.last_computed_frame == UINT64_MAX || entry.computed_with != reconstruct_shader || (!atlas_immutable && entry.last_computed_frame != game_device_data.frame))
       {
@@ -532,6 +438,40 @@ class SS2Game final : public Game
          compute_state.Restore(native_device_context);
       }
       return entry.srv.get();
+   }
+
+   // The linear clamp sampler the final composites' bloom upscale reads through (4 bilinear fetches instead of 16 loads, see "SS2_BLOOM_LINEAR_SAMPLER" in HDR.hlsl).
+   // Created once, without the mutex held across the create.
+   static ID3D11SamplerState* GetBloomLinearSampler(ID3D11Device* native_device, SS2GameDeviceData& game_device_data)
+   {
+      {
+         const std::lock_guard lock(game_device_data.resources_mutex);
+         if (game_device_data.bloom_linear_sampler)
+            return game_device_data.bloom_linear_sampler.get();
+      }
+      D3D11_SAMPLER_DESC desc = {};
+      desc.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+      desc.AddressU = desc.AddressV = desc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+      desc.MipLODBias = 0.f;
+      desc.MaxAnisotropy = 1;
+      desc.ComparisonFunc = D3D11_COMPARISON_NEVER;
+      desc.MinLOD = 0.f;
+      desc.MaxLOD = D3D11_FLOAT32_MAX;
+      ComPtr<ID3D11SamplerState> sampler;
+      if (FAILED(native_device->CreateSamplerState(&desc, sampler.put())))
+      {
+         static bool logged = false;
+         if (!logged)
+         {
+            logged = true;
+            reshade::log::message(reshade::log::level::warning, "SS2: couldn't create the bloom linear sampler, the Luma Bloom upscale will sample nothing");
+         }
+         return nullptr;
+      }
+      const std::lock_guard lock(game_device_data.resources_mutex);
+      if (!game_device_data.bloom_linear_sampler)
+         game_device_data.bloom_linear_sampler = sampler;
+      return game_device_data.bloom_linear_sampler.get();
    }
 
    // Texture and resource of a 2D view (false for anything else)
@@ -825,15 +765,23 @@ public:
 
       default_user_settings.HDRLighting = user_settings.HDRLighting = 0.5f;                                         // The deepest lightmap disc centers up to ~1.51x (~2.5x brighter), see the slider's readout
       default_user_settings.HDRReflections = user_settings.HDRReflections = 0.5f;                                   // Cube map reflections up to 2x
-      default_luma_global_game_settings.HueCorrection = cb_luma_global_settings.GameSettings.HueCorrection = 0.75f; // Luma's suggested hue restoration sweet spot
-      default_luma_global_game_settings.ChrominanceCorrection = cb_luma_global_settings.GameSettings.ChrominanceCorrection = 0.75f;
-      default_luma_global_game_settings.ShoulderStrength = cb_luma_global_settings.GameSettings.ShoulderStrength = 1.f;
+      default_luma_global_game_settings.PrismHighlights = cb_luma_global_settings.GameSettings.PrismHighlights = 1.f;
+      default_luma_global_game_settings.PrismShadows = cb_luma_global_settings.GameSettings.PrismShadows = 0.72f;
+      default_luma_global_game_settings.PrismShadowSoftness = cb_luma_global_settings.GameSettings.PrismShadowSoftness = 0.56f;
+      default_luma_global_game_settings.PrismContrast = cb_luma_global_settings.GameSettings.PrismContrast = 1.075f;
+      default_luma_global_game_settings.PrismSaturation = cb_luma_global_settings.GameSettings.PrismSaturation = 1.f;
+      default_luma_global_game_settings.PrismHighlightSaturation = cb_luma_global_settings.GameSettings.PrismHighlightSaturation = 1.f;
+      default_luma_global_game_settings.PrismHighlightDefinition = cb_luma_global_settings.GameSettings.PrismHighlightDefinition = 1.f;
+      default_luma_global_game_settings.PrismBlowout = cb_luma_global_settings.GameSettings.PrismBlowout = 0.f;
+      default_luma_global_game_settings.PrismFlare = cb_luma_global_settings.GameSettings.PrismFlare = 0.f;
+      default_luma_global_game_settings.PrismWhiteClip = cb_luma_global_settings.GameSettings.PrismWhiteClip = 12.f; // Paper whites
+      default_luma_global_game_settings.PrismGamutGuard = cb_luma_global_settings.GameSettings.PrismGamutGuard = 1.f;
+      default_luma_global_game_settings.PrismPrimaries = cb_luma_global_settings.GameSettings.PrismPrimaries = 0.f;   // SS2 (authored)
       default_user_settings.EmissiveBrightness = user_settings.EmissiveBrightness = 1.f; // Vanilla
       default_user_settings.EmissiveHighlights = user_settings.EmissiveHighlights = 4.f; // Measured with a shader test: corridor lamp panels ~690 nits median, ~1300 at the 90th percentile (203 nits paper white, no correction)
-      // Set from the sliders every frame ("UpdateAppliedHighlightBoosts()"), these are their values on the reference display (1060 nits peak, 203 nits paper white)
+      // Set from the sliders every frame ("UpdateAppliedHighlightBoosts()"), scene referred (Prism maps them to the display)
       default_luma_global_game_settings.AppliedLightPoolBoost = cb_luma_global_settings.GameSettings.AppliedLightPoolBoost = 1.f;
       default_luma_global_game_settings.AppliedReflectionBoost = cb_luma_global_settings.GameSettings.AppliedReflectionBoost = 1.f;
-      default_luma_global_game_settings.AppliedEmissiveExcessCurve = cb_luma_global_settings.GameSettings.AppliedEmissiveExcessCurve = 0.f;
       default_luma_global_game_settings.AppliedEmissiveBrightness = cb_luma_global_settings.GameSettings.AppliedEmissiveBrightness = 1.f;
       default_luma_global_game_settings.AppliedEmissiveHighlights = cb_luma_global_settings.GameSettings.AppliedEmissiveHighlights = 4.f;
       default_luma_global_game_settings.SDRTonemap = cb_luma_global_settings.GameSettings.SDRTonemap = 0.f; // Off: SDR is the original's clipped look
@@ -850,11 +798,16 @@ public:
       native_shaders_definitions.emplace(SS2SpriteMotionVectors::kPixelShaderNames[1], ShaderDefinition{"Luma_SS2_SpriteMV", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "sprite_ps", {{"SS2_SPRITE_ALPHATEST", "1"}}});
       native_shaders_definitions.emplace("SS2 MV Fill CS"_h, ShaderDefinition{"Luma_SS2_MVFill", reshade::api::pipeline_subobject_type::compute_shader});
       native_shaders_definitions.emplace("SS2 Scene Depth CS"_h, ShaderDefinition{"Luma_SS2_SceneDepth", reshade::api::pipeline_subobject_type::compute_shader});
+      // The motion blur, a port of Kino/Motion (compute passes out of one file, picked by MB_PASS, see "motion_blur.h")
+      native_shaders_definitions.emplace("SS2 Motion Blur Velocity CS"_h, ShaderDefinition{"Luma_SS2_MotionBlur", reshade::api::pipeline_subobject_type::compute_shader, nullptr, nullptr, {{"MB_PASS", "0"}}});
+      native_shaders_definitions.emplace("SS2 Motion Blur TileMax CS"_h, ShaderDefinition{"Luma_SS2_MotionBlur", reshade::api::pipeline_subobject_type::compute_shader, nullptr, nullptr, {{"MB_PASS", "1"}}});
+      native_shaders_definitions.emplace("SS2 Motion Blur NeighborMax CS"_h, ShaderDefinition{"Luma_SS2_MotionBlur", reshade::api::pipeline_subobject_type::compute_shader, nullptr, nullptr, {{"MB_PASS", "2"}}});
+      native_shaders_definitions.emplace("SS2 Motion Blur Reconstruction CS"_h, ShaderDefinition{"Luma_SS2_MotionBlur", reshade::api::pipeline_subobject_type::compute_shader, nullptr, nullptr, {{"MB_PASS", "3"}}});
 #if DEVELOPMENT
       native_shaders_definitions.emplace("SS2 MV Warp Test CS"_h, ShaderDefinition{"Luma_SS2_MVWarpTest", reshade::api::pipeline_subobject_type::compute_shader});
 #endif
       // The display composition: Luma's (included unchanged) plus the HDR10 encoding and the output dithering ("Luma_SS2_DisplayComposition.hlsl")
-      // Its HDR10 variant (PQ, reading the mod's float scene) is swapped in once the swapchain is known to be HDR10 (see "RedirectSwapchainDrawForHDR10()"):
+      // Its HDR10 variant (PQ, reading the mod's float scene) is swapped in once the swapchain is known to be HDR10 (see the HDR10 redirect in "OnDrawOrDispatch()"):
       // the shaders compile at boot, before the display (and so the swapchain format) is known.
       native_shaders_definitions.erase(CompileTimeStringHash("Display Composition"));
       native_shaders_definitions.emplace(CompileTimeStringHash("Display Composition"), ShaderDefinition{"Luma_SS2_DisplayComposition", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, nullptr, {{"SS2_HDR10_OUTPUT", "0"}}});
@@ -889,13 +842,16 @@ public:
       };
 #if DEVELOPMENT
       Mcp::RegisterToggles({{"Scene Depth Composite", &SS2SceneDepth::g_toggle}});
+      Mcp::RegisterToggles({{"Motion Blur Debug", &SS2MotionBlur::g_debug}});
+      Mcp::RegisterCounters({{"mb.runs", &SS2MotionBlur::g_runs_last_frame}, {"mb.fps_factor_x100", &SS2MotionBlur::g_fps_factor_x100}});
+      Mcp::RegisterTextures({{"ss2.mb_velocity", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).motion_blur.velocity.get(); }}});
       Mcp::RegisterToggles({{"SR Jitter Flip X", &SS2SR::g_flip_jitter_x}, {"SR Jitter Flip Y", &SS2SR::g_flip_jitter_y}, {"SR MV Flip X", &SS2SR::g_flip_mv_x}, {"SR MV Flip Y", &SS2SR::g_flip_mv_y}});
       Mcp::RegisterCounters({{"sr.draws", &SS2SR::g_draws}, {"sr.resets", &SS2SR::g_resets}, {"sr.failures", &SS2SR::g_failures}});
       Mcp::RegisterCounters({{"depth.saved", &SS2SceneDepth::g_saved_last_frame}, {"depth.composited", &SS2SceneDepth::g_composited_last_frame}});
-      Mcp::RegisterTextures({{"ss2.world_depth", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).scene_depth.world_depth.get(); }}, {"ss2.scene_depth", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).scene_depth.scene_depth.get(); }}});
-      Mcp::RegisterToggles({{"MV Draws", &SS2MotionVectors::g_enable}, {"MV Fill", &SS2MotionFill::g_enable}});
+      Mcp::RegisterTextures({{"ss2.scene_depth", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).scene_depth.world_depth.get(); }}}); // The pass composites in place on the world depth
+      Mcp::RegisterToggles({{"MV Draws", &SS2MotionVectors::g_enable}, {"MV Fill", &SS2MotionFill::g_enable}, {"MV Force", &SS2MotionVectors::g_dev_force}, {"Sprite Diagnostics", &SS2SpriteHistory::g_diagnostics}});
       Mcp::RegisterCounters({{"mv.fill_runs", &SS2MotionFill::g_runs_last_frame}, {"mv.fill_at_clear", &SS2MotionFill::g_at_clear_last_frame}, {"mv.fill_at_prefilter", &SS2MotionFill::g_at_prefilter_last_frame}});
-      Mcp::RegisterCounters({{"mv.drawn", &SS2MotionVectors::g_drawn_last_frame}, {"mv.no_object_history", &SS2MotionVectors::g_no_object_history_last_frame}, {"mv.refused_target", &SS2MotionVectors::g_refused_target_last_frame}, {"mv.refused_depth", &SS2MotionVectors::g_refused_depth_last_frame}, {"mv.drawn_blended", &SS2MotionVectors::g_drawn_blended_last_frame}, {"mv.blend_clones", &SS2MotionVectors::g_blend_clones}, {"mv.passes", &SS2MotionVectors::g_passes_last_frame}, {"mv.pass1_drawn", &SS2MotionVectors::g_pass1_drawn_last_frame}, {"mv.refused_not_custom", &SS2MotionVectors::g_refused_not_custom_last_frame}});
+      Mcp::RegisterCounters({{"mv.drawn", &SS2MotionVectors::g_drawn_last_frame}, {"mv.no_object_history", &SS2MotionVectors::g_no_object_history_last_frame}, {"mv.refused_target", &SS2MotionVectors::g_refused_target_last_frame}, {"mv.refused_depth", &SS2MotionVectors::g_refused_depth_last_frame}, {"mv.drawn_blended", &SS2MotionVectors::g_drawn_blended_last_frame}, {"mv.blend_clones", &SS2MotionVectors::g_blend_clones}, {"mv.passes", &SS2MotionVectors::g_passes_last_frame}, {"mv.pass1_drawn", &SS2MotionVectors::g_pass1_drawn_last_frame}, {"mv.refused_not_custom", &SS2MotionVectors::g_refused_not_custom_last_frame}, {"mv.refused_mismatch", &SS2MotionVectors::g_refused_mismatch_last_frame}});
       Mcp::RegisterTextures({{"ss2.mv", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).motion_vectors.texture.get(); }}});
       Mcp::RegisterToggles({{"MV Warp Test", &SS2MVWarpTest::g_enable}, {"MV Jitter", &SS2Jitter::g_toggle}});
       Mcp::RegisterCounters({{"jitter.patched_writes", &SS2Jitter::g_patched_writes_last_frame}, {"jitter.skipped_ortho", &SS2Jitter::g_skipped_ortho_last_frame}, {"jitter.index", &SS2Jitter::g_index_last_frame}});
@@ -904,11 +860,7 @@ public:
       Mcp::RegisterCounters({{"mv.warp_runs", &SS2MVWarpTest::g_runs}});
       Mcp::RegisterTextures({{"ss2.mv_object_motion", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).motion_fill.object_motion.get(); }}});
       Mcp::RegisterTextures({{"ss2.mv_warp", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).mv_warp_test.output.get(); }}});
-#endif
-#if DEVELOPMENT
       Mcp::RegisterCounters({{"mv.prev_valid_md", &SS2MotionHistory::g_prev_valid_last_frame[0]}, {"mv.prev_valid_mm", &SS2MotionHistory::g_prev_valid_last_frame[1]}, {"mv.remap_valid_md", &SS2MotionHistory::g_remap_valid_last_frame[0]}, {"mv.remap_valid_mm", &SS2MotionHistory::g_remap_valid_last_frame[1]}, {"mv.resized", &SS2MotionHistory::g_resized_last_frame}, {"mv.buffer_mismatch", &SS2MotionHistory::g_buffer_mismatch_last_frame}, {"mv.camera_valid", &SS2MotionHistory::g_camera_valid_last_frame}, {"mv.camera_moved", &SS2MotionHistory::g_camera_moved_last_frame}, {"mv.cb_shadows", &SS2MotionHistory::g_cb_shadows_last_frame}});
-#endif
-#if DEVELOPMENT
       Mcp::RegisterCounters({{"mv.hook_installed", &SS2ObjectIdentity::g_hook_installed}, {"mv.uploads_md", &SS2ObjectIdentity::g_uploads_last_frame[0]}, {"mv.uploads_mm", &SS2ObjectIdentity::g_uploads_last_frame[1]}, {"mv.objects_md", &SS2ObjectIdentity::g_objects_last_frame[0]}, {"mv.objects_mm", &SS2ObjectIdentity::g_objects_last_frame[1]}, {"mv.matched", &SS2ObjectIdentity::g_matched_last_frame}, {"mv.no_history", &SS2ObjectIdentity::g_no_history_last_frame}, {"mv.dupes", &SS2ObjectIdentity::g_dupes_last_frame}, {"mv.invalid", &SS2ObjectIdentity::g_invalid_last_frame}, {"mv.unknown_this", &SS2ObjectIdentity::g_unknown_this_last_frame}});
       Mcp::RegisterCounters({{"mv.sprite_vertices", &SS2SpriteHistory::g_vertices_last_frame}, {"mv.sprite_bitmaps", &SS2SpriteHistory::g_bitmaps_last_frame}, {"mv.sprite_bitmaps_history", &SS2SpriteHistory::g_bitmaps_history_last_frame}, {"mv.sprite_groups", &SS2SpriteHistory::g_groups_last_frame}, {"mv.sprite_particles", &SS2SpriteHistory::g_particles_last_frame}, {"mv.sprite_relaunched", &SS2SpriteHistory::g_relaunched_last_frame}, {"mv.sprite_fit_bad", &SS2SpriteHistory::g_fit_bad_last_frame}, {"mv.sprite_outliers", &SS2SpriteHistory::g_outliers_last_frame}, {"mv.sprite_gt_samples", &SS2SpriteHistory::g_gt_samples_last_frame}, {"mv.sprite_gt_mean_milli", &SS2SpriteHistory::g_gt_mean_milli_last_frame}, {"mv.sprite_gt_max_milli", &SS2SpriteHistory::g_gt_max_milli_last_frame}, {"mv.sprite_hooks", &SS2SpriteHistory::g_hooks_installed}});
 #endif
@@ -938,36 +890,41 @@ public:
       device_data.game = new SS2GameDeviceData;
    }
 
-   // "GameDeviceData" has no virtual destructor, so the base delete doesn't run ours: release the mod's D3D objects of the motion history explicitly
+   // "GameDeviceData" has no virtual destructor, so the base delete wouldn't run ours (undefined behavior, and the mod's D3D members would leak):
+   // release the sub states, then delete through the real type here and hand the base a null pointer.
    void OnDestroyDeviceData(DeviceData& device_data) override
    {
       if (device_data.game)
       {
-         GetGameDeviceData(device_data).motion_history.Release();
-         GetGameDeviceData(device_data).motion_vectors.Release();
-         GetGameDeviceData(device_data).sprite_motion_vectors.Release();
-         GetGameDeviceData(device_data).motion_fill.Release();
-         GetGameDeviceData(device_data).scene_depth.Release();
-         GetGameDeviceData(device_data).super_resolution.Release();
+         auto& game_device_data = GetGameDeviceData(device_data);
+         game_device_data.motion_history.Release();
+         game_device_data.motion_vectors.Release();
+         game_device_data.sprite_motion_vectors.Release();
+         game_device_data.motion_fill.Release();
+         game_device_data.scene_depth.Release();
+         game_device_data.super_resolution.Release();
+         game_device_data.motion_blur.Release();
+         delete &game_device_data;
+         device_data.game = nullptr;
       }
       Game::OnDestroyDeviceData(device_data);
    }
 
-   // Whether the highlight boosts follow the display's peak and paper white ("UpdateAppliedHighlightBoosts()"), always in release builds
-   static bool ScaleHighlightBoostsToDisplay()
+   // The boosts above SDR white the Dark material shaders apply (with the Luma tonemap type, in HDR). Mirrored by "SceneBoostsActive()" in DarkMaterial.hlsl.
+   // The mask's only readers: the Luma Bloom source and the development "Show Boosted Surfaces" view
+   static bool MaskIsRead()
    {
+      bool read = cb_luma_global_settings.GameSettings.LumaBloom > 0.f;
 #if DEVELOPMENT
-      return (cb_luma_global_settings.GameSettings.DevBypassFlags & dev_bypass_highlight_boosts_peak_scaling) == 0;
-#else
-      return true;
+      read |= (cb_luma_global_settings.GameSettings.DevBypassFlags & dev_debug_show_boosts) != 0;
 #endif
+      return read;
    }
 
-   // The boosts above SDR white the Dark material shaders apply (with the Luma tonemap type, in HDR). Mirrored by "SceneBoostsActive()" in DarkMaterial.hlsl.
    static bool SceneBoostsActive(bool luma_tonemap)
    {
       const auto& settings = cb_luma_global_settings.GameSettings;
-      return luma_tonemap && cb_luma_global_settings.DisplayMode == DisplayModeType::HDR && (settings.AppliedLightPoolBoost > 0.f || settings.AppliedReflectionBoost > 0.f || settings.AppliedEmissiveBrightness > 1.f || settings.AppliedEmissiveHighlights > 1.f);
+      return luma_tonemap && cb_luma_global_settings.DisplayMode == DisplayModeType::HDR && (settings.AppliedLightPoolBoost > 0.f || settings.AppliedReflectionBoost > 0.f || settings.AppliedEmissiveBrightness > 1.f || settings.AppliedEmissiveHighlights > 1.f) && MaskIsRead();
    }
 
    // The boost mask for a world or objects draw: only when it draws to the scene (the world's render target this frame), cleared on the first one
@@ -975,24 +932,25 @@ public:
    static ID3D11UnorderedAccessView* GetBoostMask(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data, ID3D11Resource* render_target)
    {
       auto& game_device_data = GetGameDeviceData(device_data);
-      const std::lock_guard lock(game_device_data.resources_mutex);
-      if (!render_target || render_target != game_device_data.scene_render_target)
-         return nullptr;
+      // The mutex is never held across the D3D11 creates (see "GetLightmapClippedDistance()"): check under it, create unlocked, publish under it
+      D3D11_TEXTURE2D_DESC mask_desc = {};
+      bool has_mask = false;
+      {
+         const std::lock_guard lock(game_device_data.resources_mutex);
+         if (!render_target || render_target != game_device_data.scene_render_target.get())
+            return nullptr;
+         has_mask = game_device_data.boost_mask_texture != nullptr;
+         if (has_mask)
+            game_device_data.boost_mask_texture->GetDesc(&mask_desc);
+      }
       ComPtr<ID3D11Texture2D> rt_texture;
       if (FAILED(render_target->QueryInterface(rt_texture.put())))
          return nullptr;
       D3D11_TEXTURE2D_DESC rt_desc = {};
       rt_texture->GetDesc(&rt_desc);
 
-      D3D11_TEXTURE2D_DESC mask_desc = {};
-      if (game_device_data.boost_mask_texture)
-         game_device_data.boost_mask_texture->GetDesc(&mask_desc);
-      if (!game_device_data.boost_mask_texture || mask_desc.Width != rt_desc.Width || mask_desc.Height != rt_desc.Height)
+      if (!has_mask || mask_desc.Width != rt_desc.Width || mask_desc.Height != rt_desc.Height)
       {
-         game_device_data.boost_mask_texture.reset();
-         game_device_data.boost_mask_uav.reset();
-         game_device_data.boost_mask_srv.reset();
-         game_device_data.boost_mask_frame = UINT64_MAX;
          D3D11_TEXTURE2D_DESC desc = {};
          desc.Width = rt_desc.Width;
          desc.Height = rt_desc.Height;
@@ -1001,13 +959,22 @@ public:
          desc.Format = DXGI_FORMAT_R16_FLOAT;
          desc.SampleDesc.Count = 1;
          desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-         if (FAILED(native_device->CreateTexture2D(&desc, nullptr, game_device_data.boost_mask_texture.put())) || FAILED(native_device->CreateUnorderedAccessView(game_device_data.boost_mask_texture.get(), nullptr, game_device_data.boost_mask_uav.put())) || FAILED(native_device->CreateShaderResourceView(game_device_data.boost_mask_texture.get(), nullptr, game_device_data.boost_mask_srv.put())))
+         ComPtr<ID3D11Texture2D> texture;
+         ComPtr<ID3D11UnorderedAccessView> uav;
+         ComPtr<ID3D11ShaderResourceView> srv;
+         const bool created_ok = SUCCEEDED(native_device->CreateTexture2D(&desc, nullptr, texture.put())) && SUCCEEDED(native_device->CreateUnorderedAccessView(texture.get(), nullptr, uav.put())) && SUCCEEDED(native_device->CreateShaderResourceView(texture.get(), nullptr, srv.put()));
+         const std::lock_guard lock(game_device_data.resources_mutex);
+         game_device_data.boost_mask_frame = UINT64_MAX;
+         if (!created_ok)
          {
             game_device_data.boost_mask_texture.reset();
             game_device_data.boost_mask_uav.reset();
             game_device_data.boost_mask_srv.reset();
             return nullptr;
          }
+         game_device_data.boost_mask_texture = texture;
+         game_device_data.boost_mask_uav = uav;
+         game_device_data.boost_mask_srv = srv;
       }
       if (game_device_data.boost_mask_frame != game_device_data.frame)
       {
@@ -1028,14 +995,14 @@ public:
       return false;
    }
 
+   // Set while "OnDrawOrDispatch()" runs the draws it redirected to the float scene (they target the swapchain): the final composite check counts them as the swapchain
+   static inline thread_local bool s_redirected_from_swapchain = false;
+
    // HDR10 output: the swapchain is 10 bit UNORM, which clips at 1 (SDR white), while the game composes its scene on it before the display composition
    // (which encodes the output) runs: everything brighter than paper white would be lost. Its draws on the swapchain (the final composite, the videos,
    // menus without a scene) go to a float texture of the same size instead, which the display composition reads in place of the swapchain copy.
    // The UI isn't affected: the core already moves its draws to the UI texture before this runs. The float scene is cleared after every present,
    // as a frame without any of these draws would have shown the game's clear.
-   // Set while "OnDrawOrDispatch()" runs the draws it redirected to the float scene (they target the swapchain): the final composite check counts them as the swapchain
-   static inline thread_local bool s_redirected_from_swapchain = false;
-
    DrawOrDispatchOverrideType OnDrawOrDispatch(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, reshade::api::shader_stage stages, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, bool is_custom_pass, bool& updated_cbuffers, std::function<void()>* original_draw_dispatch_func) override
    {
       // Before anything else: the first draw of each model renderer and of the world records the state the motion vectors need (see "motion_history.h")
@@ -1048,30 +1015,33 @@ public:
       if (!g_output_hdr10_active || !original_draw_dispatch_func || (stages & reshade::api::shader_stage::all_graphics) == 0)
          return OnDrawOrDispatchSS2(native_device, native_device_context, cmd_list_data, device_data, stages, original_shader_hashes, is_custom_pass, updated_cbuffers, original_draw_dispatch_func);
 
+      // Only RTV 0 is fetched first (one AddRef): the other 7 and the depth view only for the draws that really go to the swapchain
+      bool targeting_swapchain = false;
+      ComPtr<ID3D11Texture2D> back_buffer;
+      {
+         ComPtr<ID3D11RenderTargetView> rtv0;
+         native_device_context->OMGetRenderTargets(1, rtv0.put(), nullptr);
+         if (rtv0)
+         {
+            ComPtr<ID3D11Resource> render_target;
+            rtv0->GetResource(render_target.put());
+            {
+               const std::shared_lock lock(device_data.mutex);
+               targeting_swapchain = render_target && device_data.back_buffers.contains((uint64_t)render_target.get());
+            }
+            if (targeting_swapchain)
+               render_target->QueryInterface(IID_PPV_ARGS(back_buffer.put()));
+         }
+      }
+
+      ID3D11RenderTargetView* const scene_rtv = targeting_swapchain && back_buffer ? GetHDR10SceneRTV(native_device, device_data, back_buffer.get()) : nullptr;
+      if (!scene_rtv)
+         return OnDrawOrDispatchSS2(native_device, native_device_context, cmd_list_data, device_data, stages, original_shader_hashes, is_custom_pass, updated_cbuffers, original_draw_dispatch_func);
+
       ID3D11RenderTargetView* rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
       ID3D11DepthStencilView* dsv = nullptr;
       native_device_context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, &dsv);
-      bool targeting_swapchain = false;
-      ComPtr<ID3D11Texture2D> back_buffer;
-      if (rtvs[0])
-      {
-         ComPtr<ID3D11Resource> render_target;
-         rtvs[0]->GetResource(render_target.put());
-         {
-            const std::shared_lock lock(device_data.mutex);
-            targeting_swapchain = render_target && device_data.back_buffers.contains((uint64_t)render_target.get());
-         }
-         if (targeting_swapchain)
-            render_target->QueryInterface(IID_PPV_ARGS(back_buffer.put()));
-      }
-
       DrawOrDispatchOverrideType result;
-      ID3D11RenderTargetView* const scene_rtv = targeting_swapchain && back_buffer ? GetHDR10SceneRTV(native_device, device_data, back_buffer.get()) : nullptr;
-      if (!scene_rtv)
-      {
-         result = OnDrawOrDispatchSS2(native_device, native_device_context, cmd_list_data, device_data, stages, original_shader_hashes, is_custom_pass, updated_cbuffers, original_draw_dispatch_func);
-      }
-      else
       {
          // The float scene can't be bound as a resource while it's drawn on
          ID3D11ShaderResourceView* const null_srv = nullptr;
@@ -1105,8 +1075,8 @@ public:
          // The display composition's HDR10 variant (compiled at boot like the default one, re-applied after shader reloads)
          auto& native_pixel_shaders = device_data.native_pixel_shaders;
          const std::unique_lock lock(s_mutex_shader_objects);
-         const auto hdr10_composition = native_pixel_shaders.find(CompileTimeStringHash("SS2 Display Composition HDR10"));
-         const auto composition = native_pixel_shaders.find(CompileTimeStringHash("Display Composition"));
+         const auto hdr10_composition = native_pixel_shaders.find("SS2 Display Composition HDR10"_h);
+         const auto composition = native_pixel_shaders.find("Display Composition"_h);
          if (hdr10_composition != native_pixel_shaders.end() && hdr10_composition->second && composition != native_pixel_shaders.end() && composition->second.get() != hdr10_composition->second.get())
          {
             composition->second = hdr10_composition->second;
@@ -1127,19 +1097,19 @@ public:
    ID3D11RenderTargetView* GetHDR10SceneRTV(ID3D11Device* native_device, DeviceData& device_data, ID3D11Texture2D* back_buffer)
    {
       auto& game_device_data = GetGameDeviceData(device_data);
-      const std::lock_guard lock(game_device_data.resources_mutex);
       D3D11_TEXTURE2D_DESC back_buffer_desc;
       back_buffer->GetDesc(&back_buffer_desc);
-      if (game_device_data.hdr10_scene_texture)
       {
-         D3D11_TEXTURE2D_DESC desc;
-         game_device_data.hdr10_scene_texture->GetDesc(&desc);
-         if (desc.Width == back_buffer_desc.Width && desc.Height == back_buffer_desc.Height)
-            return game_device_data.hdr10_scene_rtv.get();
-         game_device_data.hdr10_scene_rtv.reset();
-         game_device_data.hdr10_scene_srv.reset();
-         game_device_data.hdr10_scene_texture.reset();
+         const std::lock_guard lock(game_device_data.resources_mutex);
+         if (game_device_data.hdr10_scene_texture)
+         {
+            D3D11_TEXTURE2D_DESC desc;
+            game_device_data.hdr10_scene_texture->GetDesc(&desc);
+            if (desc.Width == back_buffer_desc.Width && desc.Height == back_buffer_desc.Height)
+               return game_device_data.hdr10_scene_rtv.get();
+         }
       }
+      // Created without the mutex held (see "GetLightmapClippedDistance()")
       D3D11_TEXTURE2D_DESC desc = {};
       desc.Width = back_buffer_desc.Width;
       desc.Height = back_buffer_desc.Height;
@@ -1149,13 +1119,21 @@ public:
       desc.SampleDesc.Count = 1;
       desc.Usage = D3D11_USAGE_DEFAULT;
       desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-      if (FAILED(native_device->CreateTexture2D(&desc, nullptr, game_device_data.hdr10_scene_texture.put())) || FAILED(native_device->CreateRenderTargetView(game_device_data.hdr10_scene_texture.get(), nullptr, game_device_data.hdr10_scene_rtv.put())) || FAILED(native_device->CreateShaderResourceView(game_device_data.hdr10_scene_texture.get(), nullptr, game_device_data.hdr10_scene_srv.put())))
+      ComPtr<ID3D11Texture2D> texture;
+      ComPtr<ID3D11RenderTargetView> rtv;
+      ComPtr<ID3D11ShaderResourceView> srv;
+      const bool created_ok = SUCCEEDED(native_device->CreateTexture2D(&desc, nullptr, texture.put())) && SUCCEEDED(native_device->CreateRenderTargetView(texture.get(), nullptr, rtv.put())) && SUCCEEDED(native_device->CreateShaderResourceView(texture.get(), nullptr, srv.put()));
+      const std::lock_guard lock(game_device_data.resources_mutex);
+      if (!created_ok)
       {
          game_device_data.hdr10_scene_rtv.reset();
          game_device_data.hdr10_scene_srv.reset();
          game_device_data.hdr10_scene_texture.reset();
          return nullptr;
       }
+      game_device_data.hdr10_scene_texture = texture;
+      game_device_data.hdr10_scene_rtv = rtv;
+      game_device_data.hdr10_scene_srv = srv;
       return game_device_data.hdr10_scene_rtv.get();
    }
 
@@ -1182,17 +1160,12 @@ public:
       const bool luma_tonemap = GetShaderDefineCompiledNumericalValue(tonemap_type_hash) >= 1; // The mod's own passes are only read by the Luma HDR tonemap type's shaders
 
       // The final scene composite variants (bloom on/off, in game gamma default/custom), the last scene pass before the UI
-      static const uint32_t final_composite_hashes[] = {
-         Shader::Hash_StrToNum("93E05B4E"), // Scene + bloom
-         Shader::Hash_StrToNum("1F1F3F87"), // Scene + bloom, gamma
-         Shader::Hash_StrToNum("D6D950D3"), // Scene, gamma
-         Shader::Hash_StrToNum("63BCDC30"), // Scene copy
-      };
+      static constexpr uint32_t final_composite_hashes[] = {shader_hash::final_scene_bloom, shader_hash::final_scene_bloom_gamma, shader_hash::final_scene_gamma, shader_hash::final_scene_copy};
       bool is_final_composite = false;
       for (uint32_t hash : final_composite_hashes)
          is_final_composite |= original_shader_hashes.Contains(hash, reshade::api::shader_stage::pixel);
       // The plain copy variant only counts when it writes the swapchain (the composites do): it might also be a generic copy
-      if (is_final_composite && original_shader_hashes.Contains(final_composite_hashes[3], reshade::api::shader_stage::pixel))
+      if (is_final_composite && original_shader_hashes.Contains(shader_hash::final_scene_copy, reshade::api::shader_stage::pixel))
       {
          ComPtr<ID3D11RenderTargetView> rtv;
          native_device_context->OMGetRenderTargets(1, rtv.put(), nullptr);
@@ -1220,7 +1193,12 @@ public:
 
          if (is_world)
          {
-            game_device_data.scene_render_target = render_target.get();
+            {
+               // The first world draw's target (the one the motion vectors and the scene depth view belong to), reset at present
+               const std::lock_guard lock(game_device_data.resources_mutex);
+               if (!game_device_data.scene_render_target)
+                  game_device_data.scene_render_target = render_target;
+            }
 
             // HDR lighting: bind the clipped distance of the lightmap atlas (null when off, the shader then skips it).
             // The shader only reads it in HDR with the Luma tonemap type, so it's only computed then.
@@ -1229,7 +1207,7 @@ public:
             native_device_context->PSSetShaderResources(lightmap_clipped_distance_slot, 1, &srv_distance);
          }
 
-         // Boost mask: opaque draws (no blending on the render target) replace what's behind them (u1), blended ones only add their boosts (u2)
+         // Boost mask: opaque draws (no blending on the render target) replace what's behind them (u2), blended ones only add their boosts (u3)
          ID3D11UnorderedAccessView* const uav_mask = scene_boosts ? GetBoostMask(native_device, native_device_context, device_data, render_target.get()) : nullptr;
          if (uav_mask)
          {
@@ -1263,49 +1241,115 @@ public:
 
       // Luma Bloom replaces the game's bloom, which the final composite then never samples: skip its prefilter and its blurs (they only feed it).
       // The blurs ("PostProcess_DarkGaussian") are only skipped between a skipped prefilter and the final composite, in case they're used elsewhere.
-      static const uint32_t bloom_prefilter_hashes[] = {Shader::Hash_StrToNum("4BE50809"), Shader::Hash_StrToNum("24B72854")};
-      static const uint32_t bloom_blur_hash = Shader::Hash_StrToNum("E9016EBC");
+      static constexpr uint32_t bloom_prefilter_hashes[] = {shader_hash::bloom_prefilter_dark, shader_hash::bloom_prefilter};
+      static constexpr uint32_t bloom_blur_hash = shader_hash::bloom_blur_dark_gaussian;
+      // The game's SMAA is skipped when super resolution ran (its blend becomes a copy, see its shader): edge detection and blend weights only feed the blend
+      static constexpr uint32_t smaa_edge_hash = shader_hash::smaa_edge;
+      static constexpr uint32_t smaa_weights_hash = shader_hash::smaa_weights;
+      static constexpr uint32_t smaa_blend_hash = shader_hash::smaa_blend;
+      // Once per frame passes (motion vector fill, depth composite, super resolution, motion blur) run at the first of these draws, the earliest points after the scene is complete:
+      // either bloom prefilter (frames with bloom), the SMAA edge pass, or a final composite (frames without bloom or SMAA). Whichever comes first wins, the per pass guards make the others no-ops.
+      uint32_t post_trigger_hash = 0;
+      for (uint32_t hash : {bloom_prefilter_hashes[0], bloom_prefilter_hashes[1], smaa_edge_hash})
+      {
+         if (original_shader_hashes.Contains(hash, reshade::api::shader_stage::pixel))
+            post_trigger_hash = hash;
+      }
+      if (post_trigger_hash == 0 && is_final_composite)
+      {
+         for (uint32_t hash : final_composite_hashes)
+         {
+            if (original_shader_hashes.Contains(hash, reshade::api::shader_stage::pixel))
+               post_trigger_hash = hash;
+         }
+      }
+      const bool post_trigger = post_trigger_hash != 0;
+      if (post_trigger && post_trigger_hash != shader_hash::bloom_prefilter_dark && !SS2MotionFill::g_ran_this_frame.load() && !SS2SR::g_ran_this_frame.load() && !SS2SceneDepth::g_composited_this_frame.load())
+      {
+         static bool logged_alt_trigger = false;
+         if (!logged_alt_trigger)
+         {
+            logged_alt_trigger = true;
+            const std::string message = std::format("SS2: once per frame passes triggered by shader 0x{:08X} (not the Dark bloom prefilter 0x4BE50809)", post_trigger_hash);
+            reshade::log::message(reshade::log::level::info, message.c_str());
+         }
+      }
+      // The four passes below (motion vector fill, scene depth composite, super resolution, motion blur) all empty the output merger and bind compute resources:
+      // the state is cached once before the first one that will actually run and restored once after the last, instead of one full cycle each. "pending" means the
+      // pass can run now (its consumer is on, its inputs are ready or being made by an earlier pass of this same draw): a draw where none can costs nothing.
+      ID3D11ComputeShader* fill_cs = nullptr;
+      ID3D11ComputeShader* depth_cs = nullptr;
+      ComPtr<ID3D11DepthStencilView> scene_dsv;
+      ComPtr<ID3D11Resource> scene_target; // The scene colour (the motion vector state's), read once under its lock
+      bool fill_pending = false, depth_pending = false, sr_pending = false, blur_pending = false;
+      if (post_trigger)
+      {
+         const auto fill_it = device_data.native_compute_shaders.find("SS2 MV Fill CS"_h);
+         const auto depth_it = device_data.native_compute_shaders.find("SS2 Scene Depth CS"_h);
+         fill_cs = fill_it != device_data.native_compute_shaders.end() ? fill_it->second.get() : nullptr;
+         depth_cs = depth_it != device_data.native_compute_shaders.end() ? depth_it->second.get() : nullptr;
+         {
+            const std::lock_guard lock(game_device_data.motion_vectors.mutex);
+            scene_dsv = game_device_data.motion_vectors.scene_dsv;
+            scene_target = game_device_data.motion_vectors.scene_resource; // The first world draw's target, the one the vectors and the depth view belong to
+         }
+         // The vectors hold this frame's sentinel (nothing may read them otherwise), and the fill is done or about to run (it fills every pixel no model or sprite drew)
+         const bool mv_active = SS2MotionVectors::IsActive() && game_device_data.motion_vectors.sentinel_cleared.load(std::memory_order_relaxed);
+         fill_pending = mv_active && SS2MotionFill::g_enable && !SS2MotionFill::g_ran_this_frame.load() && fill_cs && scene_dsv;
+         const bool mv_ready = mv_active && (SS2MotionFill::g_ran_this_frame.load() || fill_pending);
+         depth_pending = SS2SceneDepth::IsEnabled() && !SS2SceneDepth::g_composited_this_frame.load() && depth_cs && scene_dsv;
+         const bool depth_ready = SS2SceneDepth::g_composited_this_frame.load() || depth_pending;
+         sr_pending = !SS2SR::g_ran_this_frame.load() && scene_target && mv_ready && depth_ready && SS2SR::GetActiveInstance(device_data);
+         blur_pending = SS2MotionBlur::IsActive() && !SS2MotionBlur::g_ran_this_frame.load() && scene_target && mv_active && depth_ready;
+      }
+      const bool passes_pending = fill_pending || depth_pending || sr_pending || blur_pending;
+      DrawStateStack<DrawStateStackType::FullGraphics> passes_graphics_state;
+      DrawStateStack<DrawStateStackType::Compute> passes_compute_state;
+      if (passes_pending)
+      {
+         passes_graphics_state.Cache(native_device_context, device_data.uav_max_count);
+         passes_compute_state.Cache(native_device_context, device_data.uav_max_count);
+      }
       // Motion vector fill, if the mid frame depth clear didn't already run it this frame (before the acceptance test, which reads the vectors)
-      if (SS2MotionFill::g_enable && !SS2MotionFill::g_ran_this_frame.load() && original_shader_hashes.Contains(bloom_prefilter_hashes[0], reshade::api::shader_stage::pixel))
-      {
-         const auto fill_cs = device_data.native_compute_shaders.find("SS2 MV Fill CS"_h);
-         ComPtr<ID3D11DepthStencilView> fill_dsv;
-         {
-            const std::lock_guard lock(game_device_data.motion_vectors.mutex);
-            fill_dsv = game_device_data.motion_vectors.scene_dsv;
-         }
-         if (fill_cs != device_data.native_compute_shaders.end() && fill_dsv)
-            SS2MotionFill::Run(native_device, native_device_context, game_device_data.motion_history, game_device_data.motion_vectors, game_device_data.motion_fill, fill_cs->second.get(), fill_dsv.get(), device_data.uav_max_count, false);
-      }
+      if (fill_pending)
+         SS2MotionFill::Run(native_device, native_device_context, game_device_data.motion_history, game_device_data.motion_vectors, game_device_data.motion_fill, fill_cs, scene_dsv.get(), device_data.uav_max_count, false, true);
       // Scene depth composite (view model depth converted to the world's, over the depth saved before the mid frame clear), once per frame
-      if (SS2SceneDepth::IsEnabled() && !SS2SceneDepth::g_composited_this_frame.load() && original_shader_hashes.Contains(bloom_prefilter_hashes[0], reshade::api::shader_stage::pixel))
-      {
-         const auto depth_cs = device_data.native_compute_shaders.find("SS2 Scene Depth CS"_h);
-         ComPtr<ID3D11DepthStencilView> depth_dsv;
-         {
-            const std::lock_guard lock(game_device_data.motion_vectors.mutex);
-            depth_dsv = game_device_data.motion_vectors.scene_dsv;
-         }
-         if (depth_cs != device_data.native_compute_shaders.end() && depth_dsv)
-            SS2SceneDepth::Composite(native_device, native_device_context, game_device_data.motion_history, game_device_data.scene_depth, depth_cs->second.get(), depth_dsv.get(), device_data.uav_max_count);
-      }
+      if (depth_pending)
+         SS2SceneDepth::Composite(native_device, native_device_context, game_device_data.motion_history, game_device_data.scene_depth, depth_cs, scene_dsv.get());
       // Super resolution, once per frame right before the prefilter (after the depth composite and the motion vector fill above). The scene it leaves is anti aliased.
-      if (!SS2SR::g_ran_this_frame.load() && game_device_data.scene_render_target && original_shader_hashes.Contains(bloom_prefilter_hashes[0], reshade::api::shader_stage::pixel))
+      // With the motion blur coming next, its output is handed over to it (no copy into the scene first).
+      if (sr_pending && !SS2SR::g_ran_this_frame.load())
       {
-         ComPtr<ID3D11ShaderResourceView> mv_srv;
          ComPtr<ID3D11Texture2D> mv_texture;
          {
             const std::lock_guard lock(game_device_data.motion_vectors.mutex);
             mv_texture = game_device_data.motion_vectors.texture;
          }
+         const bool mv_valid = game_device_data.motion_vectors.sentinel_cleared.load(std::memory_order_relaxed) && SS2MotionFill::g_ran_this_frame.load();
          const SS2MotionHistory::Camera camera = SS2MotionHistory::GetCurrentCamera(game_device_data.motion_history);
          const SS2MotionHistory::Camera previous_camera = SS2MotionHistory::GetPreviousCamera(game_device_data.motion_history);
-         SS2SR::Run(native_device, native_device_context, device_data, game_device_data.super_resolution, game_device_data.scene_render_target, SS2SceneDepth::GetSceneDepthSRV(game_device_data.scene_depth), mv_texture.get(), camera, previous_camera, game_device_data.frame, device_data.uav_max_count);
+         SS2SR::Run(native_device, native_device_context, device_data, game_device_data.super_resolution, scene_target.get(), SS2SceneDepth::GetSceneDepthSRV(game_device_data.scene_depth), mv_texture.get(), mv_valid, camera, previous_camera, game_device_data.frame, &game_device_data.motion_history, blur_pending);
       }
-      // The game's SMAA is skipped when super resolution ran (its blend becomes a copy, see its shader): edge detection and blend weights only feed the blend
-      static const uint32_t smaa_edge_hash = Shader::Hash_StrToNum("F86F9178");
-      static const uint32_t smaa_weights_hash = Shader::Hash_StrToNum("574B67AC");
-      static const uint32_t smaa_blend_hash = Shader::Hash_StrToNum("0247DB4D");
+      // Motion blur, once per frame right after the super resolution (so it blurs the anti aliased image), before the prefilter. The scene it leaves is blurred.
+      if (blur_pending && !SS2MotionBlur::g_ran_this_frame.load())
+      {
+         ID3D11ComputeShader* blur_cs[4] = {};
+         static const uint32_t blur_cs_hashes[4] = {"SS2 Motion Blur Velocity CS"_h, "SS2 Motion Blur TileMax CS"_h, "SS2 Motion Blur NeighborMax CS"_h, "SS2 Motion Blur Reconstruction CS"_h};
+         for (int i = 0; i < 4; i++)
+         {
+            const auto it = device_data.native_compute_shaders.find(blur_cs_hashes[i]);
+            if (it != device_data.native_compute_shaders.end())
+               blur_cs[i] = it->second.get();
+         }
+         SS2MotionBlur::Run(native_device, native_device_context, game_device_data.motion_history, game_device_data.motion_vectors, game_device_data.scene_depth, game_device_data.motion_blur, scene_target.get(), SS2SR::GetPendingOutputSRV(game_device_data.super_resolution), blur_cs, game_device_data.frame);
+      }
+      if (passes_pending)
+      {
+         // The upscaler's output goes into the scene unless the blur took it as its source and wrote the scene itself
+         SS2SR::FlushOutput(native_device_context, game_device_data.super_resolution, scene_target.get(), blur_pending && SS2MotionBlur::g_ran_this_frame.load());
+         passes_compute_state.Restore(native_device_context);
+         passes_graphics_state.Restore(native_device_context);
+      }
       if (SS2SR::g_ran_this_frame.load() && (original_shader_hashes.Contains(smaa_edge_hash, reshade::api::shader_stage::pixel) || original_shader_hashes.Contains(smaa_weights_hash, reshade::api::shader_stage::pixel)))
          return DrawOrDispatchOverrideType::Skip;
       if (original_shader_hashes.Contains(smaa_blend_hash, reshade::api::shader_stage::pixel))
@@ -1319,7 +1363,7 @@ public:
       }
 #if DEVELOPMENT
       // Motion vector acceptance test, once per frame before the bloom prefilter (also when Luma Bloom then skips it)
-      if (SS2MVWarpTest::g_enable && game_device_data.scene_render_target && game_device_data.frame != game_device_data.mv_warp_test_frame && original_shader_hashes.Contains(bloom_prefilter_hashes[0], reshade::api::shader_stage::pixel))
+      if (SS2MVWarpTest::g_enable && game_device_data.scene_render_target.get() && game_device_data.frame != game_device_data.mv_warp_test_frame && post_trigger)
       {
          game_device_data.mv_warp_test_frame = game_device_data.frame;
          const auto warp_cs = device_data.native_compute_shaders.find("SS2 MV Warp Test CS"_h);
@@ -1329,14 +1373,14 @@ public:
             mv_srv = game_device_data.motion_vectors.srv;
          }
          if (warp_cs != device_data.native_compute_shaders.end())
-            SS2MVWarpTest::Run(native_device, native_device_context, game_device_data.mv_warp_test, game_device_data.scene_render_target, mv_srv.get(), game_device_data.motion_fill.object_motion_srv.get(), warp_cs->second.get(), device_data.sampler_state_linear.get());
+            SS2MVWarpTest::Run(native_device, native_device_context, game_device_data.mv_warp_test, game_device_data.scene_render_target.get(), mv_srv.get(), game_device_data.motion_fill.object_motion_srv.get(), warp_cs->second.get(), device_data.sampler_state_linear.get(), &game_device_data.motion_vectors);
       }
 #endif
       if (is_final_composite)
          game_device_data.skipping_game_bloom = false;
       else if (luma_tonemap && cb_luma_global_settings.GameSettings.LumaBloom > 0.f)
       {
-         if (original_shader_hashes.Contains(bloom_prefilter_hashes[0], reshade::api::shader_stage::pixel) || original_shader_hashes.Contains(bloom_prefilter_hashes[1], reshade::api::shader_stage::pixel))
+         if (original_shader_hashes.Contains(shader_hash::bloom_prefilter_dark, reshade::api::shader_stage::pixel) || original_shader_hashes.Contains(shader_hash::bloom_prefilter, reshade::api::shader_stage::pixel))
          {
             game_device_data.skipping_game_bloom = true;
             return DrawOrDispatchOverrideType::Skip;
@@ -1347,7 +1391,7 @@ public:
 
       // Luma Bloom: only the composites that add the game's bloom use it (the game's bloom setting turned off means no bloom either way),
       // and only with the Luma tonemap type (the vanilla composites never sample it)
-      const bool is_bloom_composite = original_shader_hashes.Contains(final_composite_hashes[0], reshade::api::shader_stage::pixel) || original_shader_hashes.Contains(final_composite_hashes[1], reshade::api::shader_stage::pixel);
+      const bool is_bloom_composite = original_shader_hashes.Contains(shader_hash::final_scene_bloom, reshade::api::shader_stage::pixel) || original_shader_hashes.Contains(shader_hash::final_scene_bloom_gamma, reshade::api::shader_stage::pixel);
       if (is_bloom_composite)
       {
          const bool luma_bloom = luma_tonemap && cb_luma_global_settings.GameSettings.LumaBloom > 0.f;
@@ -1359,6 +1403,27 @@ public:
          // Bound every time, null included (the shader only samples it with Luma Bloom on): a stale slot would sample garbage
          ID3D11ShaderResourceView* const srv_bloom = luma_bloom ? game_device_data.srv_luma_bloom.get() : nullptr;
          native_device_context->PSSetShaderResources(luma_bloom_slot, 1, &srv_bloom);
+
+         // The upscale reads the bloom (Luma's or the game's) through a linear clamp sampler at s2 whenever the Luma tonemap type is on (see "SS2_BLOOM_LINEAR_SAMPLER" in HDR.hlsl):
+         // bound for this draw only, the game's s2 is put back after it
+         ID3D11SamplerState* const bloom_sampler = luma_tonemap && original_draw_dispatch_func ? GetBloomLinearSampler(native_device, game_device_data) : nullptr;
+         if (bloom_sampler)
+         {
+            ComPtr<ID3D11SamplerState> previous_sampler;
+            native_device_context->PSGetSamplers(bloom_linear_sampler_slot, 1, previous_sampler.put());
+            native_device_context->PSSetSamplers(bloom_linear_sampler_slot, 1, &bloom_sampler);
+            // What the core does before the draws it lets through (see "OnDraw_Custom()")
+            if (is_custom_pass && !updated_cbuffers)
+            {
+               SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaSettings);
+               SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaData);
+               updated_cbuffers = true;
+            }
+            (*original_draw_dispatch_func)();
+            ID3D11SamplerState* const restored_sampler = previous_sampler.get();
+            native_device_context->PSSetSamplers(bloom_linear_sampler_slot, 1, &restored_sampler);
+            return DrawOrDispatchOverrideType::Replaced;
+         }
       }
 
       // Ambient occlusion: XeGTAO replaces the game's ASSAO. The first pass (it writes the full resolution normals) still runs, and decides
@@ -1402,7 +1467,7 @@ public:
          // Depth writing sprites and particles too (the game's DarkWS draws, see "sprite_motion_vectors.h")
          if (SS2SpriteMotionVectors::TryDraw(native_device, native_device_context, device_data, game_device_data.motion_history, game_device_data.motion_vectors, game_device_data.sprite_motion_vectors, original_shader_hashes, *original_draw_dispatch_func) == DrawOrDispatchOverrideType::Replaced)
             return DrawOrDispatchOverrideType::Replaced;
-         const auto before_draw = [&]()
+         const auto before_draw_setup = [&]()
          {
             if (is_custom_pass && !updated_cbuffers)
             {
@@ -1411,6 +1476,11 @@ public:
                updated_cbuffers = true;
             }
          };
+         // One pointer captured: the std::function stays in its small buffer, instead of a heap allocation per draw for the seven references of the lambda above
+         // Empty (nothing to do) unless this draw still has to upload the Luma buffers: the model draw path only calls it when set
+         const std::function<void()> before_draw = (is_custom_pass && !updated_cbuffers) ? std::function<void()>([setup = &before_draw_setup]()
+                                                                                                                   { (*setup)(); })
+                                                                                         : std::function<void()>();
          return SS2MotionVectors::TryDraw(native_device, native_device_context, game_device_data.motion_history, game_device_data.motion_vectors, cmd_list_data, original_shader_hashes, *original_draw_dispatch_func, before_draw);
       }
 
@@ -1420,14 +1490,22 @@ public:
    {
       SS2ObjectIdentity::OnFramePresented();
       auto& game_device_data = GetGameDeviceData(device_data);
+      const bool world_seen = SS2MotionVectors::g_world_seen.load(); // A scene was drawn this frame (read before its present resets it)
       SS2SpriteHistory::OnFramePresented(&game_device_data.motion_history);
       SS2MotionHistory::OnPresent(native_device, game_device_data.motion_history);
       SS2MotionVectors::OnPresent(game_device_data.motion_vectors);
       SS2SpriteMotionVectors::OnPresent(game_device_data.sprite_motion_vectors);
       SS2MotionFill::OnPresent();
-      const bool sr_active = SS2SR::OnPresent(device_data); // Before the jitter: it asks for the next frame's jitter and scene depth
+      const bool sr_active = SS2SR::OnPresent(device_data, world_seen);
+      // What the consumers need next frame, assigned once here: the motion vectors and the scene depth for either consumer, the jitter while the upscaler runs, the view model mask for the blur
+      const bool blur_active = SS2MotionBlur::IsActive();
+      SS2Jitter::g_requested = SS2SR::g_jitter_wanted;
+      SS2SceneDepth::g_requested = sr_active || blur_active;
+      SS2SceneDepth::g_mask_requested = blur_active;
+      SS2MotionVectors::g_requested = sr_active || blur_active || SS2SceneDepth::g_toggle; // The depth composite needs the vectors' "scene_dsv" (also for its DEVELOPMENT toggle alone)
       SS2Jitter::OnPresent(float(device_data.output_resolution.x), float(device_data.output_resolution.y));
-      SS2SceneDepth::OnPresent();
+      SS2SceneDepth::OnPresent(game_device_data.scene_depth);
+      SS2MotionBlur::OnPresent(game_device_data.motion_blur);
 
       // Release visible summary of the motion vector system (all builds), once every 600 frames, last finished frame's values
       {
@@ -1435,13 +1513,13 @@ public:
          if (++summary_frame % 600 == 0)
          {
             const std::string summary = std::format(
-               "[SS2 MV] identity hook {}, objects matched {} no history {}, model MV draws {} (blended {}, no object history {}) refused {} (target {}, depth {}, not custom {}), fill runs {} (at clear {}, at prefilter {}), camera valid {}, jitter {} (phases {}, patched writes {}), sprite hooks {}/7, sprite draws {}/{} eligible (no history {}), scene depth composites {}, super resolution {} (ran {}, draws {}, resets {}, failures {})",
+               "[SS2 MV] identity hook {}, objects matched {} no history {}, model MV draws {} (blended {}, no object history {}) refused {} (target {}, depth {}, not custom {}, mismatch {}), fill runs {} (at clear {}, at prefilter {}), camera valid {} (differs from the pass record {}), jitter {} (phases {}, patched writes {}), sprite hooks {}/7, sprite draws {}/{} eligible (no history {}), scene depth composites {}, super resolution {} (ran {}, draws {}, resets {}, failures {})",
                SS2ObjectIdentity::g_hook_installed, SS2ObjectIdentity::g_matched_last_frame, SS2ObjectIdentity::g_no_history_last_frame,
                SS2MotionVectors::g_drawn_last_frame, SS2MotionVectors::g_drawn_blended_last_frame, SS2MotionVectors::g_no_object_history_last_frame,
-               SS2MotionVectors::g_refused_target_last_frame + SS2MotionVectors::g_refused_depth_last_frame + SS2MotionVectors::g_refused_not_custom_last_frame,
-               SS2MotionVectors::g_refused_target_last_frame, SS2MotionVectors::g_refused_depth_last_frame, SS2MotionVectors::g_refused_not_custom_last_frame,
+               SS2MotionVectors::g_refused_target_last_frame + SS2MotionVectors::g_refused_depth_last_frame + SS2MotionVectors::g_refused_not_custom_last_frame + SS2MotionVectors::g_refused_mismatch_last_frame,
+               SS2MotionVectors::g_refused_target_last_frame, SS2MotionVectors::g_refused_depth_last_frame, SS2MotionVectors::g_refused_not_custom_last_frame, SS2MotionVectors::g_refused_mismatch_last_frame,
                SS2MotionFill::g_runs_last_frame, SS2MotionFill::g_at_clear_last_frame, SS2MotionFill::g_at_prefilter_last_frame,
-               SS2MotionHistory::g_camera_valid_last_frame, SS2Jitter::IsActive(), SS2Jitter::GetJitterPhases(), SS2Jitter::g_patched_writes_last_frame, SS2SpriteHistory::g_hooks_installed,
+               SS2MotionHistory::g_camera_valid_last_frame, SS2MotionVectors::g_camera_differs_last_frame, SS2Jitter::IsActive(), SS2Jitter::GetJitterPhases(), SS2Jitter::g_patched_writes_last_frame, SS2SpriteHistory::g_hooks_installed,
                SS2SpriteMotionVectors::g_drawn_last_frame, SS2SpriteMotionVectors::g_eligible_last_frame, SS2SpriteMotionVectors::g_no_history_last_frame,
                SS2SceneDepth::g_composited_last_frame, sr_active, SS2SR::g_ran_last_frame, SS2SR::g_draws, SS2SR::g_resets, SS2SR::g_failures);
             reshade::log::message(reshade::log::level::info, summary.c_str());
@@ -1451,7 +1529,10 @@ public:
       device_data.has_drawn_main_post_processing = false;
       game_device_data.has_drawn_luma_bloom = false;
       game_device_data.skipping_game_bloom = false;
-      game_device_data.scene_render_target = nullptr;
+      {
+         const std::lock_guard lock(game_device_data.resources_mutex);
+         game_device_data.scene_render_target.reset();
+      }
       // Release the lightmap entries of atlases not drawn for ~5 seconds (levels change atlases, and each entry keeps its atlas alive)
       {
          const std::lock_guard lock(game_device_data.resources_mutex);
@@ -1473,8 +1554,8 @@ public:
          native_device_context->ClearRenderTargetView(game_device_data.hdr10_scene_rtv.get(), black);
       }
 
-      // The highlight boosts follow the peak and paper white (uploaded with the next frame's settings)
-      if (UpdateAppliedHighlightBoosts(user_settings, cb_luma_global_settings.GameSettings, cb_luma_global_settings.ScenePeakWhite, cb_luma_global_settings.ScenePaperWhite, ScaleHighlightBoostsToDisplay()))
+      // The highlight boosts follow the sliders (uploaded with the next frame's settings)
+      if (UpdateAppliedHighlightBoosts(user_settings, cb_luma_global_settings.GameSettings))
          device_data.cb_luma_global_settings_dirty = true;
    }
 
@@ -1488,9 +1569,18 @@ public:
       reshade::get_config_value(runtime, NAME, "HDRReflections", user_settings.HDRReflections);
       reshade::get_config_value(runtime, NAME, "EmissiveBrightness", user_settings.EmissiveBrightness);
       reshade::get_config_value(runtime, NAME, "EmissiveHighlights", user_settings.EmissiveHighlights);
-      reshade::get_config_value(runtime, NAME, "HueCorrection", cb_luma_global_settings.GameSettings.HueCorrection);
-      reshade::get_config_value(runtime, NAME, "ChrominanceCorrection", cb_luma_global_settings.GameSettings.ChrominanceCorrection);
-      reshade::get_config_value(runtime, NAME, "ShoulderStrength", cb_luma_global_settings.GameSettings.ShoulderStrength);
+      reshade::get_config_value(runtime, NAME, "PrismHighlights", cb_luma_global_settings.GameSettings.PrismHighlights);
+      reshade::get_config_value(runtime, NAME, "PrismShadows", cb_luma_global_settings.GameSettings.PrismShadows);
+      reshade::get_config_value(runtime, NAME, "PrismShadowSoftness", cb_luma_global_settings.GameSettings.PrismShadowSoftness);
+      reshade::get_config_value(runtime, NAME, "PrismContrast", cb_luma_global_settings.GameSettings.PrismContrast);
+      reshade::get_config_value(runtime, NAME, "PrismSaturation", cb_luma_global_settings.GameSettings.PrismSaturation);
+      reshade::get_config_value(runtime, NAME, "PrismHighlightSaturation", cb_luma_global_settings.GameSettings.PrismHighlightSaturation);
+      reshade::get_config_value(runtime, NAME, "PrismHighlightDefinition", cb_luma_global_settings.GameSettings.PrismHighlightDefinition);
+      reshade::get_config_value(runtime, NAME, "PrismBlowout", cb_luma_global_settings.GameSettings.PrismBlowout);
+      reshade::get_config_value(runtime, NAME, "PrismFlare", cb_luma_global_settings.GameSettings.PrismFlare);
+      reshade::get_config_value(runtime, NAME, "PrismWhiteClip", cb_luma_global_settings.GameSettings.PrismWhiteClip);
+      reshade::get_config_value(runtime, NAME, "PrismGamutGuard", cb_luma_global_settings.GameSettings.PrismGamutGuard);
+      reshade::get_config_value(runtime, NAME, "PrismPrimaries", cb_luma_global_settings.GameSettings.PrismPrimaries);
 #if DEVELOPMENT // Always on in release builds (no setting)
       reshade::get_config_value(runtime, NAME, "VideoDeband", cb_luma_global_settings.GameSettings.VideoDeband);
       reshade::get_config_value(runtime, NAME, "VideoBicubicChroma", cb_luma_global_settings.GameSettings.VideoBicubicChroma);
@@ -1504,13 +1594,26 @@ public:
       reshade::get_config_value(runtime, NAME, "EnthusiastTooltips", g_enthusiast_tooltips);
       reshade::get_config_value(runtime, NAME, "SDRTonemap", cb_luma_global_settings.GameSettings.SDRTonemap);
       reshade::get_config_value(runtime, NAME, "Dithering", cb_luma_global_settings.GameSettings.Dithering);
+      reshade::get_config_value(runtime, NAME, "MotionBlur", SS2MotionBlur::g_mode);
+      reshade::get_config_value(runtime, NAME, "MotionBlurShutter", SS2MotionBlur::g_shutter);
+      reshade::get_config_value(runtime, NAME, "MotionBlurQuality", SS2MotionBlur::g_quality);
+      reshade::get_config_value(runtime, NAME, "MotionBlurFrameRateIndependent", SS2MotionBlur::g_frame_rate_independent);
+      reshade::get_config_value(runtime, NAME, "MotionBlurObjectStrength", SS2MotionBlur::g_object_strength);
+      reshade::get_config_value(runtime, NAME, "MotionBlurCameraStrength", SS2MotionBlur::g_camera_strength);
+      reshade::get_config_value(runtime, NAME, "MotionBlurMaxRadius", SS2MotionBlur::g_max_radius);
+      SS2MotionBlur::g_object_strength = std::clamp(SS2MotionBlur::g_object_strength, 0.f, 4.f);
+      SS2MotionBlur::g_camera_strength = std::clamp(SS2MotionBlur::g_camera_strength, 0.f, 2.f);
+      SS2MotionBlur::g_max_radius = std::clamp(SS2MotionBlur::g_max_radius, 2.f, 10.f);
+      SS2MotionBlur::g_mode = std::clamp(SS2MotionBlur::g_mode, 0, 2);
+      SS2MotionBlur::g_shutter = std::clamp(SS2MotionBlur::g_shutter, 0.f, 360.f);
+      SS2MotionBlur::g_quality = std::clamp(SS2MotionBlur::g_quality, 0, SS2MotionBlur::kQualityCount - 1);
 
       // Older configs: the video Auto HDR and deband were sliders, the ambient occlusion was a choice of 3 (any of ours is now XeGTAO)
       auto& game_settings = cb_luma_global_settings.GameSettings;
       user_settings.AmbientOcclusion = user_settings.AmbientOcclusion > 0.f ? 1.f : 0.f;
       game_settings.VideoAutoHDR = game_settings.VideoAutoHDR > 0.f ? video_auto_hdr_on : 0.f;
       game_settings.VideoDeband = game_settings.VideoDeband > 0.f ? video_deband_on : 0.f;
-      UpdateAppliedHighlightBoosts(user_settings, game_settings, cb_luma_global_settings.ScenePeakWhite, cb_luma_global_settings.ScenePaperWhite, ScaleHighlightBoostsToDisplay());
+      UpdateAppliedHighlightBoosts(user_settings, game_settings);
    }
 
    void DrawImGuiSettings(DeviceData& device_data) override
@@ -1565,104 +1668,104 @@ public:
          "The game's assets stop at SDR white: 8-bit emissive textures, 8-bit (or BC7) cube map reflections and a lightmap baked clipped.\n"
          "This extends each one above paper white where it clipped, hue preserving and in linear light: the lightmap from the shape of its clipped discs,\n"
          "the reflections at the top of their range, and emissives by texel brightness and by how deep the texel sits in the texture's bright area.\n"
-         "The boosted share of each pixel is tracked, so the hue and saturation correction and the bloom treat it separately. Off is vanilla.");
+         "The boosted share of each pixel is tracked, so the bloom treats it separately. Off is vanilla.");
       if (g_highlight_boosts)
       {
          if (ImGui::Checkbox("Auto Boost##AutoHighlightBoosts", &g_auto_highlight_boosts))
             bool_setting_changed(g_auto_highlight_boosts, "AutoHighlightBoosts");
-         tooltip("Uses tuned amounts and adapts them to your display's peak brightness, so highlights look equally strong on dimmer and brighter HDR displays.\n"
+         tooltip("Uses tuned amounts for the boosts instead of the sliders below.\n"
                  "Turn it off to set each boost yourself.",
-            "Uses the tuned defaults (lamp highlights 4x, reflections and light pools 0.5) and carries them over to your peak and paper white:\n"
-            "each boost's brightest highlight keeps the perceptual (PQ) position between paper white and peak it has on the reference display\n"
-            "(1060 nits peak, 203 nits paper white), found through the inverse of the highlight rolloff. Manual values are carried over the same way.\n"
-            "Light pools are only ever reduced, lamps only change above paper white.");
+            "Uses the tuned defaults (lamp highlights 4x, reflections and light pools 0.5), scene referred: the Prism tone mapper maps them to your display.\n"
+            "Turn it off to use the sliders below.");
       }
       if (g_highlight_boosts && !g_auto_highlight_boosts)
       {
-         // The boosts on this display (the sliders are their values on the reference display), for the readouts: what the brightest parts reach on it, after the highlight rolloff
-         CB::LumaGameSettings applied = settings;
-         UpdateAppliedHighlightBoosts(user_settings, applied, cb_luma_global_settings.ScenePeakWhite, cb_luma_global_settings.ScenePaperWhite, ScaleHighlightBoostsToDisplay());
-         const double paper_white_nits = cb_luma_global_settings.ScenePaperWhite;
-         auto displayed_nits = [&](double scale)
-         { return HighlightRolloff(scale, cb_luma_global_settings.ScenePeakWhite / paper_white_nits) * paper_white_nits; };
-         {
-            // Readout: a white wall at the deepest clipped discs ("DeepestLightPoolScale()", in the scene's gamma space)
-            std::string format = "Off";
-            if (user_settings.HDRLighting > 0.f)
-               format = std::format("%.2f (largest up to ~{:.0f} nits)", displayed_nits(DecodeSceneHighlight(DeepestLightPoolScale(applied.AppliedLightPoolBoost), SceneHighlightsAreSRGB())));
-            if (ImGui::SliderFloat("Light Pools##HDRLighting", &user_settings.HDRLighting, 0.f, 1.f, format.c_str()))
-               float_setting_changed(user_settings.HDRLighting, "HDRLighting");
-            tooltip("The brightest patches of light that lamps cast on walls and floors were cut off flat in the original game's lighting.\n"
-                    "This rebuilds them as smooth highlights that rise towards their center.\n"
-                    "The number in brackets is how bright the largest ones get on a white wall. 0 turns it off.",
-               "The lightmap atlas is 8-bit and was baked clipped: about 7% of the lit texels sit at 255, in flat discs at the centers of the light pools.\n"
-               "A compute pass measures each texel's distance to the real falloff edge, and the lightmap is scaled by a dome that leaves the edge\n"
-               "at the typical falloff slope and tends to 1 + 2x this value, all channels together. The distance is capped at 12 texels,\n"
-               "so the largest discs set the readout. Reduced on displays dimmer than the reference, never raised.");
-            reset_button(user_settings.HDRLighting, default_user_settings.HDRLighting, "HDRLighting");
-         }
-         {
-            // Readout: "ExpandCubeMapReflection()" reaches 1 + the boost at the whitest texels (gamma space)
-            std::string format = "Off";
-            if (user_settings.HDRReflections > 0.f)
-               format = std::format("%.2f (brightest ~{:.0f} nits)", displayed_nits(DecodeSceneHighlight(1.0 + applied.AppliedReflectionBoost, SceneHighlightsAreSRGB())));
-            if (ImGui::SliderFloat("Reflections##HDRReflections", &user_settings.HDRReflections, 0.f, 1.f, format.c_str()))
-               float_setting_changed(user_settings.HDRReflections, "HDRReflections");
-            tooltip("Shiny surfaces reflect a stored picture of their surroundings that can't go brighter than white.\n"
-                    "This lets the brightest parts of those reflections, mostly reflected lamps, shine brighter, while the rest stays as it was.\n"
-                    "The number in brackets is how bright they get. 0 turns it off.",
-               "The cube maps are 8-bit (or BC7), so reflected lights stop at 1 times the surface lighting. Their top quarter (max channel above 0.75,\n"
-               "gamma space) is expanded by a C1 quadratic that reaches 1 + 2x this value at white, hue preserving; the rest is unchanged.\n"
-               "Capped at 2x on bright displays, as steeper curves turn the 8-bit steps of the cube maps into visible bands.");
-            reset_button(user_settings.HDRReflections, default_user_settings.HDRReflections, "HDRReflections");
-         }
+         if (ImGui::SliderFloat("Light Pools##HDRLighting", &user_settings.HDRLighting, 0.f, 1.f, user_settings.HDRLighting > 0.f ? "%.2f" : "Off"))
+            float_setting_changed(user_settings.HDRLighting, "HDRLighting");
+         tooltip("The brightest patches of light that lamps cast on walls and floors were cut off flat in the original game's lighting.\n"
+                 "This rebuilds them as smooth highlights that rise towards their center. 0 turns it off.",
+            "The lightmap atlas is 8-bit and was baked clipped: about 7% of the lit texels sit at 255, in flat discs at the centers of the light pools.\n"
+            "A compute pass measures each texel's distance to the real falloff edge, and the lightmap is scaled by a dome that leaves the edge\n"
+            "at the typical falloff slope and tends to 1 + 2x this value, all channels together. The distance is capped at 12 texels,\n"
+            "so the largest discs set the peak.");
+         reset_button(user_settings.HDRLighting, default_user_settings.HDRLighting, "HDRLighting");
+         if (ImGui::SliderFloat("Reflections##HDRReflections", &user_settings.HDRReflections, 0.f, 1.f, user_settings.HDRReflections > 0.f ? "%.2f" : "Off"))
+            float_setting_changed(user_settings.HDRReflections, "HDRReflections");
+         tooltip("Shiny surfaces reflect a stored picture of their surroundings that can't go brighter than white.\n"
+                 "This lets the brightest parts of those reflections, mostly reflected lamps, shine brighter, while the rest stays as it was. 0 turns it off.",
+            "The cube maps are 8-bit (or BC7), so reflected lights stop at 1 times the surface lighting. Their top quarter (max channel above 0.75,\n"
+            "gamma space) is expanded by a C1 quadratic that reaches 1 + 2x this value at white, hue preserving; the rest is unchanged.\n"
+            "Capped at 2x, as steeper curves turn the 8-bit steps of the cube maps into visible bands.");
+         reset_button(user_settings.HDRReflections, default_user_settings.HDRReflections, "HDRReflections");
          if (ImGui::SliderFloat("Lamps & Screens Brightness##EmissiveBrightness", &user_settings.EmissiveBrightness, 1.f, 4.f, "%.2fx"))
             float_setting_changed(user_settings.EmissiveBrightness, "EmissiveBrightness");
          tooltip("Overall brightness of lamps, screens and indicator lights, darker parts included. 1 matches the original game.",
-            "Linear scale of the emissive term only (texture x Illumination x Color of self-illuminated materials); the lit part of the surface is untouched.\n"
-            "Below paper white it applies as set on every display, the part above it is carried over to the display with the highlights.");
+            "Linear scale of the emissive term only (texture x Illumination x Color of self-illuminated materials); the lit part of the surface is untouched.");
          reset_button(user_settings.EmissiveBrightness, default_user_settings.EmissiveBrightness, "EmissiveBrightness");
-         {
-            // Readout: what the whitest parts reach on this display (brightness times highlights, their excess remapped, after the highlight rolloff)
-            const double emissive_top_excess = (std::max)(user_settings.EmissiveBrightness, 1.f) * user_settings.EmissiveHighlights - 1.0;
-            const std::string format = std::format("%.1fx (whitest parts ~{:.0f} nits)", displayed_nits(1.0 + RemapEmissiveExcess(emissive_top_excess, applied.AppliedEmissiveExcessCurve, emissive_top_excess)));
-            if (ImGui::SliderFloat("Lamps & Screens Highlights##EmissiveHighlights", &user_settings.EmissiveHighlights, 1.f, 10.f, format.c_str()))
-               float_setting_changed(user_settings.EmissiveHighlights, "EmissiveHighlights");
-            tooltip("How bright the brightest parts of lamps and screens get (light panels, bulbs, screen text), while frames and darker areas stay as they are.\n"
-                    "The centers of bright areas rise the most, so lamps get a natural hot spot with a hint of their color instead of a flat white shape.\n"
-                    "The number in brackets is how bright the whitest parts get on your display. 1 matches the original game.",
-               "Emissive boost weighted by the 4th power of the texel's linear brightness and by how deep it sits inside the texture's bright area,\n"
-               "read from a ~8x8 mip (plateau edges keep 35%), since the art draws lamp cores as flat white. The excess above paper white takes on\n"
-               "half of the chroma of its surroundings in the texture, and is carried over to the display by a remap with slope 1 at paper white,\n"
-               "so nothing below it changes. Added to the pixel as linear light. The readout is the whitest texel, after the highlight rolloff.");
-            reset_button(user_settings.EmissiveHighlights, default_user_settings.EmissiveHighlights, "EmissiveHighlights");
-         }
+         if (ImGui::SliderFloat("Lamps & Screens Highlights##EmissiveHighlights", &user_settings.EmissiveHighlights, 1.f, 10.f, "%.1fx"))
+            float_setting_changed(user_settings.EmissiveHighlights, "EmissiveHighlights");
+         tooltip("How bright the brightest parts of lamps and screens get (light panels, bulbs, screen text), while frames and darker areas stay as they are.\n"
+                 "The centers of bright areas rise the most, so lamps get a natural hot spot with a hint of their color instead of a flat white shape.\n"
+                 "1 matches the original game.",
+            "Emissive boost weighted by the 4th power of the texel's linear brightness and by how deep it sits inside the texture's bright area,\n"
+            "read from a ~8x8 mip (plateau edges keep 35%), since the art draws lamp cores as flat white. The excess above paper white takes on\n"
+            "half of the chroma of its surroundings in the texture. Added to the pixel as linear light.");
+         reset_button(user_settings.EmissiveHighlights, default_user_settings.EmissiveHighlights, "EmissiveHighlights");
       }
       ImGui::EndDisabled();
 
-      begin_section("Color", luma_tonemap && hdr, needs_hdr);
-      if (ImGui::SliderFloat("Shoulder Strength##ShoulderStrength", &settings.ShoulderStrength, 0.5f, 3.f, "%.2f"))
-         float_setting_changed(settings.ShoulderStrength, "ShoulderStrength");
-      tooltip("How gradually highlights roll off toward your display's peak brightness.\n"
-              "Lower: highlights reach peak brightness more gradually, a softer look. Higher: they stay brighter longer and compress harder near the peak.",
-         "The compression strength of the C-infinity max-channel rolloff (BT.2020, anchored at paper white) in the final HDR display map. The Luma Bloom input uses the same value.");
-      reset_button(settings.ShoulderStrength, defaults.ShoulderStrength, "ShoulderStrength");
-      if (ImGui::SliderFloat("Hue Correction##HueCorrection", &settings.HueCorrection, 0.f, 1.f, settings.HueCorrection > 0.f ? "%.2f" : "Off"))
-         float_setting_changed(settings.HueCorrection, "HueCorrection");
-      tooltip("The original game shifted very bright colors towards other colors (an orange glow could turn yellow, for example).\n"
-              "HDR shows their true color, which can differ from what the artists saw. This brings back the original game's colors at HDR brightness.\n"
-              "0 shows the true HDR colors. Highlights boosted by this mod keep their own colors either way.",
-         "The game's 8-bit buffers clipped every channel at 1, often after each draw, which shifted the hue of anything brighter.\n"
-         "This takes the hue (in MacLeod-Boynton cone space, whose hue lines follow the dominant wavelength) from a soft version of that clip\n"
-         "(per channel Reinhard, identity up to SDR white, ceiling 5x), keeping the HDR brightness: far brighter colors keep turning towards\n"
-         "the primaries instead of collapsing to white. The mod's own boosts are excluded from the reference: it only corrects what the game clipped.");
-      reset_button(settings.HueCorrection, defaults.HueCorrection, "HueCorrection");
-      if (ImGui::SliderFloat("Saturation Correction##ChrominanceCorrection", &settings.ChrominanceCorrection, 0.f, 1.f, settings.ChrominanceCorrection > 0.f ? "%.2f" : "Off"))
-         float_setting_changed(settings.ChrominanceCorrection, "ChrominanceCorrection");
-      tooltip("The same for how colorful very bright areas are: the original game showed them paler, often close to white\n"
-              "(a brightly lit green robot looked white, for example). This brings back that look. Lower values keep them more colorful.",
-         "Takes the MacLeod-Boynton purity of the soft clipped reference (see Hue Correction), at the HDR brightness.");
-      reset_button(settings.ChrominanceCorrection, defaults.ChrominanceCorrection, "ChrominanceCorrection");
+      begin_section("Tone Mapping (Prism)", luma_tonemap && hdr, needs_hdr);
+      ImGui::TextDisabled("Prism by OopyDoopy (MIT)");
+      auto prism_slider = [&](const char* label, float& value, float default_value, float min, float max, const char* name, const char* text, const char* enthusiast_text)
+      {
+         if (ImGui::SliderFloat(label, &value, min, max, "%.2f"))
+            float_setting_changed(value, name);
+         tooltip(text, enthusiast_text);
+         reset_button(value, default_value, name);
+      };
+      prism_slider("Highlights##PrismHighlights", settings.PrismHighlights, defaults.PrismHighlights, 0.f, 2.f, "PrismHighlights",
+         "Strength of the highlights.", "Prism highlight_intensity.");
+      prism_slider("Highlight Definition##PrismHighlightDefinition", settings.PrismHighlightDefinition, defaults.PrismHighlightDefinition, 0.f, 2.f, "PrismHighlightDefinition",
+         "How much detail is kept in the bright areas.", "Prism highlight_definition.");
+      prism_slider("Shadows##PrismShadows", settings.PrismShadows, defaults.PrismShadows, 0.f, 2.f, "PrismShadows",
+         "Brightness of the shadows.", "Prism shadow_brightness.");
+      prism_slider("Shadow Softness##PrismShadowSoftness", settings.PrismShadowSoftness, defaults.PrismShadowSoftness, 0.f, 2.f, "PrismShadowSoftness",
+         "How smoothly the shadows roll off into the blacks.", "Prism shadow_softness.");
+      prism_slider("Contrast##PrismContrast", settings.PrismContrast, defaults.PrismContrast, 0.5f, 1.5f, "PrismContrast",
+         "Overall contrast.", "Prism contrast.");
+      prism_slider("Saturation##PrismSaturation", settings.PrismSaturation, defaults.PrismSaturation, 0.f, 2.f, "PrismSaturation",
+         "Overall color strength.", "Prism saturation.");
+      prism_slider("Highlight Saturation##PrismHighlightSaturation", settings.PrismHighlightSaturation, defaults.PrismHighlightSaturation, 0.f, 2.f, "PrismHighlightSaturation",
+         "Color strength of the bright areas.", "Prism highlight_saturation.");
+      prism_slider("Blowout##PrismBlowout", settings.PrismBlowout, defaults.PrismBlowout, 0.f, 1.f, "PrismBlowout",
+         "How much very bright colors wash out towards white.", "Prism blowout.");
+      prism_slider("Flare##PrismFlare", settings.PrismFlare, defaults.PrismFlare, 0.f, 1.f, "PrismFlare",
+         "Adds a veil of light lifting the darkest areas.", "The slider times 0.1 is passed to Prism as deep_shadow (flare).");
+      prism_slider("White Clip##PrismWhiteClip", settings.PrismWhiteClip, defaults.PrismWhiteClip, 10.f, 100.f, "PrismWhiteClip",
+         "The scene brightness (in paper whites) that reaches the display peak. Lower values make highlights brighter, higher values keep more detail in very bright areas.", "Prism tone_map_white_clip, in paper whites.");
+      {
+         bool gamut_guard = settings.PrismGamutGuard > 0.5f;
+         if (ImGui::Checkbox("Gamut Guard##PrismGamutGuard", &gamut_guard))
+         {
+            settings.PrismGamutGuard = gamut_guard ? 1.f : 0.f;
+            float_setting_changed(settings.PrismGamutGuard, "PrismGamutGuard");
+         }
+         tooltip("Keeps strongly saturated colors from being pushed out of gamut by the grading. Off is faster (about a quarter of the HDR final pass) but can shift very saturated lights.",
+            "Prism gamut_expansion_guard.");
+         reset_button(settings.PrismGamutGuard, defaults.PrismGamutGuard, "PrismGamutGuard");
+      }
+      {
+         static const char* const primaries_names[] ={"SS2 (authored)", "Prism Default", "High Integration (wide colors)", "Low Integration"};
+         int primaries = std::clamp(int(settings.PrismPrimaries + 0.5f), 0, 3);
+         if (ImGui::Combo("Primaries##PrismPrimaries", &primaries, primaries_names, IM_ARRAYSIZE(primaries_names)))
+         {
+            settings.PrismPrimaries = float(primaries);
+            float_setting_changed(settings.PrismPrimaries, "PrismPrimaries");
+         }
+         tooltip("How far colors are allowed to spread into your display's wide color gamut.",
+            "Prism primaries mode: SS2 (authored) is the Prism Primary Tool preset for this game, Prism Default is the stock Prism set, High Integration spreads colors into the wide gamut, Low Integration does so less.");
+         reset_button(settings.PrismPrimaries, defaults.PrismPrimaries, "PrismPrimaries");
+      }
       ImGui::EndDisabled();
 
       begin_section("Ambient Occlusion", luma_tonemap, needs_luma_tonemap);
@@ -1703,6 +1806,46 @@ public:
          tooltip("How bright something has to be before it glows. Lower values make more of the scene glow.",
             "Soft threshold on linear brightness, where 1 is paper white. The default (0.45) is the game's bloom threshold (0.7 in gamma space).");
          reset_button(settings.LumaBloomThreshold, defaults.LumaBloomThreshold, "LumaBloomThreshold");
+      }
+      ImGui::EndDisabled();
+
+      begin_section("Motion Blur", true, "");
+      {
+         static const char* const motion_blur_names[] = {"Off", "Objects Only", "Objects + Camera"};
+         if (ImGui::Combo("Motion Blur##MotionBlur", &SS2MotionBlur::g_mode, motion_blur_names, IM_ARRAYSIZE(motion_blur_names)))
+            reshade::set_config_value(runtime, NAME, "MotionBlur", SS2MotionBlur::g_mode);
+         tooltip("Blurs things that move: enemies, doors, projectiles and particles. Objects + Camera also blurs the whole view when you turn or move.\n"
+                 "Off draws every frame sharp.",
+            "Kino/Motion (MIT, Keijiro Takahashi), a port of McGuire's reconstruction filter for plausible motion blur, driven by the game's per pixel motion vectors.\n"
+            "Objects Only removes the camera's own motion (reprojected from the depth) from the vectors; the first person weapon keeps its own.");
+         ImGui::BeginDisabled(SS2MotionBlur::g_mode == 0);
+         if (ImGui::SliderFloat("Shutter Angle##MotionBlurShutter", &SS2MotionBlur::g_shutter, 0.f, 360.f, "%.0f deg"))
+            reshade::set_config_value(runtime, NAME, "MotionBlurShutter", SS2MotionBlur::g_shutter);
+         tooltip("How long the virtual camera shutter stays open: longer streaks at higher values. 180 is the look of film.",
+            "Kino's shutter angle: the blur length is the motion over the frame time times angle / 360, capped at 5% of the screen height.");
+         if (ImGui::SliderFloat("Object Strength##MotionBlurObjectStrength", &SS2MotionBlur::g_object_strength, 0.f, 4.f, "%.2fx"))
+            reshade::set_config_value(runtime, NAME, "MotionBlurObjectStrength", SS2MotionBlur::g_object_strength);
+         tooltip("How strongly characters, enemies and other moving things are blurred.",
+            "Multiplier of the objects' own motion (the motion vector minus the camera's reprojected motion).");
+         if (SS2MotionBlur::g_mode == 2)
+         {
+            if (ImGui::SliderFloat("Camera Strength##MotionBlurCameraStrength", &SS2MotionBlur::g_camera_strength, 0.f, 2.f, "%.2fx"))
+               reshade::set_config_value(runtime, NAME, "MotionBlurCameraStrength", SS2MotionBlur::g_camera_strength);
+            tooltip("How strongly the whole view is blurred when you turn or move.", "Multiplier of the camera's own motion (reprojected from the depth).");
+         }
+         if (ImGui::SliderFloat("Max Blur Length##MotionBlurMaxRadius", &SS2MotionBlur::g_max_radius, 2.f, 10.f, "%.1f%%"))
+            reshade::set_config_value(runtime, NAME, "MotionBlurMaxRadius", SS2MotionBlur::g_max_radius);
+         tooltip("The longest blur streak, as a share of the screen height.", "Kino's maximum blur radius (5% there); also sizes the TileMax tiles.");
+         if (ImGui::Checkbox("Frame Rate Independent##MotionBlurFrameRateIndependent", &SS2MotionBlur::g_frame_rate_independent))
+            reshade::set_config_value(runtime, NAME, "MotionBlurFrameRateIndependent", SS2MotionBlur::g_frame_rate_independent);
+         tooltip("Keeps the blur the same at any frame rate, as if the game ran at 60 fps. Off blurs only by the motion of a single frame, which is tiny at high frame rates.",
+            "Scales the velocity by 1/60 s over the smoothed real frame time (clamped to 0.25x-8x).");
+         static const char* const quality_names[] = {"Low", "Medium", "High", "Ultra"};
+         if (ImGui::Combo("Quality##MotionBlurQuality", &SS2MotionBlur::g_quality, quality_names, IM_ARRAYSIZE(quality_names)))
+            reshade::set_config_value(runtime, NAME, "MotionBlurQuality", SS2MotionBlur::g_quality);
+         tooltip("How many samples smooth the blur: higher is smoother and costs more.",
+            "Kino's sample count: 8 / 16 / 32 / 64 (its loop runs half of that along each direction).");
+         ImGui::EndDisabled();
       }
       ImGui::EndDisabled();
 
@@ -1770,15 +1913,12 @@ public:
          const char* tooltip;
       };
       static const DevBypass dev_bypasses[] = {
-         {"Bypass Highlight Rolloff", 1u << 1, "Turns the highlight rolloff to the peak brightness off: highlights above the peak clip on the display."},
          {"Bypass Bloom Clamp", 1u << 2, "Lets the bloom see the scene above the SDR range again (the bloom gets stronger than vanilla)."},
          {"Bypass SMAA HDR Handling", 1u << 4, "Runs the game's anti-aliasing on the raw HDR scene again: brightness above the SDR range is no longer compressed while it detects and blends edges."},
-         {"Show Boosted Surfaces", 1u << 5, "Paints the scene magenta by how much of each pixel the boosts above SDR white make up (HDR Lighting, HDR Reflections, emissives),\nwhich the hue and saturation correction and the Luma Bloom leave alone."},
+         {"Show Boosted Surfaces", dev_debug_show_boosts, "Paints the scene magenta by how much of each pixel the boosts above SDR white make up (HDR Lighting, HDR Reflections, emissives),\nwhich the Luma Bloom leaves alone."},
          {"Bypass Bloom Unboosted Source", dev_bypass_bloom_unboosted_source, "Luma Bloom sees the boosts above SDR white again: boosted lamps and light pools glow more than in the game."},
-         {"Fixed Highlight Boosts", dev_bypass_highlight_boosts_peak_scaling, "The highlight boosts use the sliders' values on every display again, instead of being scaled to the peak and paper white (the sliders are tuned for 1060 nits)."},
          {"Bypass Lamp Core Shaping", 1u << 8, "Lamps and screens rise by each texel's own brightness only again: the flat white cores of the lamp textures stay flat (no brighter center)."},
          {"Bypass Lamp Core Tint", 1u << 9, "Lamp highlights keep their own texel's color as they rise above SDR white, instead of taking on half of the color of their surroundings in the texture."},
-         {"Bypass MacLeod-Boynton Hue Correction", 1u << 11, "Hue and saturation correction in Oklab towards the hard clipped color again (instead of MacLeod-Boynton towards the soft clipped one)."},
          {"Bypass HDR10 Dithering", 1u << 12, "No 10 bit dithering of the HDR10 output (only with the HDR10 output format)."},
          {"Bypass Lamp Linear Add", 1u << 10, "Adds the boosted lamp light to the lit part of the lamp in gamma space again (as before): lit lamps overshoot the sliders and their readout."},
       };
@@ -1797,6 +1937,9 @@ public:
             float_setting_changed(settings.VideoBicubicChroma, "VideoBicubicChroma");
          }
       }
+      ImGui::Checkbox("Motion Blur Debug", &SS2MotionBlur::g_debug);
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+         ImGui::SetTooltip("Shows the motion blur's velocity (left half) and NeighborMax tiles (right half) as colors instead of the blurred scene.");
       ImGui::SliderFloat("XeGTAO Final Value Power", &g_xegtao_final_value_power, 0.3f, 4.5f, "%.2f");
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
          ImGui::SetTooltip("How dark the XeGTAO shadowing is (1 is its raw value, higher is darker). Applies from the next frame.");
@@ -1891,23 +2034,23 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       enable_samplers_upgrade = false;
 
 #if DEVELOPMENT
-      forced_shader_names.emplace(Shader::Hash_StrToNum("93E05B4E"), "Final Composite (Scene + Bloom)");
-      forced_shader_names.emplace(Shader::Hash_StrToNum("1F1F3F87"), "Final Composite (Scene + Bloom, Gamma)");
-      forced_shader_names.emplace(Shader::Hash_StrToNum("D6D950D3"), "Final Composite (Scene, Gamma)");
-      forced_shader_names.emplace(Shader::Hash_StrToNum("63BCDC30"), "Final Composite (Scene Copy)");
-      forced_shader_names.emplace(Shader::Hash_StrToNum("4BE50809"), "Dark Bloom Prefilter");
-      forced_shader_names.emplace(Shader::Hash_StrToNum("80336E8B"), "World (Lightmapped)");
-      forced_shader_names.emplace(Shader::Hash_StrToNum("A6CC80BC"), "World (Lightmapped, Bicubic)");
-      forced_shader_names.emplace(Shader::Hash_StrToNum("F9570072"), "Objects");
-      forced_shader_names.emplace(Shader::Hash_StrToNum("B93962EF"), "Objects (Alpha Test)");
-      forced_shader_names.emplace(Shader::Hash_StrToNum("24B72854"), "Bloom Prefilter");
-      forced_shader_names.emplace(Shader::Hash_StrToNum("23763395"), "Video (YUV 3 planes)");
-      forced_shader_names.emplace(Shader::Hash_StrToNum("B7DA5C77"), "Video (YUV 2 planes)");
-      forced_shader_names.emplace(Shader::Hash_StrToNum("925ED8E7"), "ASSAO Prepare Depths + Normals");
-      forced_shader_names.emplace(Shader::Hash_StrToNum("45375040"), "ASSAO Depth Mips");
-      forced_shader_names.emplace(Shader::Hash_StrToNum("B500D766"), "ASSAO Generate AO");
-      forced_shader_names.emplace(Shader::Hash_StrToNum("AD6F8CF2"), "ASSAO Smart Blur");
-      forced_shader_names.emplace(Shader::Hash_StrToNum("DC1397E9"), "ASSAO Apply");
+      forced_shader_names.emplace(shader_hash::final_scene_bloom, "Final Composite (Scene + Bloom)");
+      forced_shader_names.emplace(shader_hash::final_scene_bloom_gamma, "Final Composite (Scene + Bloom, Gamma)");
+      forced_shader_names.emplace(shader_hash::final_scene_gamma, "Final Composite (Scene, Gamma)");
+      forced_shader_names.emplace(shader_hash::final_scene_copy, "Final Composite (Scene Copy)");
+      forced_shader_names.emplace(shader_hash::bloom_prefilter_dark, "Dark Bloom Prefilter");
+      forced_shader_names.emplace(shader_hash::world_lightmapped, "World (Lightmapped)");
+      forced_shader_names.emplace(shader_hash::world_lightmapped_bicubic, "World (Lightmapped, Bicubic)");
+      forced_shader_names.emplace(shader_hash::objects, "Objects");
+      forced_shader_names.emplace(shader_hash::objects_alpha_test, "Objects (Alpha Test)");
+      forced_shader_names.emplace(shader_hash::bloom_prefilter, "Bloom Prefilter");
+      forced_shader_names.emplace(shader_hash::video_yuv_3_planes, "Video (YUV 3 planes)");
+      forced_shader_names.emplace(shader_hash::video_yuv_2_planes, "Video (YUV 2 planes)");
+      forced_shader_names.emplace(ao_prepare_hash, "ASSAO Prepare Depths + Normals");
+      forced_shader_names.emplace(ao_depth_mips_hash, "ASSAO Depth Mips");
+      forced_shader_names.emplace(ao_generate_hash, "ASSAO Generate AO");
+      forced_shader_names.emplace(ao_blur_hash, "ASSAO Smart Blur");
+      forced_shader_names.emplace(ao_apply_hash, "ASSAO Apply");
 #endif
 
       game = new SS2Game();

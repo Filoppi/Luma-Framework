@@ -28,8 +28,9 @@ cbuffer DarkMaterial_Params : register(DARK_MATERIAL_PARAMS_REGISTER)
 }
 
 #if TONEMAP_TYPE >= 1
-// The boost mask: how much of each scene pixel the boosts above SDR white make up (HDR lighting, HDR reflections, emissives), read by the final
-// composites (their hue and saturation correction is for what vanilla clipped, not for the boosts) and by the Luma Bloom source.
+// The boost mask: how much of each scene pixel the boosts above SDR white make up (HDR lighting, HDR reflections, emissives), read by the Luma Bloom
+// source (it takes the boosts out of the bloom's input) and by the development "Show Boosted Surfaces" view in the final composites.
+// Only written while something reads it: with the game's own bloom selected (and no debug view) the draws skip the store.
 // The mod binds it to one of the two slots per draw, by the draw's blend state (the other one is null, its writes are dropped).
 // Slots: u2/u3 for every shader ("boost_mask_uav_slot" in main.cpp): UAVs share the output slot space, and the object shaders also write the motion vectors to SV_Target1
 #ifndef BOOST_MASK_OPAQUE_REGISTER
@@ -39,14 +40,19 @@ cbuffer DarkMaterial_Params : register(DARK_MATERIAL_PARAMS_REGISTER)
 RWTexture2D<float> uLumaBoostMaskOpaque : register(BOOST_MASK_OPAQUE_REGISTER); // Opaque draws: replace what's behind
 RWTexture2D<float> uLumaBoostMaskBlended : register(BOOST_MASK_BLENDED_REGISTER); // Blended draws: only where they're boosted, by their alpha
 
-// Mirrors "SceneBoostsActive()" in main.cpp, which binds the mask
+// Mirrors "SceneBoostsActive()" in main.cpp, which binds the mask (keep both in step: the host skips the per draw UAV binding when this is false,
+// this skips the store; if only this one is ahead, the host binds a mask nothing writes, which is harmless)
 bool SceneBoostsActive()
 {
-	return LumaSettings.DisplayMode == 1 && (LumaSettings.GameSettings.AppliedLightPoolBoost > 0.0 || LumaSettings.GameSettings.AppliedReflectionBoost > 0.0
-		|| LumaSettings.GameSettings.AppliedEmissiveBrightness > 1.0 || LumaSettings.GameSettings.AppliedEmissiveHighlights > 1.0);
+	const bool boosts = LumaSettings.GameSettings.AppliedLightPoolBoost > 0.0 || LumaSettings.GameSettings.AppliedReflectionBoost > 0.0
+		|| LumaSettings.GameSettings.AppliedEmissiveBrightness > 1.0 || LumaSettings.GameSettings.AppliedEmissiveHighlights > 1.0;
+	const bool mask_read = LumaSettings.GameSettings.LumaBloom > 0.0 || IsBypassed(SS2_DEBUG_SHOW_BOOSTS); // The only readers of the mask
+	return LumaSettings.DisplayMode == 1 && boosts && mask_read;
 }
 
 // "vanillaColor" is the draw's output without the boosts. The share is by max channel, as all the boosts scale colors (hue preserving).
+// Known limit: a blended draw's store replaces what an opaque draw wrote at that pixel with a different pixel share (no max/combine: that would need a typed
+// UAV load of R16_FLOAT, D3D11.1 only), so a boosted transparent decal over a boosted lamp makes the bloom treat the lamp as less boosted. Rare, and low impact.
 // "onlyIfBoosted" is for shaders that discard, which can't use early depth: their hidden pixels run too, and mustn't clear what's in front.
 void WriteBoostMask(float4 position, float3 color, float3 vanillaColor, float alpha, bool onlyIfBoosted = false)
 {
@@ -74,7 +80,7 @@ void WriteBoostMask(float4 position, float3 color, float3 vanillaColor, float al
 float4 ClipLikeVanillaInSDR(float4 color)
 {
 #if TONEMAP_TYPE >= 1
-	if (LumaSettings.DisplayMode != 1 && LumaSettings.GameSettings.SDRTonemap <= 0.0) // The SDR Tonemap option rolls the final image off instead
+	if (!SceneKeepsAboveSDRWhite()) // The SDR Tonemap option rolls the final image off instead
 		return saturate(color);
 #endif
 	return color;
@@ -88,14 +94,32 @@ float3 DarkCubeMapDirection(float3 normal, float3 worldPos)
 	return float3(reflected.y, -reflected.z, -reflected.x);
 }
 
+static const float DarkIncidenceAngleScale = 0.636620; // 2 / pi, truncated like the original program
+
 // Incidence map coordinate: x = 1 - angle / (pi / 2) between the normal and the view direction, y = distance / max distance
 float2 DarkIncidenceCoords(float3 normal, float3 worldPos, float maxDistance)
 {
 	float3 toView = uViewOrigin - worldPos;
 	const float distance = length(toView);
 	toView /= distance;
-	return float2(1.0 - acos(dot(toView, normal)) * 0.636620, distance / maxDistance);
+	return float2(1.0 - acos(dot(toView, normal)) * DarkIncidenceAngleScale, distance / maxDistance);
 }
+
+#if TONEMAP_TYPE >= 1
+// The same coordinates for both incidence maps (alpha and color, which only differ by their max distance), computed once:
+// "DarkIncidenceBase()" is (x, distance), "DarkIncidenceCoordsFromBase()" divides the distance by a map's max distance. Same results as the above.
+float2 DarkIncidenceBase(float3 normal, float3 worldPos)
+{
+	float3 toView = uViewOrigin - worldPos;
+	const float distance = length(toView);
+	toView /= distance;
+	return float2(1.0 - acos(dot(toView, normal)) * DarkIncidenceAngleScale, distance);
+}
+float2 DarkIncidenceCoordsFromBase(float2 incidenceBase, float maxDistance)
+{
+	return float2(incidenceBase.x, incidenceBase.y / maxDistance);
+}
+#endif
 
 // HDR reflections: the cube maps are 8 bit (or BC7), so reflections of lights stop at 1 (times the lighting).
 // Expand the top of the range by max channel (hue preserving): identity up to 0.75, then a C1 continuous quadratic that reaches "1 + boost" at 1.
@@ -113,19 +137,6 @@ float3 ExpandCubeMapReflection(float3 color, float boost)
 // "brightness" scales all of it, "highlights" is what its whitest texels reach, ramped in by the 4th power of the linear brightness (texel 0.5
 // ~1x, 0.7 ~1.1x, 0.84 ~1.65x, 0.9 ~2.2x, 0.95 ~2.9x at 4), so frames, housings and screen backgrounds keep their look and the art's own
 // gradients decide where it rises.
-// The sliders are what it does on the display they were tuned on: on any other, only the part above paper white is remapped ("RemapEmissiveExcess()",
-// curve set by main.cpp), so what stays below it is the same on every display and the whitest texels keep their perceptual place below the peak.
-// Mirrors "RemapEmissiveExcess()" in main.cpp: e / (1 + curve * e) on the brightness above paper white ("excess"), which has slope 1 at paper white
-// (no kink) and puts the whitest texels ("topExcess") where main.cpp wants them. Past them (an Illumination above 1) it continues linearly.
-float RemapEmissiveExcess(float excess, float curve, float topExcess)
-{
-	if (curve == 0.0 || excess <= 0.0)
-		return excess;
-	const float e = min(excess, topExcess);
-	const float denominator = 1.0 + curve * e;
-	return e / denominator + (excess - e) / (denominator * denominator);
-}
-
 // Lamp cores: the art drew the hottest part of most lamps as a flat white area, the SDR picture of an overexposed light (BULB.PCX is all 255,
 // 59% of LIGHT.PCX's bright texels are 255, over 3 palette levels), which a boost by brightness alone turns into a flat white blob.
 // The texture's ~8x8 mip (its "neighborhood", gamma space like the texture) tells how deep a texel is inside the bright area: by max channel,
@@ -179,10 +190,7 @@ float3 GetEmissiveBoost(float3 emissive, float3 illuminationColor, EmissiveNeigh
 	const float boostedMax = max3(boostedLinear);
 	if (boostedMax > 1.0) // Hue preserving (by max channel)
 	{
-		const float curve = LumaSettings.GameSettings.AppliedEmissiveExcessCurve;
 		const float topExcess = max(brightness, 1.0) * max(highlights, 1.0) - 1.0;
-		const float remappedMax = 1.0 + RemapEmissiveExcess(boostedMax - 1.0, curve, topExcess);
-		boostedLinear *= remappedMax / boostedMax;
 		if (neighborhood.valid && !IsBypassed(SS2_BYPASS_LAMP_CORE_TINT))
 		{
 			const float3 surroundings = DecodeForHDR(neighborhood.color * illuminationColor);
@@ -191,8 +199,8 @@ float3 GetEmissiveBoost(float3 emissive, float3 illuminationColor, EmissiveNeigh
 			{
 				// More as it rises, none at paper white (no seam), at the same max channel. Channels can't drop below vanilla (see the return),
 				// so a white core keeps a white base and only its excess takes on the color.
-				const float rise = saturate((remappedMax - 1.0) / max(RemapEmissiveExcess(topExcess, curve, topExcess), 1e-4));
-				boostedLinear = lerp(boostedLinear, surroundings * (remappedMax / surroundingsMax), LampCoreTintAmount * rise);
+				const float rise = saturate((boostedMax - 1.0) / max(topExcess, 1e-4));
+				boostedLinear = lerp(boostedLinear, surroundings * (boostedMax / surroundingsMax), LampCoreTintAmount * rise);
 			}
 		}
 	}
@@ -217,6 +225,7 @@ float3 AddEmissiveBoost(float3 pixel, float3 emissive, float3 boost)
 // discs reach 1.51x at boost 1 and 1.60x at boost 2, and no boost gets past 1 + 0.06 * 12 = 1.72x (gamma space: ~2.5x, ~2.8x and ~3.3x brighter).
 // "boost" is the applied one ("AppliedLightPoolBoost"): on displays dimmer than the one the slider was tuned on, main.cpp lowers it so the light pools
 // keep their perceptual place between paper white and the peak (a lower boost keeps the 0.06 edge slope, so there's still no kink at the disc edge).
+// The 0.06 slope and the 12 texel radius ("RADIUS" in Luma_SS2_LightmapReconstruct.hlsl) go together: 1 + 0.06 * 12 = 1.72x is the cap quoted above.
 float GetLightmapHDRScale(float clippedDistance, float boost)
 {
 	static const float edgeSlope = 0.06;

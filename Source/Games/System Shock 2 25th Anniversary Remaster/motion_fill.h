@@ -3,9 +3,13 @@
 // Motion vectors, step d: the fill. Every pixel no model wrote its motion to (still the sentinel) gets the camera's motion, reprojected from the scene
 // depth (see "Luma_SS2_MVFill.hlsl"): world geometry from its depth, the sky (depth 1) by its direction only.
 // - Runs once per frame, right before the mid frame depth clear that starts pass 1 (the clear destroys the world depth); if that clear never comes,
-//   right before the bloom prefilter (then the depth only holds what was drawn after the clear, so the result is a fallback, not exact).
-// - Pass 0's cameras (the world's, as the model draws of pass 0 bound them) against the same pass of last frame; the inverses are built in double from the
-//   rows composed exactly as "SS2MV_ProjectWorld()" does (VP = P * V, the rows being matrix columns).
+//   right before the bloom prefilter (the world depth is then still intact, so this is as exact; only when the clear did come and the fill was skipped at
+//   it (its conditions weren't met there) does the depth hold just what was drawn after the clear, and the result is a fallback, not exact).
+// - Pass 0's cameras (the world draw's, "SS2MotionHistory::Detail::ReadCamera()") against the same pass of last frame; the inverses are built in double from the
+//   rows composed as the models' b10 does ("SS2MotionVectors::ComposeViewProjection()", VP = P * V, the rows being matrix columns); the shader gets one
+//   matrix, previous VP * inverse of this frame's VP, for the world, and the three no translation matrices of the sky.
+// - The depth is unprojected at its own jittered sample position (pixel centre minus the jitter, in NDC), the jitter offset being passed in the constants.
+// - Runs only while something consumes the motion vectors ("SS2MotionVectors::IsActive()").
 // - The OM is unbound for the dispatch (the depth buffer can't be a shader resource while it's a DSV); every binding touched is restored.
 //
 // Threading: everything here runs on the thread of the events that call it; no mutex is held across a D3D call (the history and target are copied out first).
@@ -13,6 +17,8 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstring>
+#include <mutex>
 
 namespace SS2MotionFill
 {
@@ -27,17 +33,26 @@ namespace SS2MotionFill
    // Set by a run (any thread), reset at present
    inline std::atomic<bool> g_ran_this_frame = false;
 
+   // The camera matrices of the fill and the blur (shared head of their b0), all row major and composed in double on the CPU: clip = M * (x, y, z, w)
+   struct Reprojection
+   {
+      float reprojection[4][4];                     // Previous view projection * inverse of this frame's: (NDC xy, depth, 1) of this frame to last frame's clip
+      float inv_cur_view_proj_no_translation[4][4]; // This frame's clip to the sky's direction (the view's translation zeroed, as the game draws the sky)
+      float cur_view_proj_no_translation[4][4];     // The sky's direction (x, y, z, 1) to this frame's clip
+      float prev_view_proj_no_translation[4][4];    // Same with last frame's camera
+   };
+   static_assert(sizeof(Reprojection) == 256, "the matrices head both b0 layouts, fixed by the shaders");
+
    // b0 as the shader reads it
    struct Constants
    {
-      float cur_view_rows[8][4];
-      float prev_view_rows[8][4];
-      float inv_cur_view_proj[4][4];                // Row major
-      float inv_cur_view_proj_no_translation[4][4]; // Row major
+      Reprojection reprojection;
       uint32_t size[2];
-      uint32_t pad[2];
+      float jitter_ndc[2];       // The NDC offset the depth was rasterised with (y up): the depth sample of a pixel sits at its centre + this
+      uint32_t object_motion;    // 1: also write the object motion texture (DEVELOPMENT "MV Warp Test"), 0: model pixels are skipped
+      uint32_t pad[3];
    };
-   static_assert(sizeof(Constants) == 400, "b0 layout is fixed by the shader");
+   static_assert(sizeof(Constants) == 288, "b0 layout is fixed by the shader");
 
    struct State
    {
@@ -47,6 +62,7 @@ namespace SS2MotionFill
       bool logged_no_srv = false;
       bool logged_no_uav = false;
       bool checked_inverse = false; // The inverse's accuracy was logged
+      bool logged_singular = false;
 #if DEVELOPMENT
       ComPtr<ID3D11Texture2D> object_motion; // R16_FLOAT, scene size: pixels a model moved beyond the camera's own motion
       ComPtr<ID3D11UnorderedAccessView> object_motion_uav;
@@ -54,6 +70,9 @@ namespace SS2MotionFill
       UINT object_motion_width = 0, object_motion_height = 0;
 #endif
 
+      ~State();
+
+      // The device data is going away, or the consumers turned off (see "OnPresent()"): nothing of the fill is kept
       void Release()
       {
          depth_srv.reset();
@@ -67,30 +86,47 @@ namespace SS2MotionFill
       }
    };
 
+   // The state the fill last ran with, released when the motion vectors stop being needed (see "OnPresent()"). Render thread only.
+   inline State* g_last_state = nullptr;
+   inline bool g_was_active = false;
+   inline State::~State()
+   {
+      if (g_last_state == this)
+         g_last_state = nullptr;
+   }
+
    namespace Detail
    {
       using Mat4 = std::array<std::array<double, 4>, 4>; // [row][column]
 
-      // Clip = M * (world, 1), the same composition as "SS2MV_ProjectWorld()": column j of M = sum over k of (projection column k = rows[k]) * (view column j)[k]
+      // Clip = M * (world, 1), the same composition as the models' b10 (see "SS2MotionVectors::ComposeViewProjection()")
       inline Mat4 ViewProjection(const float rows[8][4], bool zero_translation)
       {
-         Mat4 m = {};
-         for (int j = 0; j < 4; j++)
+         double m[4][4];
+         SS2MotionVectors::ComposeViewProjection(rows, zero_translation, m);
+         Mat4 result = {};
+         for (int i = 0; i < 4; i++)
          {
-            double view_column[4];
-            for (int k = 0; k < 4; k++)
-               view_column[k] = rows[4 + j][k];
-            if (zero_translation && j == 3)
-               view_column[0] = view_column[1] = view_column[2] = 0.0;
-            for (int i = 0; i < 4; i++)
+            for (int j = 0; j < 4; j++)
+               result[i][j] = m[i][j];
+         }
+         return result;
+      }
+
+      inline Mat4 Multiply(const Mat4& a, const Mat4& b)
+      {
+         Mat4 result = {};
+         for (int i = 0; i < 4; i++)
+         {
+            for (int j = 0; j < 4; j++)
             {
                double sum = 0.0;
                for (int k = 0; k < 4; k++)
-                  sum += double(rows[k][i]) * view_column[k];
-               m[i][j] = sum;
+                  sum += a[i][k] * b[k][j];
+               result[i][j] = sum;
             }
          }
-         return m;
+         return result;
       }
 
       // Gauss-Jordan with partial pivoting. False if singular.
@@ -162,6 +198,97 @@ namespace SS2MotionFill
          reshade::log::message(level, ("[SS2 MV Fill] " + text).c_str());
       }
 
+      // The cameras of pass 0 (the model draws of the pass bound them), else the world's. Shared with the motion blur. False if there is none.
+      inline bool SelectCameras(SS2MotionHistory::DeviceState& history, SS2MotionHistory::Camera& current, SS2MotionHistory::Camera& previous)
+      {
+         const std::lock_guard lock(history.mutex);
+         if (history.pass_current[0].valid)
+         {
+            current = history.pass_current[0];
+            previous = history.pass_previous[0].valid ? history.pass_previous[0] : current;
+         }
+         else
+         {
+            current = history.current_camera;
+            previous = history.previous_camera.valid ? history.previous_camera : current;
+         }
+         return current.valid;
+      }
+
+      // The matrices of the reprojection from this frame's camera to last frame's (see "Reprojection"). False if this frame's view projection is singular.
+      // "checked": the accuracy of the inverses is logged once through "Log" (null: not logged).
+      inline bool ComputeReprojection(const SS2MotionHistory::Camera& current, const SS2MotionHistory::Camera& previous, Reprojection& out, bool* checked, const char* log_tag)
+      {
+         const Mat4 cur_view_proj = ViewProjection(current.rows, false);
+         const Mat4 prev_view_proj = ViewProjection(previous.rows, false);
+         const Mat4 cur_view_proj_no_translation = ViewProjection(current.rows, true);
+         const Mat4 prev_view_proj_no_translation = ViewProjection(previous.rows, true);
+         Mat4 inverse, inverse_no_translation;
+         if (!Invert(cur_view_proj, inverse) || !Invert(cur_view_proj_no_translation, inverse_no_translation))
+            return false;
+         if (checked && !std::exchange(*checked, true))
+         {
+            const double error = InverseError(cur_view_proj, inverse);
+            const double error_no_translation = InverseError(cur_view_proj_no_translation, inverse_no_translation);
+            Log(error <= 1e-9 && error_no_translation <= 1e-9 ? reshade::log::level::info : reshade::log::level::warning, std::string(log_tag ? log_tag : "") + "VP * InvVP - I: max " + std::to_string(error) + ", without translation " + std::to_string(error_no_translation));
+         }
+         const Mat4 reprojection = Multiply(prev_view_proj, inverse);
+         for (int i = 0; i < 4; i++)
+         {
+            for (int j = 0; j < 4; j++)
+            {
+               out.reprojection[i][j] = float(reprojection[i][j]);
+               out.inv_cur_view_proj_no_translation[i][j] = float(inverse_no_translation[i][j]);
+               out.cur_view_proj_no_translation[i][j] = float(cur_view_proj_no_translation[i][j]);
+               out.prev_view_proj_no_translation[i][j] = float(prev_view_proj_no_translation[i][j]);
+            }
+         }
+         return true;
+      }
+
+      // The compositions and inversions are a pure function of the two cameras' rows and the fill and the blur ask for the same pair each frame: the last
+      // result is kept and reused (the same rows give the same matrices), so the four compositions and two inversions run once per frame.
+      struct ReprojectionCache
+      {
+         float current[8][4] = {};
+         float previous[8][4] = {};
+         Reprojection result = {};
+         bool ok = false;
+         bool valid = false;
+      };
+      inline std::mutex g_reprojection_mutex; // Never held across a D3D call (there is none here)
+      inline ReprojectionCache g_reprojection_cache;
+
+      inline bool BuildReprojection(const SS2MotionHistory::Camera& current, const SS2MotionHistory::Camera& previous, Reprojection& out, bool* checked = nullptr, const char* log_tag = nullptr)
+      {
+         const bool want_log = checked && !*checked; // The accuracy log needs the computation
+         if (!want_log)
+         {
+            const std::lock_guard lock(g_reprojection_mutex);
+            const ReprojectionCache& cache = g_reprojection_cache;
+            if (cache.valid && std::memcmp(cache.current, current.rows, sizeof(cache.current)) == 0 && std::memcmp(cache.previous, previous.rows, sizeof(cache.previous)) == 0)
+            {
+               if (cache.ok)
+                  out = cache.result;
+               return cache.ok;
+            }
+         }
+         Reprojection result = {};
+         const bool ok = ComputeReprojection(current, previous, result, checked, log_tag);
+         {
+            const std::lock_guard lock(g_reprojection_mutex);
+            ReprojectionCache& cache = g_reprojection_cache;
+            std::memcpy(cache.current, current.rows, sizeof(cache.current));
+            std::memcpy(cache.previous, previous.rows, sizeof(cache.previous));
+            cache.result = result;
+            cache.ok = ok;
+            cache.valid = true;
+         }
+         if (ok)
+            out = result;
+         return ok;
+      }
+
       // The depth SRV (R32_FLOAT view of the R32_TYPELESS depth buffer), created once per depth resource. Null (and logged once) if it can't be.
       inline ID3D11ShaderResourceView* EnsureDepthSRV(ID3D11Device* native_device, State& state, ID3D11DepthStencilView* dsv, UINT width, UINT height)
       {
@@ -205,11 +332,12 @@ namespace SS2MotionFill
 
    // Runs the fill once per frame. "dsv": the scene's depth view (intact depth). "at_clear": which hook calls it (counters only).
    // "uav_max_count": the device's UAV slot count (for the state stacks). Returns whether the dispatch ran.
-   inline bool Run(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, SS2MotionHistory::DeviceState& history, SS2MotionVectors::State& mv_state, State& state, ID3D11ComputeShader* cs, ID3D11DepthStencilView* dsv, UINT uav_max_count, bool at_clear)
+   inline bool Run(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, SS2MotionHistory::DeviceState& history, SS2MotionVectors::State& mv_state, State& state, ID3D11ComputeShader* cs, ID3D11DepthStencilView* dsv, UINT uav_max_count, bool at_clear, bool caller_saves_state = false)
    {
-      if (!g_enable || !cs || !dsv || g_ran_this_frame.load())
+      if (!g_enable || !SS2MotionVectors::IsActive() || !mv_state.sentinel_cleared.load(std::memory_order_relaxed) || !cs || !dsv || g_ran_this_frame.load()) // Not cleared: the target holds an old frame
          return false;
 
+      g_last_state = &state;
       ComPtr<ID3D11UnorderedAccessView> mv_uav;
       UINT width, height;
       {
@@ -227,20 +355,7 @@ namespace SS2MotionFill
 
       // The cameras of pass 0 (the model draws of the pass bound them), else the world's
       SS2MotionHistory::Camera current, previous;
-      {
-         const std::lock_guard lock(history.mutex);
-         if (history.pass_current[0].valid)
-         {
-            current = history.pass_current[0];
-            previous = history.pass_previous[0].valid ? history.pass_previous[0] : current;
-         }
-         else
-         {
-            current = history.current_camera;
-            previous = history.previous_camera.valid ? history.previous_camera : current;
-         }
-      }
-      if (!current.valid)
+      if (!Detail::SelectCameras(history, current, previous))
          return false;
 
       ID3D11ShaderResourceView* const depth_srv = Detail::EnsureDepthSRV(native_device, state, dsv, width, height);
@@ -254,44 +369,36 @@ namespace SS2MotionFill
       }
 
       Constants constants = {};
-      std::memcpy(constants.cur_view_rows, current.rows, sizeof(constants.cur_view_rows));
-      std::memcpy(constants.prev_view_rows, previous.rows, sizeof(constants.prev_view_rows));
+      if (!Detail::BuildReprojection(current, previous, constants.reprojection, &state.checked_inverse))
       {
-         const Detail::Mat4 view_proj = Detail::ViewProjection(current.rows, false);
-         const Detail::Mat4 view_proj_no_translation = Detail::ViewProjection(current.rows, true);
-         Detail::Mat4 inverse, inverse_no_translation;
-         if (!Detail::Invert(view_proj, inverse) || !Detail::Invert(view_proj_no_translation, inverse_no_translation))
-         {
-            if (!std::exchange(state.checked_inverse, true))
-               Detail::Log(reshade::log::level::warning, "the view projection can't be inverted");
-            return false;
-         }
-         if (!std::exchange(state.checked_inverse, true))
-         {
-            const double error = Detail::InverseError(view_proj, inverse);
-            const double error_no_translation = Detail::InverseError(view_proj_no_translation, inverse_no_translation);
-            Detail::Log(error <= 1e-9 && error_no_translation <= 1e-9 ? reshade::log::level::info : reshade::log::level::warning, "VP * InvVP - I: max " + std::to_string(error) + ", without translation " + std::to_string(error_no_translation));
-         }
-         for (int i = 0; i < 4; i++)
-         {
-            for (int j = 0; j < 4; j++)
-            {
-               constants.inv_cur_view_proj[i][j] = float(inverse[i][j]);
-               constants.inv_cur_view_proj_no_translation[i][j] = float(inverse_no_translation[i][j]);
-            }
-         }
+         if (!std::exchange(state.logged_singular, true))
+            Detail::Log(reshade::log::level::warning, "the view projection can't be inverted");
+         return false;
       }
       constants.size[0] = width;
       constants.size[1] = height;
+      {
+         // The depth was rasterised shifted by the jitter (NDC y up): pixel offset 2 * x / width, -2 * y / height
+         float jitter_x, jitter_y;
+         SS2Jitter::GetJitterPixels(jitter_x, jitter_y);
+         constants.jitter_ndc[0] = 2.f * jitter_x / float(width);
+         constants.jitter_ndc[1] = -2.f * jitter_y / float(height);
+      }
+#if DEVELOPMENT
+      constants.object_motion = g_object_motion_enable ? 1 : 0;
+#endif
       native_device_context->UpdateSubresource(state.constants.get(), 0, nullptr, &constants, 0, 0);
 
       g_ran_this_frame = true;
       {
          // The depth (a DSV) and the motion vector target (an RTV) can't be bound for the dispatch: the output merger is emptied and put back after
          DrawStateStack<DrawStateStackType::FullGraphics> graphics_state;
-         graphics_state.Cache(native_device_context, uav_max_count);
          DrawStateStack<DrawStateStackType::Compute> compute_state;
-         compute_state.Cache(native_device_context, 2); // Only u0 and u1 are touched
+         if (!caller_saves_state) // Else the caller cached the state once for all its passes (it restores it after the last)
+         {
+            graphics_state.Cache(native_device_context, uav_max_count);
+            compute_state.Cache(native_device_context, 2); // Only u0 and u1 are touched
+         }
 
 #if DEVELOPMENT
          // The object motion texture (recreated on a size change), bound at u1 only while the test wants it
@@ -343,17 +450,25 @@ namespace SS2MotionFill
          ID3D11ShaderResourceView* const null_srv = nullptr;
          native_device_context->CSSetShaderResources(0, 1, &null_srv);
 
-         compute_state.Restore(native_device_context);
-         graphics_state.Restore(native_device_context);
+         if (!caller_saves_state)
+         {
+            compute_state.Restore(native_device_context);
+            graphics_state.Restore(native_device_context);
+         }
       }
       g_runs_frame++;
       (at_clear ? g_at_clear_frame : g_at_prefilter_frame)++;
       return true;
    }
 
-   // At present: the frame's counters are published, the per frame flag reset.
+   // At present: the frame's counters are published, the per frame flag reset. When the motion vectors stopped being needed, the depth view (a reference on
+   // the game's depth buffer), the constants and the object motion texture are released (the next run recreates them).
    inline void OnPresent()
    {
+      const bool active = SS2MotionVectors::IsActive();
+      if (g_was_active && !active && g_last_state)
+         g_last_state->Release();
+      g_was_active = active;
       g_runs_last_frame = std::exchange(g_runs_frame, 0);
       g_at_clear_last_frame = std::exchange(g_at_clear_frame, 0);
       g_at_prefilter_last_frame = std::exchange(g_at_prefilter_frame, 0);

@@ -4,16 +4,21 @@
 // - The target (R16G16_FLOAT, UV space, previous minus current) is the size of the scene render target; the frame's first world draw clears it to a
 //   sentinel meaning "no motion written" (the later fill step replaces it with the camera reprojection).
 // - An eligible model draw (see "TryDraw()") is drawn with the target at RT1, the previous frame's model buffers at VS t8-t11 and a per renderer
-//   constant buffer at b10 (VS and PS), then everything is put back. The shaders expect exactly this layout (see the plan, "Fixed interface").
+//   constant buffer at b10 (VS and PS), then everything is put back. The shaders expect exactly this layout ("Constants", "kFirstPreviousSlot").
+// - All of it (the draws, the sentinel clear, the model history copies and remap uploads) only runs while "IsActive()": a consumer (upscaler, motion
+//   blur) asked for motion vectors in the last frame ("g_requested"), or in DEVELOPMENT "g_dev_force".
 // Passes: the first person view model is drawn after a mid frame depth clear of the scene's depth buffer with its own camera, so the model draws are
 // counted in passes (0 = with the world, +1 per clear after the first world draw) and every (renderer, pass) has its own b10 with the cameras the draws bound.
 // Renderer 0 = MD (objects), 1 = MM (characters), as in "object_identity.h" and "motion_history.h".
 //
-// Threading: "State::mutex" guards the flags and the target handles, never held across a D3D call (ReShade raises events from inside them).
+// Threading: "State::mutex" guards the flags and the target handles, never held across a D3D call (ReShade raises events from inside them). The draws and
+// the present run on the render thread; the "g_*_frame" counters are plain integers for the MCP (see "motion_history.h").
 
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cstddef>
+#include <cstring>
 #include <functional>
 #include <mutex>
 #include <unordered_map>
@@ -29,6 +34,28 @@ namespace SS2MotionVectors
 
    // The "mv.*" counters (MCP): the last finished frame's values
    inline bool g_enable = true; // "MV Draws": off, nothing here happens
+   // Set every frame by the consumers of the motion vectors (upscaler, motion blur): true while they want them, false otherwise. The work starts the
+   // frame after the first request (the first active frame has no object history: its objects get no motion of their own).
+   inline std::atomic<bool> g_requested{false};
+#if DEVELOPMENT
+   // "MV Force" (dev): keep everything on without a consumer, for the MCP and the warp test. Off by default so the consumer gate (activation, deactivation,
+   // history drop, release of the target) runs in development builds too; the toggle stays registered to raise it for an inspection.
+   inline bool g_dev_force = false;
+#endif
+
+   // Whether the motion vectors are produced: draws, sentinel clear, model history copies, remap and b10 uploads. The mod's fill follows it too.
+   inline bool IsActive()
+   {
+      if (!g_enable)
+         return false;
+      if (g_requested.load(std::memory_order_relaxed))
+         return true;
+#if DEVELOPMENT
+      return g_dev_force;
+#else
+      return false;
+#endif
+   }
    inline uint32_t g_drawn_frame = 0, g_drawn_last_frame = 0;
    inline uint32_t g_no_object_history_frame = 0, g_no_object_history_last_frame = 0;
    inline uint32_t g_refused_target_frame = 0, g_refused_target_last_frame = 0;
@@ -39,6 +66,9 @@ namespace SS2MotionVectors
    inline uint32_t g_pass1_drawn_frame = 0, g_pass1_drawn_last_frame = 0;
    inline uint32_t g_passes_mask_frame = 0;
    inline uint32_t g_refused_not_custom_frame = 0, g_refused_not_custom_last_frame = 0;
+   inline uint32_t g_refused_mismatch_frame = 0, g_refused_mismatch_last_frame = 0; // Draws whose t1-t3 aren't their renderer's first draw's
+   // Constant uploads (all builds) whose bound camera differs from the pass's camera record (pass 0's is the world draw's, see "GetPassConstants()")
+   inline uint32_t g_camera_differs_frame = 0, g_camera_differs_last_frame = 0;
 
    constexpr int kMaxPasses = SS2MotionHistory::kMaxPasses;
    constexpr int kConstantsSets = 3; // b10 sets: renderer 0 (MD), 1 (MM), 2 (sprites)
@@ -48,16 +78,17 @@ namespace SS2MotionVectors
    inline std::atomic<bool> g_world_seen = false;
    inline std::atomic<uint32_t> g_pass = 0;
 
-   // The "clear_depth_stencil_view" event: a depth clear of the scene's depth buffer after the frame's first world draw starts the next pass
-   // Set by the game mod: called right before the clear that starts pass 1 (the world depth still intact), for the motion vector fill (see "motion_fill.h")
+   // Set by the game mod: called right before the clear that starts pass 1 (the world depth still intact), for the motion vector fill (see "motion_fill.h").
+   // Only while "IsActive()".
    inline void (*g_before_pass_one_clear)(reshade::api::command_list* cmd_list, reshade::api::resource_view dsv) = nullptr;
 
+   // The "clear_depth_stencil_view" event: a depth clear of the scene's depth buffer after the frame's first world draw starts the next pass
    inline bool OnClearDepthStencilView(reshade::api::command_list* cmd_list, reshade::api::resource_view dsv, const float* depth, const uint8_t* /*stencil*/, uint32_t /*rect_count*/, const reshade::api::rect* /*rects*/)
    {
       if (depth && dsv.handle != 0 && g_world_seen.load() && dsv.handle == g_scene_dsv.load())
       {
          uint32_t pass = g_pass.load();
-         if (pass == 0 && g_before_pass_one_clear)
+         if (pass == 0 && g_before_pass_one_clear && IsActive())
             g_before_pass_one_clear(cmd_list, dsv);
          while (pass < uint32_t(kMaxPasses - 1) && !g_pass.compare_exchange_weak(pass, pass + 1)) {}
       }
@@ -70,18 +101,67 @@ namespace SS2MotionVectors
       static bool registered = false;
       if (std::exchange(registered, true))
          return;
+      SS2MotionHistory::g_is_active = &IsActive;
+      SS2ObjectIdentity::g_is_active = &IsActive;
       reshade::register_event<reshade::addon_event::clear_depth_stencil_view>(OnClearDepthStencilView);
    }
 
-   // b10 as the shaders read it
+   // The game's view projection of a camera, composed in double: clip = M * (world, 1), M[row][column]. "rows" are the RenderView rows (0-3 projection, 4-7 view),
+   // the matrices being stored as the game's VS reads them (the rows are matrix columns): column j of M = sum over k of (projection column k = rows[k]) *
+   // (view column j)[k]. "zero_translation": the view's translation is dropped (the game draws the sky like that). Used for b10 and by "motion_fill.h".
+   inline void ComposeViewProjection(const float rows[8][4], bool zero_translation, double out[4][4])
+   {
+      for (int j = 0; j < 4; j++)
+      {
+         double view_column[4];
+         for (int k = 0; k < 4; k++)
+            view_column[k] = rows[4 + j][k];
+         if (zero_translation && j == 3)
+            view_column[0] = view_column[1] = view_column[2] = 0.0;
+         for (int i = 0; i < 4; i++)
+         {
+            double sum = 0.0;
+            for (int k = 0; k < 4; k++)
+               sum += double(rows[k][i]) * view_column[k];
+            out[i][j] = sum;
+         }
+      }
+   }
+
+   // b10 as the shaders read it ("cbuffer SS2MotionVectors" in "Includes/SS2MotionVectors.hlsl"): the cameras' view projections, row major, composed in double
+   // MV layout switch: "ENABLE_SS2_MOTION_VECTORS" in the shaders is always 1 in a build (the header errors otherwise): this file's RT1, UAV and t8-t11 bindings are its layout.
    struct Constants
    {
-      float cur_view_rows[8][4];  // This frame's "RenderView" rows 0-7
-      float prev_view_rows[8][4]; // Last frame's (= current without camera history)
+      float cur_view_proj[4][4];  // This frame's, clip = M * (world, 1)
+      float prev_view_proj[4][4]; // Last frame's (= current without camera history)
       uint32_t object_history_valid;
-      uint32_t pad[3];
+      uint32_t enabled; // 1: the draw writes the motion vector target (the shaders skip the math when the buffer isn't bound or this is 0)
+      uint32_t pad[2];
    };
-   static_assert(sizeof(Constants) == 272, "b10 layout is fixed by the shaders");
+   static_assert(sizeof(Constants) == 144, "b10 layout is fixed by the shaders");
+   static_assert(offsetof(Constants, prev_view_proj) == 64 && offsetof(Constants, object_history_valid) == 128 && offsetof(Constants, enabled) == 132, "b10 layout is fixed by the shaders");
+
+   namespace Detail
+   {
+      // The blend state clones the model draws use: the game's state with RT1 (the motion vectors) written without blending (by the original state's
+      // pointer; the clone holds a reference to the original so its address can't come back for another state while it is cached).
+      struct BlendClone
+      {
+         ComPtr<ID3D11BlendState> original;
+         ComPtr<ID3D11BlendState> clone;
+      };
+      inline std::mutex g_blend_clones_mutex;
+      inline std::unordered_map<ID3D11BlendState*, BlendClone> g_blend_clones;
+      constexpr size_t kMaxBlendClones = 512;
+
+      // The device is going away: the clones (and the game's blend states they keep alive) go with it, not at process exit
+      inline void ReleaseBlendClones()
+      {
+         std::unordered_map<ID3D11BlendState*, BlendClone> dropped; // Released after the lock
+         const std::lock_guard lock(g_blend_clones_mutex);
+         dropped.swap(g_blend_clones);
+      }
+   } // namespace Detail
 
    struct State
    {
@@ -91,8 +171,11 @@ namespace SS2MotionVectors
       ComPtr<ID3D11ShaderResourceView> srv;
       ComPtr<ID3D11UnorderedAccessView> uav; // Null without typed load support (the fill needs it)
       UINT width = 0, height = 0;
-      bool cleared = false; // The sentinel clear of this frame happened
-      ComPtr<ID3D11DepthStencilView> scene_dsv; // The depth view bound at the frame's first world draw (for the fill's fallback)
+      std::atomic<bool> cleared = false; // The first world draw of this frame was seen (the sentinel clear happened if it was active)
+      std::atomic<bool> sentinel_cleared = false; // The target holds this frame's sentinel (drawn on and filled only then)
+      ComPtr<ID3D11DepthStencilView> scene_dsv; // The depth view bound at the frame's first world draw, only while the vectors are active (the shared state cache reads it)
+      ComPtr<ID3D11Resource> scene_resource;    // The render target of the frame's first world draw, the one the vector target was sized for (published for the users of the scene target)
+      bool was_active = false;                  // "IsActive()" at the last present (render thread only)
       ComPtr<ID3D11Buffer> constants_buffer[kConstantsSets][kMaxPasses]; // Per renderer, plus the sprites' (see "sprite_motion_vectors.h")
       bool constants_updated[kConstantsSets][kMaxPasses] = {}; // Uploaded this frame
 
@@ -105,6 +188,7 @@ namespace SS2MotionVectors
          rtv.reset();
          texture.reset();
          scene_dsv.reset();
+         scene_resource.reset();
          for (int r = 0; r < kConstantsSets; r++)
          {
             for (int p = 0; p < kMaxPasses; p++)
@@ -115,11 +199,32 @@ namespace SS2MotionVectors
          }
          width = height = 0;
          cleared = false;
+         sentinel_cleared = false;
+         Detail::ReleaseBlendClones();
       }
    };
 
    namespace Detail
    {
+      // What the last draws' render target was (pointer, low bit: it is the scene target), to skip the resource queries of the next draws with the same
+      // one. Dropped when the target changes and at present.
+      inline std::atomic<uintptr_t> g_target_cache = 0;
+      inline std::atomic<uintptr_t> g_depth_cache = 0;     // The same for the depth state: low bit = depth written
+      inline std::atomic<uintptr_t> g_nonscene_target = 0; // A render target the world draw probe found not to be the scene
+      // The objects the three cache keys above point to, held until present so an address can't come back for another object within the frame (render thread only)
+      inline ComPtr<ID3D11RenderTargetView> g_target_cache_ref;
+      inline ComPtr<ID3D11DepthStencilState> g_depth_cache_ref;
+      inline ComPtr<ID3D11RenderTargetView> g_nonscene_target_ref;
+      inline void DropCaches()
+      {
+         g_target_cache = 0;
+         g_depth_cache = 0;
+         g_nonscene_target = 0;
+         g_target_cache_ref.reset();
+         g_depth_cache_ref.reset();
+         g_nonscene_target_ref.reset();
+      }
+
       // Created or recreated at the scene render target's size. Call without the lock (D3D calls inside).
       inline bool EnsureTarget(ID3D11Device* native_device, State& state, UINT width, UINT height)
       {
@@ -147,6 +252,9 @@ namespace SS2MotionVectors
          state.width = created ? width : 0;
          state.height = created ? height : 0;
          state.cleared = false; // A new target holds nothing
+         state.sentinel_cleared = false;
+         g_target_cache = 0;
+         g_target_cache_ref.reset();
          return created;
       }
 
@@ -169,17 +277,6 @@ namespace SS2MotionVectors
             state.constants_buffer[r][pass] = std::move(buffer);
          return state.constants_buffer[r][pass].get();
       }
-
-      // The blend state clones the model draws use: the game's state with RT1 (the motion vectors) written without blending (by the original state's
-      // pointer; the clone holds a reference to the original so its address can't come back for another state while it is cached).
-      struct BlendClone
-      {
-         ComPtr<ID3D11BlendState> original;
-         ComPtr<ID3D11BlendState> clone;
-      };
-      inline std::mutex g_blend_clones_mutex;
-      inline std::unordered_map<ID3D11BlendState*, BlendClone> g_blend_clones;
-      constexpr size_t kMaxBlendClones = 512;
 
       // Null if the clone can't be made (the draw is then left alone). Call without the lock.
       inline ID3D11BlendState* GetBlendClone(ID3D11Device* native_device, ID3D11BlendState* original, const D3D11_BLEND_DESC& original_desc, ComPtr<ID3D11BlendState>& holder)
@@ -212,7 +309,7 @@ namespace SS2MotionVectors
          {
             const std::lock_guard lock(g_blend_clones_mutex);
             if (g_blend_clones.size() >= kMaxBlendClones)
-               dropped.swap(g_blend_clones);
+               dropped.insert(g_blend_clones.extract(g_blend_clones.begin())); // One entry out (an arbitrary one), not the whole cache
             BlendClone& entry = g_blend_clones[original];
             if (!entry.clone)
             {
@@ -226,20 +323,17 @@ namespace SS2MotionVectors
    } // namespace Detail
 
    // Every graphics draw ("OnDrawOrDispatch()", after "SS2MotionHistory::OnDraw()"): the frame's first world draw (the scene is the render target
-   // it draws to) sizes the target and clears it to the sentinel.
+   // it draws to) starts the frame's passes and, while the motion vectors are needed, sizes the target and clears it to the sentinel.
    inline void OnDraw(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, State& state, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes)
    {
-      if (!g_enable || !original_shader_hashes.Contains(SS2MotionHistory::kWorldVertexShader, reshade::api::shader_stage::vertex))
+      if (!g_enable || state.cleared.load(std::memory_order_relaxed) || !original_shader_hashes.Contains(SS2MotionHistory::kWorldVertexShader, reshade::api::shader_stage::vertex))
          return;
-      {
-         const std::lock_guard lock(state.mutex);
-         if (state.cleared)
-            return;
-      }
       ComPtr<ID3D11RenderTargetView> scene_rtv;
       ComPtr<ID3D11DepthStencilView> scene_dsv;
       native_device_context->OMGetRenderTargets(1, scene_rtv.put(), scene_dsv.put());
       if (!scene_rtv)
+         return;
+      if (uintptr_t(scene_rtv.get()) == Detail::g_nonscene_target.load(std::memory_order_relaxed)) // Probed already this frame
          return;
       ComPtr<ID3D11Resource> scene_resource;
       scene_rtv->GetResource(scene_resource.put());
@@ -249,24 +343,38 @@ namespace SS2MotionVectors
       D3D11_TEXTURE2D_DESC scene_desc;
       scene_texture->GetDesc(&scene_desc);
       if (scene_desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT || scene_desc.SampleDesc.Count != 1) // Not the scene: try the next world draw
+      {
+         Detail::g_nonscene_target = uintptr_t(scene_rtv.get());
+         Detail::g_nonscene_target_ref = scene_rtv;
          return;
-      if (!Detail::EnsureTarget(native_device, state, scene_desc.Width, scene_desc.Height))
+      }
+      const bool active = IsActive();
+      if (active && !Detail::EnsureTarget(native_device, state, scene_desc.Width, scene_desc.Height))
          return;
       ComPtr<ID3D11RenderTargetView> mv_rtv;
       {
          const std::lock_guard lock(state.mutex);
          mv_rtv = state.rtv;
-         state.scene_dsv = scene_dsv;
+         state.scene_dsv = active ? scene_dsv : nullptr; // Not kept while nothing consumes the vectors (the cache of the trigger draws tests it)
+         state.scene_resource = scene_resource;
          state.cleared = true;
       }
+      // The passes are followed even when the motion vectors aren't needed (the model draws of the passes' cameras are used by other steps)
       g_pass = 0;
       g_scene_dsv = uintptr_t(scene_dsv.get());
       g_world_seen = true;
+      if (!active)
+         return; // The target (if any) holds an older frame: nothing may read it
       const float sentinel[4] = {kSentinel, kSentinel, 0.f, 0.f};
       native_device_context->ClearRenderTargetView(mv_rtv.get(), sentinel);
+      state.sentinel_cleared = true;
    }
 
-   // The b10 of a (constants set, pass): uploaded once per frame at its first draw (with the camera that draw is drawn with, against the same pass of last frame).
+   // The b10 of a (constants set, pass): uploaded once per frame at its first draw (with the camera that draw is drawn with, against the same pass of last
+   // frame: the current one when that pass had no camera last frame or the frame is a camera cut, so no camera motion).
+   // Pass 0's camera record belongs to the world draw ("SS2MotionHistory::Detail::ReadCamera()", the authoritative source, also used by the fill, the blur, the
+   // depth conversion and the upscaler): an upload never overwrites it. Passes 1 and up have no world draw: the first upload that finds the record empty sets it.
+   // An upload whose bound camera differs from the pass's record is counted ("g_camera_differs_frame").
    // Null if the buffer can't be created. Call without the locks.
    inline ID3D11Buffer* GetPassConstants(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, SS2MotionHistory::DeviceState& history, State& state, int r, int pass, bool object_history_valid)
    {
@@ -287,12 +395,28 @@ namespace SS2MotionVectors
             const std::lock_guard lock(history.mutex);
             if (!current.valid)
                current = history.current_camera;
-            history.pass_current[pass] = current;
+            SS2MotionHistory::Camera& record = history.pass_current[pass];
+            if (!record.valid)
+               record = current; // Passes 1 and up (pass 0's world draw had no complete camera shadow: nothing better to record)
+            else if (current.valid && std::memcmp(record.rows, current.rows, sizeof(record.rows)) != 0)
+               g_camera_differs_frame++;
             const SS2MotionHistory::Camera& previous = history.pass_previous[pass].valid ? history.pass_previous[pass] : current;
-            std::memcpy(constants.cur_view_rows, current.rows, sizeof(constants.cur_view_rows));
-            std::memcpy(constants.prev_view_rows, previous.rows, sizeof(constants.prev_view_rows));
+            double view_proj[4][4];
+            ComposeViewProjection(current.rows, false, view_proj);
+            for (int i = 0; i < 4; i++)
+            {
+               for (int j = 0; j < 4; j++)
+                  constants.cur_view_proj[i][j] = float(view_proj[i][j]);
+            }
+            ComposeViewProjection(previous.rows, false, view_proj);
+            for (int i = 0; i < 4; i++)
+            {
+               for (int j = 0; j < 4; j++)
+                  constants.prev_view_proj[i][j] = float(view_proj[i][j]);
+            }
          }
          constants.object_history_valid = object_history_valid ? 1 : 0;
+         constants.enabled = 1;
          native_device_context->UpdateSubresource(constants_buffer, 0, nullptr, &constants, 0, 0);
       }
       return constants_buffer;
@@ -302,7 +426,7 @@ namespace SS2MotionVectors
    // else it returns "None" and the caller draws it normally. "before_draw" runs right before the draw (the core's per draw setup of a replaced draw).
    inline DrawOrDispatchOverrideType TryDraw(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, SS2MotionHistory::DeviceState& history, State& state, CommandListData& cmd_list_data, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, const std::function<void()>& original_draw_dispatch_func, const std::function<void()>& before_draw)
    {
-      if (!g_enable || !original_draw_dispatch_func)
+      if (!original_draw_dispatch_func || !IsActive())
          return DrawOrDispatchOverrideType::None;
       const int r = SS2MotionHistory::Detail::RendererOfVertexShader(original_shader_hashes);
       if (r < 0)
@@ -344,16 +468,28 @@ namespace SS2MotionVectors
          mv_width = state.width;
          mv_height = state.height;
       }
-      bool scene_target = original_rtv && mv_rtv && !other_targets;
+      bool scene_target = original_rtv && mv_rtv && !other_targets && state.sentinel_cleared.load(std::memory_order_relaxed); // Not cleared: it turned on mid frame
       if (scene_target)
       {
-         ComPtr<ID3D11Resource> resource;
-         original_rtv->GetResource(resource.put());
-         ComPtr<ID3D11Texture2D> texture;
-         D3D11_TEXTURE2D_DESC desc = {};
-         if (resource && SUCCEEDED(resource->QueryInterface(texture.put())))
-            texture->GetDesc(&desc);
-         scene_target = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && desc.SampleDesc.Count == 1 && desc.Width == mv_width && desc.Height == mv_height;
+         // The resource queries are cached per render target (dropped when the motion vector target is recreated and at present)
+         const uintptr_t key = uintptr_t(original_rtv.get());
+         const uintptr_t cached = Detail::g_target_cache.load(std::memory_order_relaxed);
+         if ((cached & ~uintptr_t(1)) == key)
+         {
+            scene_target = (cached & 1) != 0;
+         }
+         else
+         {
+            ComPtr<ID3D11Resource> resource;
+            original_rtv->GetResource(resource.put());
+            ComPtr<ID3D11Texture2D> texture;
+            D3D11_TEXTURE2D_DESC desc = {};
+            if (resource && SUCCEEDED(resource->QueryInterface(texture.put())))
+               texture->GetDesc(&desc);
+            scene_target = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && desc.SampleDesc.Count == 1 && desc.Width == mv_width && desc.Height == mv_height;
+            Detail::g_target_cache = key | (scene_target ? 1u : 0u);
+            Detail::g_target_cache_ref = original_rtv;
+         }
       }
       if (!scene_target)
       {
@@ -367,12 +503,26 @@ namespace SS2MotionVectors
          ComPtr<ID3D11DepthStencilState> depth_state;
          UINT stencil_ref;
          native_device_context->OMGetDepthStencilState(depth_state.put(), &stencil_ref);
-         D3D11_DEPTH_STENCIL_DESC depth_desc = {};
-         if (depth_state)
-            depth_state->GetDesc(&depth_desc);
+         const uintptr_t key = uintptr_t(depth_state.get());
+         const uintptr_t cached = Detail::g_depth_cache.load(std::memory_order_relaxed);
+         if (depth_state && (cached & ~uintptr_t(1)) == key)
+         {
+            depth_written = (cached & 1) != 0; // The same state as the last draw's (cached per state, dropped at present)
+         }
          else
-            depth_desc = CD3D11_DEPTH_STENCIL_DESC(D3D11_DEFAULT); // The default state: depth on, written
-         depth_written = depth_desc.DepthEnable && depth_desc.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ALL;
+         {
+            D3D11_DEPTH_STENCIL_DESC depth_desc = {};
+            if (depth_state)
+               depth_state->GetDesc(&depth_desc);
+            else
+               depth_desc = CD3D11_DEPTH_STENCIL_DESC(D3D11_DEFAULT); // The default state: depth on, written
+            depth_written = depth_desc.DepthEnable && depth_desc.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ALL;
+            if (depth_state)
+            {
+               Detail::g_depth_cache = key | (depth_written ? 1u : 0u);
+               Detail::g_depth_cache_ref = depth_state;
+            }
+         }
       }
       if (!depth_written)
       {
@@ -380,7 +530,8 @@ namespace SS2MotionVectors
          return DrawOrDispatchOverrideType::None;
       }
 
-      // Blending doesn't matter: motion follows depth writes. The draw gets a clone of the blend state that writes RT1 without blending.
+      // Blending doesn't matter: motion follows depth writes, so blended draws that write depth get motion too (counted in "g_drawn_blended_frame").
+      // The draw gets a clone of the blend state that writes RT1 without blending.
       ComPtr<ID3D11BlendState> original_blend_state;
       FLOAT blend_factor[4];
       UINT sample_mask;
@@ -397,6 +548,7 @@ namespace SS2MotionVectors
       const int pass = int((std::min)(g_pass.load(), uint32_t(kMaxPasses - 1)));
       ComPtr<ID3D11ShaderResourceView> previous_srvs[kPreviousSlots];
       bool object_history_valid;
+      bool buffer_mismatch;
       {
          const std::lock_guard lock(history.mutex);
          const SS2MotionHistory::RendererState& renderer = history.renderers[r];
@@ -404,6 +556,14 @@ namespace SS2MotionVectors
             previous_srvs[i] = renderer.previous_srv[i];
          previous_srvs[3] = renderer.remap_srv;
          object_history_valid = renderer.prev_valid && renderer.remap_valid && previous_srvs[0] && previous_srvs[1] && previous_srvs[2] && previous_srvs[3];
+         buffer_mismatch = renderer.draw_mismatch;
+      }
+      if (buffer_mismatch)
+      {
+         // This draw's t1-t3 aren't the buffers the renderer's previous buffers and remap were made from (the guess that the EMM shader belongs to renderer
+         // MM, or a double buffered renderer): drawn as usual, the fill gives it the camera motion
+         g_refused_mismatch_frame++;
+         return DrawOrDispatchOverrideType::None;
       }
       ID3D11Buffer* const constants_buffer = GetPassConstants(native_device, native_device_context, history, state, r, pass, object_history_valid);
       if (!constants_buffer)
@@ -458,6 +618,13 @@ namespace SS2MotionVectors
    // At present: the frame's counters are published, the per frame flags reset.
    inline void OnPresent(State& state)
    {
+      // The consumers turned off: the target, the constants and the blend clones go (the next activation recreates them; a reference on the game's textures
+      // isn't kept for a feature that is off). Nothing else holds them: the fill, blur and upscaler only use them while "IsActive()".
+      const bool active = IsActive();
+      if (state.was_active && !active)
+         state.Release();
+      state.was_active = active;
+      g_camera_differs_last_frame = std::exchange(g_camera_differs_frame, 0);
       g_drawn_last_frame = std::exchange(g_drawn_frame, 0);
       g_no_object_history_last_frame = std::exchange(g_no_object_history_frame, 0);
       g_refused_target_last_frame = std::exchange(g_refused_target_frame, 0);
@@ -472,9 +639,13 @@ namespace SS2MotionVectors
       g_pass = 0;
       g_world_seen = false;
       g_refused_not_custom_last_frame = std::exchange(g_refused_not_custom_frame, 0);
+      g_refused_mismatch_last_frame = std::exchange(g_refused_mismatch_frame, 0);
+      Detail::DropCaches();
       const std::lock_guard lock(state.mutex);
       state.cleared = false;
+      state.sentinel_cleared = false;
       state.scene_dsv.reset();
+      state.scene_resource.reset();
       for (auto& updated : state.constants_updated)
          std::fill(std::begin(updated), std::end(updated), false);
    }

@@ -2,7 +2,7 @@
 #define SS2_DARK_MODEL_VS_HLSL
 
 // Shared declarations of the Dark model vertex shaders (Objects_0x6FEB3DA7, Objects_0x7C33A70C, Objects_0x7FCE6D95), as in the game's DarkModel.inc.
-// The t3 buffer (normals or quaternions) and t10 (the previous frame's t3) are declared by each shader, as their types differ.
+// The t3 buffer (normals or quaternions) is declared by each shader, as its type differs; so is t10 (the previous frame's t3) by the shaders that have a t3 quaternion buffer (MM, EMM: "prevQuatArray").
 #include "SS2MotionVectors.hlsl"
 
 cbuffer RenderView : register(b0)

@@ -3,18 +3,27 @@
 // CPU side object identity for the motion vectors: the game's model renderers ("darkMDRendererLocal" for the objects, "darkMMRendererLocal" for the
 // world models) upload an array of entries once per upload, each holding the engine's object id and the index of the draw command it fills. The
 // command index of a given object differs frame to frame, so this snapshots the entries at the upload and maps the previous frame's command index
-// of the same object to the current one ("GetRemap()"). It touches no D3D object. Nothing is rendered from it yet.
+// of the same object to the current one ("GetRemap()"). It touches no D3D object. "motion_history.h" uploads the remap, the object pixel shaders'
+// vertex shaders read it (see "PLAN_ss2-motion-vectors.md", "Design").
 //
 // The renderers' vtables are found through RTTI and the shared upload helper through a signature, both in the game's main module, so a game update
 // that moves or reshapes them disables the hook (with a warning in the log) instead of crashing.
 
+#include <Windows.h>
+
+#include <atomic>
 #include <cstdint>
 #include <cstring>
-#include <map>
+#include <format>
 #include <mutex>
 #include <string>
+#include <algorithm>
 #include <tuple>
+#include <unordered_map>
+#include <utility>
 #include <vector>
+
+#include "pe_scan.h" // Section finder, signature scan and SEH copy (shared with sprite_history.h). "core.hpp" (reshade, safetyhook) comes first.
 
 namespace SS2ObjectIdentity
 {
@@ -28,6 +37,10 @@ namespace SS2ObjectIdentity
    inline uint32_t g_invalid_last_frame = 0;
    inline uint32_t g_unknown_this_last_frame = 0;
 
+   // Set by "SS2MotionVectors::RegisterEvents()": whether the motion vectors are needed (null = always). While they aren't, the upload hook does nothing
+   // (the original helper still runs) and the snapshots are dropped at present, so the first frame after an activation has no history to match against.
+   inline bool (*g_is_active)() = nullptr;
+
 #if ENABLE_SAFETYHOOK
 
    namespace Detail
@@ -40,14 +53,7 @@ namespace SS2ObjectIdentity
 
       // (object id, model index, occurrence) of an entry in one upload
       using Key = std::tuple<int32_t, int32_t, uint32_t>;
-      using Snapshot = std::map<Key, int32_t>; // -> command index
-
-      struct Section
-      {
-         char name[9];
-         const uint8_t* begin;
-         size_t size;
-      };
+      using Snapshot = std::vector<std::pair<Key, int32_t>>; // Sorted by key -> command index (keys are unique within an upload)
 
       struct RendererState
       {
@@ -68,9 +74,13 @@ namespace SS2ObjectIdentity
       inline std::mutex mutex;
       inline RendererState renderers[2];
       inline uint32_t matched = 0, no_history = 0, dupes = 0, invalid = 0, unknown_this = 0; // This frame's accumulators
-      inline uint32_t frame = 0;
-      inline std::vector<uint8_t> copy_buffer; // "kMaxEntries" entries of the biggest size, allocated once
+#if DEVELOPMENT
+      inline uint32_t frame = 0; // Only for the periodic log
+#endif
+      inline std::vector<uint8_t> copy_buffer; // The entries of the biggest upload so far (grown on demand)
+      inline std::unordered_map<uint64_t, uint32_t> occurrences; // (object, model) -> entries seen so far in the upload being snapshot (scratch, under "mutex")
       inline safetyhook::MidHook hook;
+      inline std::atomic<bool> skipped_this_frame = false; // An upload was left unsnapshotted this frame (not needed): the frame's ordinals are incomplete
 
       // The reads below touch the game's memory, so they are in functions of their own with no C++ objects (required by __try)
       inline bool SafeReadHeader(const uint8_t* self, const void* md_vtable, const void* mm_vtable, Header& out)
@@ -92,19 +102,6 @@ namespace SS2ObjectIdentity
          }
       }
 
-      inline bool SafeCopy(void* destination, const void* source, size_t size)
-      {
-         __try
-         {
-            memcpy(destination, source, size);
-            return true;
-         }
-         __except (EXCEPTION_EXECUTE_HANDLER)
-         {
-            return false;
-         }
-      }
-
       inline void Log(reshade::log::level level, const std::string& text)
       {
          reshade::log::message(level, ("[SS2 Object Identity] " + text).c_str());
@@ -113,6 +110,11 @@ namespace SS2ObjectIdentity
       // The hooked helper's entry: rcx is the renderer
       inline void OnUpload(safetyhook::Context& ctx)
       {
+         if (g_is_active && !g_is_active())
+         {
+            skipped_this_frame = true;
+            return;
+         }
          const uint8_t* const self = reinterpret_cast<const uint8_t*>(ctx.rcx);
          Header header = {};
          const std::lock_guard lock(mutex);
@@ -133,7 +135,9 @@ namespace SS2ObjectIdentity
             return;
          }
          const size_t entry_size = kEntrySize[r];
-         if (copy_buffer.empty() || !SafeCopy(copy_buffer.data(), header.entries, header.count * entry_size))
+         if (copy_buffer.size() < header.count * entry_size)
+            copy_buffer.resize(header.count * entry_size);
+         if (header.count > 0 && !SS2PEScan::SafeCopy(copy_buffer.data(), header.entries, header.count * entry_size))
          {
             ++invalid;
             return;
@@ -152,7 +156,8 @@ namespace SS2ObjectIdentity
          remap.assign(header.cmd_count, -1);
          const Snapshot* previous = (ordinal < renderer.previous.size() ? &renderer.previous[ordinal] : nullptr);
 
-         std::map<std::pair<int32_t, int32_t>, uint32_t> occurrences;
+         snapshot.reserve(header.count);
+         occurrences.clear();
          for (uint32_t i = 0; i < header.count; i++)
          {
             const uint8_t* entry = copy_buffer.data() + i * entry_size;
@@ -160,19 +165,24 @@ namespace SS2ObjectIdentity
             memcpy(&model, entry + 0, 4);
             memcpy(&object, entry + 4, 4);
             memcpy(&command, entry + 8, 4);
-            const uint32_t occurrence = occurrences[{object, model}]++;
+            const uint32_t occurrence = occurrences[(uint64_t(uint32_t(object)) << 32) | uint32_t(model)]++;
             if (occurrence > 0)
                ++dupes;
             const Key key{object, model, occurrence};
             if (command >= 0 && static_cast<uint32_t>(command) < header.cmd_count)
-               snapshot[key] = command;
+            {
+               snapshot.emplace_back(key, command);
+            }
             else
-               continue; // Not a valid command index: counted as an object, but it can't be mapped
+            {
+               ++no_history; // Not a valid command index: counted as an object without history, so that objects == matched + no history
+               continue;
+            }
 
             if (previous != nullptr)
             {
-               const auto it = previous->find(key);
-               if (it != previous->end())
+               const auto it = std::lower_bound(previous->begin(), previous->end(), key, [](const std::pair<Key, int32_t>& item, const Key& k) { return item.first < k; });
+               if (it != previous->end() && it->first == key)
                {
                   remap[command] = it->second;
                   ++matched;
@@ -181,46 +191,12 @@ namespace SS2ObjectIdentity
             }
             ++no_history;
          }
+         std::sort(snapshot.begin(), snapshot.end(), [](const std::pair<Key, int32_t>& a, const std::pair<Key, int32_t>& b) { return a.first < b.first; });
          renderer.objects += header.count;
       }
 
-      inline bool FindSection(const uint8_t* base, const IMAGE_SECTION_HEADER* sections, WORD count, const char* name, Section& out)
-      {
-         for (WORD i = 0; i < count; i++)
-         {
-            if (strncmp(reinterpret_cast<const char*>(sections[i].Name), name, 8) == 0)
-            {
-               out.begin = base + sections[i].VirtualAddress;
-               out.size = sections[i].Misc.VirtualSize;
-               return true;
-            }
-         }
-         return false;
-      }
-
-      // Pattern bytes with a wildcard mask, returns the number of hits and the first one
-      inline size_t ScanPattern(const uint8_t* begin, size_t size, const uint8_t* pattern, const bool* wildcard, size_t length, const uint8_t*& first)
-      {
-         size_t hits = 0;
-         first = nullptr;
-         if (size < length)
-            return 0;
-         for (size_t i = 0; i + length <= size; i++)
-         {
-            size_t j = 0;
-            while (j < length && (wildcard[j] || begin[i + j] == pattern[j]))
-               j++;
-            if (j == length)
-            {
-               if (hits++ == 0)
-                  first = begin + i;
-            }
-         }
-         return hits;
-      }
-
       // The vtable of a class through its RTTI (x64 MSVC): type descriptor name -> complete object locator -> the vtable's slot -1
-      inline const uint8_t* FindVTable(const uint8_t* base, const IMAGE_SECTION_HEADER* sections, WORD section_count, const Section& rdata, const char* mangled_name)
+      inline const uint8_t* FindVTable(const uint8_t* base, const IMAGE_SECTION_HEADER* sections, WORD section_count, const SS2PEScan::Section& rdata, const char* mangled_name)
       {
          const size_t name_length = strlen(mangled_name);
          const uint8_t* type_descriptor = nullptr;
@@ -310,8 +286,8 @@ namespace SS2ObjectIdentity
       const IMAGE_SECTION_HEADER* sections = IMAGE_FIRST_SECTION(nt);
       const WORD section_count = nt->FileHeader.NumberOfSections;
       const size_t image_size = nt->OptionalHeader.SizeOfImage;
-      Detail::Section text = {}, rdata = {};
-      if (!Detail::FindSection(base, sections, section_count, ".text", text) || !Detail::FindSection(base, sections, section_count, ".rdata", rdata))
+      SS2PEScan::Section text, rdata;
+      if (!SS2PEScan::FindSection(base, ".text", text) || !SS2PEScan::FindSection(base, ".rdata", rdata))
       {
          Detail::Log(reshade::log::level::warning, ".text / .rdata not found, hook off");
          return;
@@ -326,12 +302,8 @@ namespace SS2ObjectIdentity
       }
       Detail::Log(reshade::log::level::info, std::format("vtables: MD RVA 0x{:X}, MM RVA 0x{:X}", static_cast<uint32_t>(md_vtable - base), static_cast<uint32_t>(mm_vtable - base)));
 
-      constexpr uint8_t kPattern[] = {0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x6C, 0x24, 0x20, 0x56, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B, 0xD9, 0x48, 0x83, 0xC1, 0x18,
-                                      0xE8, 0, 0, 0, 0, 0x8B, 0x43, 0x58, 0x48, 0x8B};
-      constexpr bool kWildcard[sizeof(kPattern)] = {false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-                                                    false, true, true, true, true, false, false, false, false, false};
       const uint8_t* helper = nullptr;
-      const size_t hits = Detail::ScanPattern(text.begin, text.size, kPattern, kWildcard, sizeof(kPattern), helper);
+      const size_t hits = SS2PEScan::Scan(text, "48 89 5C 24 18 48 89 6C 24 20 56 48 83 EC 30 48 8B D9 48 83 C1 18 E8 ?? ?? ?? ?? 8B 43 58 48 8B", helper, 2);
       if (hits != 1)
       {
          Detail::Log(reshade::log::level::warning, std::format("upload helper signature has {} hits (expected 1), hook off", hits));
@@ -346,7 +318,6 @@ namespace SS2ObjectIdentity
 
       Detail::renderers[Detail::kMD].vtable = md_vtable;
       Detail::renderers[Detail::kMM].vtable = mm_vtable;
-      Detail::copy_buffer.resize(static_cast<size_t>(Detail::kMaxEntries) * Detail::kEntrySize[Detail::kMD]);
 
       auto hook = safetyhook::MidHook::create(const_cast<uint8_t*>(helper), &Detail::OnUpload);
       if (!hook)
@@ -365,12 +336,16 @@ namespace SS2ObjectIdentity
       if (g_hook_installed == 0)
          return;
       const std::lock_guard lock(Detail::mutex);
+      // A frame with skipped uploads (or one the vectors aren't needed in) leaves no history: the next active frame must not pair with older snapshots
+      const bool incomplete = Detail::skipped_this_frame.exchange(false) || (g_is_active && !g_is_active());
       for (int r = 0; r < 2; r++)
       {
          Detail::RendererState& renderer = Detail::renderers[r];
          g_uploads_last_frame[r] = renderer.uploads;
          g_objects_last_frame[r] = renderer.objects;
-         if (renderer.uploads > 0) // No upload this frame keeps the last known history
+         if (incomplete)
+            renderer.previous.clear();
+         else if (renderer.uploads > 0) // No upload this frame keeps the last known history
          {
             renderer.current.resize(renderer.uploads);
             renderer.previous = std::move(renderer.current);
@@ -396,7 +371,7 @@ namespace SS2ObjectIdentity
       Detail::matched = Detail::no_history = Detail::dupes = Detail::invalid = Detail::unknown_this = 0;
    }
 
-   // For the later steps: this frame's previous-to-current command index map of an upload (renderer 0 = MD, 1 = MM). Entries are -1 without a match.
+   // This frame's previous-to-current command index map of an upload (renderer 0 = MD, 1 = MM). Entries are -1 without a match.
    inline bool GetRemap(int renderer, uint32_t ordinal, std::vector<int32_t>& out)
    {
       if (renderer < 0 || renderer > 1)

@@ -6,7 +6,7 @@
 // 0.05 luminance step and be blended at full weight, which leaves bright edges jagged or fringed. Both passes work on a compressed copy instead:
 // identity up to 1 (so the whole SDR range is exactly vanilla) and smoothly bounded above it ("2 - 1/x": value and slope match at 1, max 2),
 // inverted after blending. Development builds can bypass it ("SS2_BYPASS_SMAA_HDR").
-#include "HDR.hlsl"
+#include "DevFlags.hlsl" // "IsBypassed()"
 
 bool SMAAHDREnabled()
 {

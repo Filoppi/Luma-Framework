@@ -334,6 +334,9 @@
     <ClInclude Include="motion_fill.h" />
     <ClInclude Include="mv_warp_test.h" />
     <ClInclude Include="scene_depth.h" />
+    <ClInclude Include="motion_blur.h" />
+    <ClInclude Include="super_resolution.h" />
+    <ClInclude Include="pe_scan.h" />
   </ItemGroup>
   <!-- Apply feature settings after the final per-configuration properties. -->
   <Import Project="..\Luma.DXP.props" Condition="Exists('..\Luma.DXP.props')" />

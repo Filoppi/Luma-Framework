@@ -33,7 +33,10 @@ float3 SampleVideoYCbCr(float2 uv, bool bicubicChroma)
 		ycbcr.z = uTex_tYUVSamp2.SampleLevel(uSampletYUVSamp2, uv, 0).x;
 	}
 #else
-	ycbcr.yz = bicubicChroma ? SampleChromaBicubic(uTex_tYUVSamp1, uSampletYUVSamp1, uv) : uTex_tYUVSamp1.SampleLevel(uSampletYUVSamp1, uv, 0).xy;
+	if (bicubicChroma) // A real branch: "?:" evaluates both sides, which paid the 9 taps and 2 gathers of the bicubic with the option off
+		ycbcr.yz = SampleChromaBicubic(uTex_tYUVSamp1, uSampletYUVSamp1, uv);
+	else
+		ycbcr.yz = uTex_tYUVSamp1.SampleLevel(uSampletYUVSamp1, uv, 0).xy;
 #endif
 	return ycbcr;
 }

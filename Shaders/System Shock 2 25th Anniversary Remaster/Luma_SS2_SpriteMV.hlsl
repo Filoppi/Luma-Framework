@@ -77,6 +77,8 @@ PSOutput sprite_ps(VSOutput input)
 #endif
 	PSOutput output;
 	output.color = texel * input.color;
-	output.motion = SS2MV_Motion(input.worldPos, input.prevWorldPos);
+	output.motion = 0.0;
+	if (SS2MV_Enabled != 0)
+		output.motion = SS2MV_Motion(input.worldPos, input.prevWorldPos);
 	return output;
 }
