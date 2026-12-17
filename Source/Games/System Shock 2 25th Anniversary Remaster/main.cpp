@@ -30,6 +30,7 @@
 #include "sprite_motion_vectors.h"
 #include "motion_fill.h"
 #include "mv_warp_test.h"
+#include "scene_depth.h"
 
 struct SS2GameDeviceData final : public GameDeviceData
 {
@@ -41,6 +42,8 @@ struct SS2GameDeviceData final : public GameDeviceData
    SS2SpriteMotionVectors::State sprite_motion_vectors;
    // The camera motion fill of the pixels no model wrote (see "motion_fill.h")
    SS2MotionFill::State motion_fill;
+   // The full scene depth for the upscaler: the world depth saved before the mid frame clear, composited with the view model's (see "scene_depth.h")
+   SS2SceneDepth::State scene_depth;
 #if DEVELOPMENT
    // The motion vector acceptance test (see "mv_warp_test.h")
    SS2MVWarpTest::State mv_warp_test;
@@ -841,6 +844,7 @@ public:
       native_shaders_definitions.emplace(SS2SpriteMotionVectors::kPixelShaderNames[0], ShaderDefinition{"Luma_SS2_SpriteMV", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "sprite_ps", {{"SS2_SPRITE_ALPHATEST", "0"}}});
       native_shaders_definitions.emplace(SS2SpriteMotionVectors::kPixelShaderNames[1], ShaderDefinition{"Luma_SS2_SpriteMV", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "sprite_ps", {{"SS2_SPRITE_ALPHATEST", "1"}}});
       native_shaders_definitions.emplace("SS2 MV Fill CS"_h, ShaderDefinition{"Luma_SS2_MVFill", reshade::api::pipeline_subobject_type::compute_shader});
+      native_shaders_definitions.emplace("SS2 Scene Depth CS"_h, ShaderDefinition{"Luma_SS2_SceneDepth", reshade::api::pipeline_subobject_type::compute_shader});
 #if DEVELOPMENT
       native_shaders_definitions.emplace("SS2 MV Warp Test CS"_h, ShaderDefinition{"Luma_SS2_MVWarpTest", reshade::api::pipeline_subobject_type::compute_shader});
 #endif
@@ -871,12 +875,17 @@ public:
          reshade::api::device* device = cmd_list->get_device();
          DeviceData& device_data = *device->get_private_data<DeviceData>();
          auto& game_device_data = GetGameDeviceData(device_data);
+         // The world depth is saved for the scene depth composite (see "scene_depth.h")
+         SS2SceneDepth::SaveWorldDepth(reinterpret_cast<ID3D11Device*>(device->get_native()), reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native()), game_device_data.scene_depth, reinterpret_cast<ID3D11DepthStencilView*>(dsv.handle));
          const auto fill_cs = device_data.native_compute_shaders.find("SS2 MV Fill CS"_h);
          if (fill_cs == device_data.native_compute_shaders.end())
             return;
          SS2MotionFill::Run(reinterpret_cast<ID3D11Device*>(device->get_native()), reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native()), game_device_data.motion_history, game_device_data.motion_vectors, game_device_data.motion_fill, fill_cs->second.get(), reinterpret_cast<ID3D11DepthStencilView*>(dsv.handle), device_data.uav_max_count, true);
       };
 #if DEVELOPMENT
+      Mcp::RegisterToggles({{"Scene Depth Composite", &SS2SceneDepth::g_toggle}});
+      Mcp::RegisterCounters({{"depth.saved", &SS2SceneDepth::g_saved_last_frame}, {"depth.composited", &SS2SceneDepth::g_composited_last_frame}});
+      Mcp::RegisterTextures({{"ss2.world_depth", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).scene_depth.world_depth.get(); }}, {"ss2.scene_depth", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).scene_depth.scene_depth.get(); }}});
       Mcp::RegisterToggles({{"MV Draws", &SS2MotionVectors::g_enable}, {"MV Fill", &SS2MotionFill::g_enable}});
       Mcp::RegisterCounters({{"mv.fill_runs", &SS2MotionFill::g_runs_last_frame}, {"mv.fill_at_clear", &SS2MotionFill::g_at_clear_last_frame}, {"mv.fill_at_prefilter", &SS2MotionFill::g_at_prefilter_last_frame}});
       Mcp::RegisterCounters({{"mv.drawn", &SS2MotionVectors::g_drawn_last_frame}, {"mv.no_object_history", &SS2MotionVectors::g_no_object_history_last_frame}, {"mv.refused_target", &SS2MotionVectors::g_refused_target_last_frame}, {"mv.refused_depth", &SS2MotionVectors::g_refused_depth_last_frame}, {"mv.drawn_blended", &SS2MotionVectors::g_drawn_blended_last_frame}, {"mv.blend_clones", &SS2MotionVectors::g_blend_clones}, {"mv.passes", &SS2MotionVectors::g_passes_last_frame}, {"mv.pass1_drawn", &SS2MotionVectors::g_pass1_drawn_last_frame}, {"mv.refused_not_custom", &SS2MotionVectors::g_refused_not_custom_last_frame}});
@@ -930,6 +939,7 @@ public:
          GetGameDeviceData(device_data).motion_vectors.Release();
          GetGameDeviceData(device_data).sprite_motion_vectors.Release();
          GetGameDeviceData(device_data).motion_fill.Release();
+         GetGameDeviceData(device_data).scene_depth.Release();
       }
       Game::OnDestroyDeviceData(device_data);
    }
@@ -1258,6 +1268,18 @@ public:
          if (fill_cs != device_data.native_compute_shaders.end() && fill_dsv)
             SS2MotionFill::Run(native_device, native_device_context, game_device_data.motion_history, game_device_data.motion_vectors, game_device_data.motion_fill, fill_cs->second.get(), fill_dsv.get(), device_data.uav_max_count, false);
       }
+      // Scene depth composite (view model depth converted to the world's, over the depth saved before the mid frame clear), once per frame
+      if (SS2SceneDepth::IsEnabled() && !SS2SceneDepth::g_composited_this_frame.load() && original_shader_hashes.Contains(bloom_prefilter_hashes[0], reshade::api::shader_stage::pixel))
+      {
+         const auto depth_cs = device_data.native_compute_shaders.find("SS2 Scene Depth CS"_h);
+         ComPtr<ID3D11DepthStencilView> depth_dsv;
+         {
+            const std::lock_guard lock(game_device_data.motion_vectors.mutex);
+            depth_dsv = game_device_data.motion_vectors.scene_dsv;
+         }
+         if (depth_cs != device_data.native_compute_shaders.end() && depth_dsv)
+            SS2SceneDepth::Composite(native_device, native_device_context, game_device_data.motion_history, game_device_data.scene_depth, depth_cs->second.get(), depth_dsv.get(), device_data.uav_max_count);
+      }
 #if DEVELOPMENT
       // Motion vector acceptance test, once per frame before the bloom prefilter (also when Luma Bloom then skips it)
       if (SS2MVWarpTest::g_enable && game_device_data.scene_render_target && game_device_data.frame != game_device_data.mv_warp_test_frame && original_shader_hashes.Contains(bloom_prefilter_hashes[0], reshade::api::shader_stage::pixel))
@@ -1366,6 +1388,7 @@ public:
       SS2MotionVectors::OnPresent(game_device_data.motion_vectors);
       SS2SpriteMotionVectors::OnPresent(game_device_data.sprite_motion_vectors);
       SS2MotionFill::OnPresent();
+      SS2SceneDepth::OnPresent();
 
       device_data.has_drawn_main_post_processing = false;
       game_device_data.has_drawn_luma_bloom = false;

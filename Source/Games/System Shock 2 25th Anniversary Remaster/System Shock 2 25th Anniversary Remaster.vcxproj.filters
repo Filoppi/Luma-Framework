@@ -12,5 +12,6 @@
     <ClInclude Include="sprite_motion_vectors.h" />
     <ClInclude Include="motion_fill.h" />
     <ClInclude Include="mv_warp_test.h" />
+    <ClInclude Include="scene_depth.h" />
   </ItemGroup>
 </Project>
