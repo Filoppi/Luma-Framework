@@ -7,7 +7,9 @@
   <ItemGroup>
     <ClInclude Include="object_identity.h" />
     <ClInclude Include="motion_history.h" />
+    <ClInclude Include="sprite_history.h" />
     <ClInclude Include="motion_vectors.h" />
+    <ClInclude Include="sprite_motion_vectors.h" />
     <ClInclude Include="motion_fill.h" />
     <ClInclude Include="mv_warp_test.h" />
   </ItemGroup>

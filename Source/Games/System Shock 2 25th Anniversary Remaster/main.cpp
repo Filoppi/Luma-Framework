@@ -25,7 +25,9 @@
 #include <mutex>
 #include "object_identity.h"
 #include "motion_history.h"
+#include "sprite_history.h"
 #include "motion_vectors.h"
+#include "sprite_motion_vectors.h"
 #include "motion_fill.h"
 #include "mv_warp_test.h"
 
@@ -35,6 +37,8 @@ struct SS2GameDeviceData final : public GameDeviceData
    SS2MotionHistory::DeviceState motion_history;
    // The motion vector target and the per renderer b10 (see "motion_vectors.h")
    SS2MotionVectors::State motion_vectors;
+   // The sprites' previous position stream and cloned input layouts (see "sprite_motion_vectors.h")
+   SS2SpriteMotionVectors::State sprite_motion_vectors;
    // The camera motion fill of the pixels no model wrote (see "motion_fill.h")
    SS2MotionFill::State motion_fill;
 #if DEVELOPMENT
@@ -832,6 +836,10 @@ public:
       default_luma_global_game_settings.AmbientOcclusionActive = cb_luma_global_settings.GameSettings.AmbientOcclusionActive = 0.f; // Set per frame
 
       native_shaders_definitions.emplace("SS2 Bloom Source CS"_h, ShaderDefinition{"Luma_SS2_BloomSource", reshade::api::pipeline_subobject_type::compute_shader});
+      // The sprites' motion vector draw: the game's DarkWS VS/PS plus the previous position input and SV_Target1 (see "sprite_motion_vectors.h")
+      native_shaders_definitions.emplace(SS2SpriteMotionVectors::kVertexShaderName, ShaderDefinition{"Luma_SS2_SpriteMV", reshade::api::pipeline_subobject_type::vertex_shader, nullptr, "sprite_vs"});
+      native_shaders_definitions.emplace(SS2SpriteMotionVectors::kPixelShaderNames[0], ShaderDefinition{"Luma_SS2_SpriteMV", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "sprite_ps", {{"SS2_SPRITE_ALPHATEST", "0"}}});
+      native_shaders_definitions.emplace(SS2SpriteMotionVectors::kPixelShaderNames[1], ShaderDefinition{"Luma_SS2_SpriteMV", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "sprite_ps", {{"SS2_SPRITE_ALPHATEST", "1"}}});
       native_shaders_definitions.emplace("SS2 MV Fill CS"_h, ShaderDefinition{"Luma_SS2_MVFill", reshade::api::pipeline_subobject_type::compute_shader});
 #if DEVELOPMENT
       native_shaders_definitions.emplace("SS2 MV Warp Test CS"_h, ShaderDefinition{"Luma_SS2_MVWarpTest", reshade::api::pipeline_subobject_type::compute_shader});
@@ -851,9 +859,12 @@ public:
 
       // CPU hook on the game's model renderers' upload, for the objects' motion vectors (see "object_identity.h"). It touches no D3D object.
       SS2ObjectIdentity::Install();
+      // CPU hooks on the game's sprite / particle batcher, for the sprites' motion vectors (see "sprite_history.h"). They touch no D3D object.
+      SS2SpriteHistory::Install();
       // The camera's constant buffer shadow (see "motion_history.h"), in all builds
       SS2MotionHistory::RegisterEvents();
       SS2MotionVectors::RegisterEvents();
+      SS2SpriteMotionVectors::RegisterEvents();
       // The fill runs right before the mid frame depth clear (the world depth is destroyed by it), see "motion_fill.h"
       SS2MotionVectors::g_before_pass_one_clear = [](reshade::api::command_list* cmd_list, reshade::api::resource_view dsv)
       {
@@ -871,6 +882,8 @@ public:
       Mcp::RegisterCounters({{"mv.drawn", &SS2MotionVectors::g_drawn_last_frame}, {"mv.no_object_history", &SS2MotionVectors::g_no_object_history_last_frame}, {"mv.refused_target", &SS2MotionVectors::g_refused_target_last_frame}, {"mv.refused_depth", &SS2MotionVectors::g_refused_depth_last_frame}, {"mv.drawn_blended", &SS2MotionVectors::g_drawn_blended_last_frame}, {"mv.blend_clones", &SS2MotionVectors::g_blend_clones}, {"mv.passes", &SS2MotionVectors::g_passes_last_frame}, {"mv.pass1_drawn", &SS2MotionVectors::g_pass1_drawn_last_frame}, {"mv.refused_not_custom", &SS2MotionVectors::g_refused_not_custom_last_frame}});
       Mcp::RegisterTextures({{"ss2.mv", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).motion_vectors.texture.get(); }}});
       Mcp::RegisterToggles({{"MV Warp Test", &SS2MVWarpTest::g_enable}});
+      Mcp::RegisterToggles({{"Sprite MV", &SS2SpriteMotionVectors::g_enable}, {"Sprite MV Force", &SS2SpriteMotionVectors::g_force}, {"Sprite MV Strict Coverage", &SS2SpriteMotionVectors::g_strict_coverage}});
+      Mcp::RegisterCounters({{"mv.sprite_eligible", &SS2SpriteMotionVectors::g_eligible_last_frame}, {"mv.sprite_drawn", &SS2SpriteMotionVectors::g_drawn_last_frame}, {"mv.sprite_no_history", &SS2SpriteMotionVectors::g_no_history_last_frame}, {"mv.sprite_refused_depth", &SS2SpriteMotionVectors::g_refused_depth_last_frame}});
       Mcp::RegisterCounters({{"mv.warp_runs", &SS2MVWarpTest::g_runs}});
       Mcp::RegisterTextures({{"ss2.mv_object_motion", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).motion_fill.object_motion.get(); }}});
       Mcp::RegisterTextures({{"ss2.mv_warp", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).mv_warp_test.output.get(); }}});
@@ -880,6 +893,7 @@ public:
 #endif
 #if DEVELOPMENT
       Mcp::RegisterCounters({{"mv.hook_installed", &SS2ObjectIdentity::g_hook_installed}, {"mv.uploads_md", &SS2ObjectIdentity::g_uploads_last_frame[0]}, {"mv.uploads_mm", &SS2ObjectIdentity::g_uploads_last_frame[1]}, {"mv.objects_md", &SS2ObjectIdentity::g_objects_last_frame[0]}, {"mv.objects_mm", &SS2ObjectIdentity::g_objects_last_frame[1]}, {"mv.matched", &SS2ObjectIdentity::g_matched_last_frame}, {"mv.no_history", &SS2ObjectIdentity::g_no_history_last_frame}, {"mv.dupes", &SS2ObjectIdentity::g_dupes_last_frame}, {"mv.invalid", &SS2ObjectIdentity::g_invalid_last_frame}, {"mv.unknown_this", &SS2ObjectIdentity::g_unknown_this_last_frame}});
+      Mcp::RegisterCounters({{"mv.sprite_vertices", &SS2SpriteHistory::g_vertices_last_frame}, {"mv.sprite_bitmaps", &SS2SpriteHistory::g_bitmaps_last_frame}, {"mv.sprite_bitmaps_history", &SS2SpriteHistory::g_bitmaps_history_last_frame}, {"mv.sprite_groups", &SS2SpriteHistory::g_groups_last_frame}, {"mv.sprite_particles", &SS2SpriteHistory::g_particles_last_frame}, {"mv.sprite_relaunched", &SS2SpriteHistory::g_relaunched_last_frame}, {"mv.sprite_fit_bad", &SS2SpriteHistory::g_fit_bad_last_frame}, {"mv.sprite_outliers", &SS2SpriteHistory::g_outliers_last_frame}, {"mv.sprite_gt_samples", &SS2SpriteHistory::g_gt_samples_last_frame}, {"mv.sprite_gt_mean_milli", &SS2SpriteHistory::g_gt_mean_milli_last_frame}, {"mv.sprite_gt_max_milli", &SS2SpriteHistory::g_gt_max_milli_last_frame}, {"mv.sprite_hooks", &SS2SpriteHistory::g_hooks_installed}});
 #endif
    }
 
@@ -914,6 +928,7 @@ public:
       {
          GetGameDeviceData(device_data).motion_history.Release();
          GetGameDeviceData(device_data).motion_vectors.Release();
+         GetGameDeviceData(device_data).sprite_motion_vectors.Release();
          GetGameDeviceData(device_data).motion_fill.Release();
       }
       Game::OnDestroyDeviceData(device_data);
@@ -1325,6 +1340,9 @@ public:
       // Opaque model draws also write the motion vectors (a replaced draw skips the core's per draw setup, so it is repeated right before the draw)
       if (original_draw_dispatch_func && (stages & reshade::api::shader_stage::all_graphics) != 0)
       {
+         // Depth writing sprites and particles too (the game's DarkWS draws, see "sprite_motion_vectors.h")
+         if (SS2SpriteMotionVectors::TryDraw(native_device, native_device_context, device_data, game_device_data.motion_history, game_device_data.motion_vectors, game_device_data.sprite_motion_vectors, original_shader_hashes, *original_draw_dispatch_func) == DrawOrDispatchOverrideType::Replaced)
+            return DrawOrDispatchOverrideType::Replaced;
          const auto before_draw = [&]()
          {
             if (is_custom_pass && !updated_cbuffers)
@@ -1343,8 +1361,10 @@ public:
    {
       SS2ObjectIdentity::OnFramePresented();
       auto& game_device_data = GetGameDeviceData(device_data);
+      SS2SpriteHistory::OnFramePresented(&game_device_data.motion_history);
       SS2MotionHistory::OnPresent(native_device, game_device_data.motion_history);
       SS2MotionVectors::OnPresent(game_device_data.motion_vectors);
+      SS2SpriteMotionVectors::OnPresent(game_device_data.sprite_motion_vectors);
       SS2MotionFill::OnPresent();
 
       device_data.has_drawn_main_post_processing = false;

@@ -41,6 +41,7 @@ namespace SS2MotionVectors
    inline uint32_t g_refused_not_custom_frame = 0, g_refused_not_custom_last_frame = 0;
 
    constexpr int kMaxPasses = SS2MotionHistory::kMaxPasses;
+   constexpr int kConstantsSets = 3; // b10 sets: renderer 0 (MD), 1 (MM), 2 (sprites)
 
    // The current pass (events can come from any thread)
    inline std::atomic<uintptr_t> g_scene_dsv = 0; // The depth view bound at the frame's first world draw
@@ -92,8 +93,8 @@ namespace SS2MotionVectors
       UINT width = 0, height = 0;
       bool cleared = false; // The sentinel clear of this frame happened
       ComPtr<ID3D11DepthStencilView> scene_dsv; // The depth view bound at the frame's first world draw (for the fill's fallback)
-      ComPtr<ID3D11Buffer> constants_buffer[2][kMaxPasses];
-      bool constants_updated[2][kMaxPasses] = {}; // Uploaded this frame
+      ComPtr<ID3D11Buffer> constants_buffer[kConstantsSets][kMaxPasses]; // Per renderer, plus the sprites' (see "sprite_motion_vectors.h")
+      bool constants_updated[kConstantsSets][kMaxPasses] = {}; // Uploaded this frame
 
       // The device data is going away
       void Release()
@@ -104,7 +105,7 @@ namespace SS2MotionVectors
          rtv.reset();
          texture.reset();
          scene_dsv.reset();
-         for (int r = 0; r < 2; r++)
+         for (int r = 0; r < kConstantsSets; r++)
          {
             for (int p = 0; p < kMaxPasses; p++)
             {
@@ -265,6 +266,38 @@ namespace SS2MotionVectors
       native_device_context->ClearRenderTargetView(mv_rtv.get(), sentinel);
    }
 
+   // The b10 of a (constants set, pass): uploaded once per frame at its first draw (with the camera that draw is drawn with, against the same pass of last frame).
+   // Null if the buffer can't be created. Call without the locks.
+   inline ID3D11Buffer* GetPassConstants(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, SS2MotionHistory::DeviceState& history, State& state, int r, int pass, bool object_history_valid)
+   {
+      ID3D11Buffer* const constants_buffer = Detail::EnsureConstantsBuffer(native_device, state, r, pass);
+      if (!constants_buffer)
+         return nullptr;
+      bool upload;
+      {
+         const std::lock_guard lock(state.mutex);
+         upload = !std::exchange(state.constants_updated[r][pass], true);
+      }
+      if (upload)
+      {
+         // The camera this draw is drawn with (cb0 as bound; the world camera if that has no complete shadow), against the same pass of last frame
+         SS2MotionHistory::Camera current = SS2MotionHistory::Detail::ReadBoundCamera(native_device_context);
+         Constants constants = {};
+         {
+            const std::lock_guard lock(history.mutex);
+            if (!current.valid)
+               current = history.current_camera;
+            history.pass_current[pass] = current;
+            const SS2MotionHistory::Camera& previous = history.pass_previous[pass].valid ? history.pass_previous[pass] : current;
+            std::memcpy(constants.cur_view_rows, current.rows, sizeof(constants.cur_view_rows));
+            std::memcpy(constants.prev_view_rows, previous.rows, sizeof(constants.prev_view_rows));
+         }
+         constants.object_history_valid = object_history_valid ? 1 : 0;
+         native_device_context->UpdateSubresource(constants_buffer, 0, nullptr, &constants, 0, 0);
+      }
+      return constants_buffer;
+   }
+
    // A model draw (the caller has not drawn it yet): if it is eligible it is drawn here with the motion vector outputs and this returns "Replaced",
    // else it returns "None" and the caller draws it normally. "before_draw" runs right before the draw (the core's per draw setup of a replaced draw).
    inline DrawOrDispatchOverrideType TryDraw(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, SS2MotionHistory::DeviceState& history, State& state, CommandListData& cmd_list_data, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, const std::function<void()>& original_draw_dispatch_func, const std::function<void()>& before_draw)
@@ -372,31 +405,9 @@ namespace SS2MotionVectors
          previous_srvs[3] = renderer.remap_srv;
          object_history_valid = renderer.prev_valid && renderer.remap_valid && previous_srvs[0] && previous_srvs[1] && previous_srvs[2] && previous_srvs[3];
       }
-      ID3D11Buffer* const constants_buffer = Detail::EnsureConstantsBuffer(native_device, state, r, pass);
+      ID3D11Buffer* const constants_buffer = GetPassConstants(native_device, native_device_context, history, state, r, pass, object_history_valid);
       if (!constants_buffer)
          return DrawOrDispatchOverrideType::None;
-      bool upload;
-      {
-         const std::lock_guard lock(state.mutex);
-         upload = !std::exchange(state.constants_updated[r][pass], true);
-      }
-      if (upload)
-      {
-         // The camera this draw is drawn with (cb0 as bound; the world camera if that has no complete shadow), against the same pass of last frame
-         SS2MotionHistory::Camera current = SS2MotionHistory::Detail::ReadBoundCamera(native_device_context);
-         Constants constants = {};
-         {
-            const std::lock_guard lock(history.mutex);
-            if (!current.valid)
-               current = history.current_camera;
-            history.pass_current[pass] = current;
-            const SS2MotionHistory::Camera& previous = history.pass_previous[pass].valid ? history.pass_previous[pass] : current;
-            std::memcpy(constants.cur_view_rows, current.rows, sizeof(constants.cur_view_rows));
-            std::memcpy(constants.prev_view_rows, previous.rows, sizeof(constants.prev_view_rows));
-         }
-         constants.object_history_valid = object_history_valid ? 1 : 0;
-         native_device_context->UpdateSubresource(constants_buffer, 0, nullptr, &constants, 0, 0);
-      }
       if (!object_history_valid)
          g_no_object_history_frame++;
 
