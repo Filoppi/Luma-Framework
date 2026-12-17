@@ -604,14 +604,14 @@ float4 main(float4 pos : SV_Position) : SV_Target0
 #endif // GAMUT_MAPPING_TYPE == 2
 			if (sdr)
 			{
-				color.rgb = Oklab::gamut_map(color.rgb, Oklab::gamut_bt709, 1.0, 0.0, 0.5);
+				color.rgb = Oklab::gamut_map(color.rgb, Oklab::gamut_bt709, 1.0, 0.0, 1.0);
 			}
 			else
 			{
 				// The final paper white scale is applied below. gamut_map normalizes RGB by this peak internally.
 				const float peakWhite = LumaSettings.PeakWhiteNits / sRGB_WhiteLevelNits / gamePaperWhite;
 				// TODO: Maybe do this before UI, and potentially again after (just the peak compression), so we avoid re-multiplying by paper white etc. And add support for HDR10.
-				color.rgb = BT2020_To_BT709(Oklab::gamut_map(BT709_To_BT2020(color.rgb), Oklab::gamut_bt2020, peakWhite, 0.0, 0.5)); // For scRGB HDR we could go even wider than BT.2020 (e.g. AP0) but it should overall do fine.
+				color.rgb = BT2020_To_BT709(Oklab::gamut_map(BT709_To_BT2020(color.rgb), Oklab::gamut_bt2020, peakWhite, 0.0, 1.0)); // For scRGB HDR we could go even wider than BT.2020 (e.g. AP0) but it should overall do fine.
 #if 0 // Limit the brightest BT.2020 channel to the display peak without shifting hue. // TODO: should be a new "GAMUT_MAPPING_TYPE" version
 				const float colorMaxChannel = max3(BT709_To_BT2020(color.rgb));
 				color.rgb *= peakWhite / max(peakWhite, colorMaxChannel);

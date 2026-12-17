@@ -268,7 +268,7 @@ namespace Oklab
 
 	// Linear input and output in the target primaries. Set peakWhite > 0 to also limit positive channels.
 	// smoothing = 0 hard clips chroma. 0.05 rounds the transition from 95% to 105% of the limit.
-	// highlightDarkening blends the target lightness from fixed (0) to RGB scaled to peak (1).
+	// highlightDarkening blends the target lightness from fixed (0) to RGB scaled to peak (1), basically prioritizing darkening over desaturating, to compress below peak.
 	float3 gamut_map(float3 rgb, Gamut gamut, float peakWhite = 0.0, float smoothing = 0.0, float highlightDarkening = 0.0)
 	{
 		if (smoothing <= 0.0 && min3(rgb) >= 0.0 && (peakWhite <= 0.0 || max3(rgb) <= peakWhite))
