@@ -840,9 +840,10 @@ public:
       SS2ObjectIdentity::Install();
       // The camera's constant buffer shadow (see "motion_history.h"), in all builds
       SS2MotionHistory::RegisterEvents();
+      SS2MotionVectors::RegisterEvents();
 #if DEVELOPMENT
       Mcp::RegisterToggles({{"MV Draws", &SS2MotionVectors::g_enable}});
-      Mcp::RegisterCounters({{"mv.drawn", &SS2MotionVectors::g_drawn_last_frame}, {"mv.no_object_history", &SS2MotionVectors::g_no_object_history_last_frame}, {"mv.refused_target", &SS2MotionVectors::g_refused_target_last_frame}, {"mv.refused_depth", &SS2MotionVectors::g_refused_depth_last_frame}, {"mv.refused_blend", &SS2MotionVectors::g_refused_blend_last_frame}, {"mv.refused_not_custom", &SS2MotionVectors::g_refused_not_custom_last_frame}});
+      Mcp::RegisterCounters({{"mv.drawn", &SS2MotionVectors::g_drawn_last_frame}, {"mv.no_object_history", &SS2MotionVectors::g_no_object_history_last_frame}, {"mv.refused_target", &SS2MotionVectors::g_refused_target_last_frame}, {"mv.refused_depth", &SS2MotionVectors::g_refused_depth_last_frame}, {"mv.drawn_blended", &SS2MotionVectors::g_drawn_blended_last_frame}, {"mv.blend_clones", &SS2MotionVectors::g_blend_clones}, {"mv.passes", &SS2MotionVectors::g_passes_last_frame}, {"mv.pass1_drawn", &SS2MotionVectors::g_pass1_drawn_last_frame}, {"mv.refused_not_custom", &SS2MotionVectors::g_refused_not_custom_last_frame}});
       Mcp::RegisterTextures({{"ss2.mv", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).motion_vectors.texture.get(); }}});
 #endif
 #if DEVELOPMENT

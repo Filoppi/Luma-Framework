@@ -29,6 +29,7 @@ namespace SS2MotionHistory
    constexpr size_t kRenderViewMatrixBytes = 8 * 16;    // Rows 0-3 projection, 4-7 view
    constexpr size_t kRenderViewOriginOffset = 52 * 16;  // Rows 52-56: view origin, size, scale, bounds
    constexpr uint32_t kMinRemapElements = 256;
+   constexpr int kMaxPasses = 4; // Model passes: 0 = with the world, then one more after each mid frame depth clear of the scene (the first person view model)
 
    // The camera of a frame as the vertex shaders read it (row-major float4 rows of "RenderView")
    struct Camera
@@ -232,6 +233,9 @@ namespace SS2MotionHistory
       RendererState renderers[2];
       Camera current_camera;
       Camera previous_camera;
+      // The cameras the model draws of each pass bound (cb0 at the draw), this frame's and last frame's
+      Camera pass_current[kMaxPasses];
+      Camera pass_previous[kMaxPasses];
       bool camera_read = false; // The first world draw of the frame already read the camera
       uint32_t resized = 0, buffer_mismatch = 0; // This frame's accumulators
 
@@ -242,6 +246,8 @@ namespace SS2MotionHistory
          for (RendererState& renderer : renderers)
             renderer = RendererState{};
          current_camera = previous_camera = Camera{};
+         for (int p = 0; p < kMaxPasses; p++)
+            pass_current[p] = pass_previous[p] = Camera{};
       }
    };
 
@@ -302,8 +308,8 @@ namespace SS2MotionHistory
          renderer.remap_valid = valid;
       }
 
-      // The camera from the shadow of the constant buffer bound at the world draw's VS cb0
-      inline void ReadCamera(ID3D11DeviceContext* native_device_context, DeviceState& state)
+      // The camera from the shadow of the constant buffer bound at the draw's VS cb0 (not valid if there is no complete shadow)
+      inline Camera ReadBoundCamera(ID3D11DeviceContext* native_device_context)
       {
          ComPtr<ID3D11Buffer> buffer;
          native_device_context->VSGetConstantBuffers(0, 1, buffer.put());
@@ -319,6 +325,12 @@ namespace SS2MotionHistory
                camera.valid = true;
             }
          }
+         return camera;
+      }
+
+      inline void ReadCamera(ID3D11DeviceContext* native_device_context, DeviceState& state)
+      {
+         const Camera camera = ReadBoundCamera(native_device_context);
          const std::lock_guard lock(state.mutex);
          state.current_camera = camera;
       }
@@ -493,6 +505,12 @@ namespace SS2MotionHistory
       g_camera_moved_last_frame = camera_valid && std::memcmp(state.current_camera.rows, state.previous_camera.rows, sizeof(state.current_camera.rows)) != 0 ? 1 : 0;
       state.previous_camera = state.current_camera;
       state.current_camera = Camera{};
+      for (int p = 0; p < kMaxPasses; p++)
+      {
+         if (state.pass_current[p].valid) // A pass without model draws this frame keeps its last camera
+            state.pass_previous[p] = state.pass_current[p];
+         state.pass_current[p] = Camera{};
+      }
       state.camera_read = false;
    }
 } // namespace SS2MotionHistory

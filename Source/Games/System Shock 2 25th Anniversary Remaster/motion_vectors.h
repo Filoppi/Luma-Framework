@@ -5,12 +5,18 @@
 //   sentinel meaning "no motion written" (the later fill step replaces it with the camera reprojection).
 // - An eligible model draw (see "TryDraw()") is drawn with the target at RT1, the previous frame's model buffers at VS t8-t11 and a per renderer
 //   constant buffer at b10 (VS and PS), then everything is put back. The shaders expect exactly this layout (see the plan, "Fixed interface").
+// Passes: the first person view model is drawn after a mid frame depth clear of the scene's depth buffer with its own camera, so the model draws are
+// counted in passes (0 = with the world, +1 per clear after the first world draw) and every (renderer, pass) has its own b10 with the cameras the draws bound.
 // Renderer 0 = MD (objects), 1 = MM (characters), as in "object_identity.h" and "motion_history.h".
 //
 // Threading: "State::mutex" guards the flags and the target handles, never held across a D3D call (ReShade raises events from inside them).
 
+#include <algorithm>
+#include <atomic>
+#include <bit>
 #include <functional>
 #include <mutex>
+#include <unordered_map>
 
 namespace SS2MotionVectors
 {
@@ -27,8 +33,39 @@ namespace SS2MotionVectors
    inline uint32_t g_no_object_history_frame = 0, g_no_object_history_last_frame = 0;
    inline uint32_t g_refused_target_frame = 0, g_refused_target_last_frame = 0;
    inline uint32_t g_refused_depth_frame = 0, g_refused_depth_last_frame = 0;
-   inline uint32_t g_refused_blend_frame = 0, g_refused_blend_last_frame = 0;
+   inline uint32_t g_drawn_blended_frame = 0, g_drawn_blended_last_frame = 0;
+   inline uint32_t g_blend_clones = 0;
+   inline uint32_t g_passes_last_frame = 0;
+   inline uint32_t g_pass1_drawn_frame = 0, g_pass1_drawn_last_frame = 0;
+   inline uint32_t g_passes_mask_frame = 0;
    inline uint32_t g_refused_not_custom_frame = 0, g_refused_not_custom_last_frame = 0;
+
+   constexpr int kMaxPasses = SS2MotionHistory::kMaxPasses;
+
+   // The current pass (events can come from any thread)
+   inline std::atomic<uintptr_t> g_scene_dsv = 0; // The depth view bound at the frame's first world draw
+   inline std::atomic<bool> g_world_seen = false;
+   inline std::atomic<uint32_t> g_pass = 0;
+
+   // The "clear_depth_stencil_view" event: a depth clear of the scene's depth buffer after the frame's first world draw starts the next pass
+   inline bool OnClearDepthStencilView(reshade::api::command_list* /*cmd_list*/, reshade::api::resource_view dsv, const float* depth, const uint8_t* /*stencil*/, uint32_t /*rect_count*/, const reshade::api::rect* /*rects*/)
+   {
+      if (depth && dsv.handle != 0 && g_world_seen.load() && dsv.handle == g_scene_dsv.load())
+      {
+         uint32_t pass = g_pass.load();
+         while (pass < uint32_t(kMaxPasses - 1) && !g_pass.compare_exchange_weak(pass, pass + 1)) {}
+      }
+      return false; // Never cancels the clear
+   }
+
+   // Once, from "OnInit()" (all builds). ReShade can init the addon more than once.
+   inline void RegisterEvents()
+   {
+      static bool registered = false;
+      if (std::exchange(registered, true))
+         return;
+      reshade::register_event<reshade::addon_event::clear_depth_stencil_view>(OnClearDepthStencilView);
+   }
 
    // b10 as the shaders read it
    struct Constants
@@ -49,8 +86,8 @@ namespace SS2MotionVectors
       ComPtr<ID3D11UnorderedAccessView> uav; // Null without typed load support (the fill needs it)
       UINT width = 0, height = 0;
       bool cleared = false; // The sentinel clear of this frame happened
-      ComPtr<ID3D11Buffer> constants_buffer[2];
-      bool constants_updated[2] = {}; // Uploaded this frame
+      ComPtr<ID3D11Buffer> constants_buffer[2][kMaxPasses];
+      bool constants_updated[2][kMaxPasses] = {}; // Uploaded this frame
 
       // The device data is going away
       void Release()
@@ -60,11 +97,16 @@ namespace SS2MotionVectors
          srv.reset();
          rtv.reset();
          texture.reset();
-         constants_buffer[0].reset();
-         constants_buffer[1].reset();
+         for (int r = 0; r < 2; r++)
+         {
+            for (int p = 0; p < kMaxPasses; p++)
+            {
+               constants_buffer[r][p].reset();
+               constants_updated[r][p] = false;
+            }
+         }
          width = height = 0;
          cleared = false;
-         constants_updated[0] = constants_updated[1] = false;
       }
    };
 
@@ -100,12 +142,12 @@ namespace SS2MotionVectors
          return created;
       }
 
-      inline ID3D11Buffer* EnsureConstantsBuffer(ID3D11Device* native_device, State& state, int r)
+      inline ID3D11Buffer* EnsureConstantsBuffer(ID3D11Device* native_device, State& state, int r, int pass)
       {
          {
             const std::lock_guard lock(state.mutex);
-            if (state.constants_buffer[r])
-               return state.constants_buffer[r].get();
+            if (state.constants_buffer[r][pass])
+               return state.constants_buffer[r][pass].get();
          }
          D3D11_BUFFER_DESC desc = {};
          desc.ByteWidth = sizeof(Constants);
@@ -115,9 +157,63 @@ namespace SS2MotionVectors
          if (FAILED(native_device->CreateBuffer(&desc, nullptr, buffer.put())))
             return nullptr;
          const std::lock_guard lock(state.mutex);
-         if (!state.constants_buffer[r])
-            state.constants_buffer[r] = std::move(buffer);
-         return state.constants_buffer[r].get();
+         if (!state.constants_buffer[r][pass])
+            state.constants_buffer[r][pass] = std::move(buffer);
+         return state.constants_buffer[r][pass].get();
+      }
+
+      // The blend state clones the model draws use: the game's state with RT1 (the motion vectors) written without blending (by the original state's
+      // pointer; the clone holds a reference to the original so its address can't come back for another state while it is cached).
+      struct BlendClone
+      {
+         ComPtr<ID3D11BlendState> original;
+         ComPtr<ID3D11BlendState> clone;
+      };
+      inline std::mutex g_blend_clones_mutex;
+      inline std::unordered_map<ID3D11BlendState*, BlendClone> g_blend_clones;
+      constexpr size_t kMaxBlendClones = 512;
+
+      // Null if the clone can't be made (the draw is then left alone). Call without the lock.
+      inline ID3D11BlendState* GetBlendClone(ID3D11Device* native_device, ID3D11BlendState* original, const D3D11_BLEND_DESC& original_desc, ComPtr<ID3D11BlendState>& holder)
+      {
+         {
+            const std::lock_guard lock(g_blend_clones_mutex);
+            const auto it = g_blend_clones.find(original);
+            if (it != g_blend_clones.end())
+            {
+               holder = it->second.clone;
+               return holder.get();
+            }
+         }
+         D3D11_BLEND_DESC desc = original_desc;
+         desc.IndependentBlendEnable = TRUE;
+         for (UINT i = 2; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++)
+            desc.RenderTarget[i] = original_desc.IndependentBlendEnable ? original_desc.RenderTarget[i] : original_desc.RenderTarget[0];
+         desc.RenderTarget[0] = original_desc.RenderTarget[0];
+         D3D11_RENDER_TARGET_BLEND_DESC& mv = desc.RenderTarget[1];
+         mv = {};
+         mv.BlendEnable = FALSE;
+         mv.SrcBlend = mv.SrcBlendAlpha = D3D11_BLEND_ONE;
+         mv.DestBlend = mv.DestBlendAlpha = D3D11_BLEND_ZERO;
+         mv.BlendOp = mv.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+         mv.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_RED | D3D11_COLOR_WRITE_ENABLE_GREEN;
+         ComPtr<ID3D11BlendState> clone;
+         if (FAILED(native_device->CreateBlendState(&desc, clone.put())))
+            return nullptr;
+         std::unordered_map<ID3D11BlendState*, BlendClone> dropped; // Released after the lock
+         {
+            const std::lock_guard lock(g_blend_clones_mutex);
+            if (g_blend_clones.size() >= kMaxBlendClones)
+               dropped.swap(g_blend_clones);
+            BlendClone& entry = g_blend_clones[original];
+            if (!entry.clone)
+            {
+               entry.original = original;
+               entry.clone = clone;
+            }
+            holder = entry.clone;
+         }
+         return holder.get();
       }
    } // namespace Detail
 
@@ -133,7 +229,8 @@ namespace SS2MotionVectors
             return;
       }
       ComPtr<ID3D11RenderTargetView> scene_rtv;
-      native_device_context->OMGetRenderTargets(1, scene_rtv.put(), nullptr);
+      ComPtr<ID3D11DepthStencilView> scene_dsv;
+      native_device_context->OMGetRenderTargets(1, scene_rtv.put(), scene_dsv.put());
       if (!scene_rtv)
          return;
       ComPtr<ID3D11Resource> scene_resource;
@@ -153,6 +250,9 @@ namespace SS2MotionVectors
          mv_rtv = state.rtv;
          state.cleared = true;
       }
+      g_pass = 0;
+      g_scene_dsv = uintptr_t(scene_dsv.get());
+      g_world_seen = true;
       const float sentinel[4] = {kSentinel, kSentinel, 0.f, 0.f};
       native_device_context->ClearRenderTargetView(mv_rtv.get(), sentinel);
    }
@@ -166,38 +266,6 @@ namespace SS2MotionVectors
       const int r = SS2MotionHistory::Detail::RendererOfVertexShader(original_shader_hashes);
       if (r < 0)
          return DrawOrDispatchOverrideType::None;
-
-      // The renderer's b10: uploaded once per frame, at its first model draw (the history flags were set by "SS2MotionHistory::OnDraw()" just before)
-      ID3D11Buffer* constants_buffer = nullptr;
-      bool upload;
-      {
-         const std::lock_guard lock(state.mutex);
-         upload = !std::exchange(state.constants_updated[r], true);
-      }
-      ComPtr<ID3D11ShaderResourceView> previous_srvs[kPreviousSlots];
-      bool object_history_valid;
-      {
-         const std::lock_guard lock(history.mutex);
-         const SS2MotionHistory::RendererState& renderer = history.renderers[r];
-         for (UINT i = 0; i < SS2MotionHistory::kModelSlots; i++)
-            previous_srvs[i] = renderer.previous_srv[i];
-         previous_srvs[3] = renderer.remap_srv;
-         object_history_valid = renderer.prev_valid && renderer.remap_valid && previous_srvs[0] && previous_srvs[1] && previous_srvs[2] && previous_srvs[3];
-      }
-      constants_buffer = Detail::EnsureConstantsBuffer(native_device, state, r);
-      if (upload && constants_buffer)
-      {
-         Constants constants = {};
-         {
-            const std::lock_guard lock(history.mutex);
-            const SS2MotionHistory::Camera& current = history.current_camera;
-            const SS2MotionHistory::Camera& previous = history.previous_camera.valid ? history.previous_camera : history.current_camera;
-            std::memcpy(constants.cur_view_rows, current.rows, sizeof(constants.cur_view_rows));
-            std::memcpy(constants.prev_view_rows, previous.rows, sizeof(constants.prev_view_rows));
-         }
-         constants.object_history_valid = object_history_valid ? 1 : 0;
-         native_device_context->UpdateSubresource(constants_buffer, 0, nullptr, &constants, 0, 0);
-      }
 
       // Only the object pixel shaders write the motion vector output, and only their replaced versions (the replaced vertex shader's extra output must reach them)
       bool object_pixel_shader = false;
@@ -271,23 +339,56 @@ namespace SS2MotionVectors
          return DrawOrDispatchOverrideType::None;
       }
 
-      {
-         ComPtr<ID3D11BlendState> blend_state;
-         FLOAT blend_factor[4];
-         UINT sample_mask;
-         native_device_context->OMGetBlendState(blend_state.put(), blend_factor, &sample_mask);
-         D3D11_BLEND_DESC blend_desc = {};
-         if (blend_state)
-            blend_state->GetDesc(&blend_desc);
-         if (blend_desc.RenderTarget[0].BlendEnable)
-         {
-            g_refused_blend_frame++;
-            return DrawOrDispatchOverrideType::None;
-         }
-      }
+      // Blending doesn't matter: motion follows depth writes. The draw gets a clone of the blend state that writes RT1 without blending.
+      ComPtr<ID3D11BlendState> original_blend_state;
+      FLOAT blend_factor[4];
+      UINT sample_mask;
+      native_device_context->OMGetBlendState(original_blend_state.put(), blend_factor, &sample_mask);
+      D3D11_BLEND_DESC blend_desc = CD3D11_BLEND_DESC(D3D11_DEFAULT);
+      if (original_blend_state)
+         original_blend_state->GetDesc(&blend_desc);
+      ComPtr<ID3D11BlendState> blend_clone;
+      if (!Detail::GetBlendClone(native_device, original_blend_state.get(), blend_desc, blend_clone))
+         return DrawOrDispatchOverrideType::None;
+      const bool original_blended = blend_desc.RenderTarget[0].BlendEnable != 0;
 
+      // The renderer's b10 of the pass: uploaded once per frame, at its first eligible draw (the history flags were set by "SS2MotionHistory::OnDraw()" just before)
+      const int pass = int((std::min)(g_pass.load(), uint32_t(kMaxPasses - 1)));
+      ComPtr<ID3D11ShaderResourceView> previous_srvs[kPreviousSlots];
+      bool object_history_valid;
+      {
+         const std::lock_guard lock(history.mutex);
+         const SS2MotionHistory::RendererState& renderer = history.renderers[r];
+         for (UINT i = 0; i < SS2MotionHistory::kModelSlots; i++)
+            previous_srvs[i] = renderer.previous_srv[i];
+         previous_srvs[3] = renderer.remap_srv;
+         object_history_valid = renderer.prev_valid && renderer.remap_valid && previous_srvs[0] && previous_srvs[1] && previous_srvs[2] && previous_srvs[3];
+      }
+      ID3D11Buffer* const constants_buffer = Detail::EnsureConstantsBuffer(native_device, state, r, pass);
       if (!constants_buffer)
          return DrawOrDispatchOverrideType::None;
+      bool upload;
+      {
+         const std::lock_guard lock(state.mutex);
+         upload = !std::exchange(state.constants_updated[r][pass], true);
+      }
+      if (upload)
+      {
+         // The camera this draw is drawn with (cb0 as bound; the world camera if that has no complete shadow), against the same pass of last frame
+         SS2MotionHistory::Camera current = SS2MotionHistory::Detail::ReadBoundCamera(native_device_context);
+         Constants constants = {};
+         {
+            const std::lock_guard lock(history.mutex);
+            if (!current.valid)
+               current = history.current_camera;
+            history.pass_current[pass] = current;
+            const SS2MotionHistory::Camera& previous = history.pass_previous[pass].valid ? history.pass_previous[pass] : current;
+            std::memcpy(constants.cur_view_rows, current.rows, sizeof(constants.cur_view_rows));
+            std::memcpy(constants.prev_view_rows, previous.rows, sizeof(constants.prev_view_rows));
+         }
+         constants.object_history_valid = object_history_valid ? 1 : 0;
+         native_device_context->UpdateSubresource(constants_buffer, 0, nullptr, &constants, 0, 0);
+      }
       if (!object_history_valid)
          g_no_object_history_frame++;
 
@@ -302,6 +403,7 @@ namespace SS2MotionVectors
       // RT0 unchanged, RT1 the motion vectors. The UAVs stay (the boost mask lives at u2/u3, after both targets).
       ID3D11RenderTargetView* const draw_rtvs[2] = {original_rtv.get(), mv_rtv.get()};
       native_device_context->OMSetRenderTargetsAndUnorderedAccessViews(2, draw_rtvs, dsv.get(), 0, D3D11_KEEP_UNORDERED_ACCESS_VIEWS, nullptr, nullptr);
+      native_device_context->OMSetBlendState(blend_clone.get(), blend_factor, sample_mask);
       ID3D11ShaderResourceView* const raw_previous_srvs[kPreviousSlots] = {previous_srvs[0].get(), previous_srvs[1].get(), previous_srvs[2].get(), previous_srvs[3].get()};
       native_device_context->VSSetShaderResources(kFirstPreviousSlot, kPreviousSlots, raw_previous_srvs);
       native_device_context->VSSetConstantBuffers(kConstantsSlot, 1, &constants_buffer);
@@ -311,10 +413,14 @@ namespace SS2MotionVectors
          before_draw();
       original_draw_dispatch_func();
       g_drawn_frame++;
+      g_drawn_blended_frame += original_blended ? 1 : 0;
+      g_pass1_drawn_frame += pass == 1 ? 1 : 0;
+      g_passes_mask_frame |= 1u << pass;
 
       // Put everything back
       ID3D11RenderTargetView* const restore_rtv = original_rtv.get();
       native_device_context->OMSetRenderTargetsAndUnorderedAccessViews(1, &restore_rtv, dsv.get(), 0, D3D11_KEEP_UNORDERED_ACCESS_VIEWS, nullptr, nullptr);
+      native_device_context->OMSetBlendState(original_blend_state.get(), blend_factor, sample_mask);
       native_device_context->VSSetShaderResources(kFirstPreviousSlot, kPreviousSlots, saved_srvs);
       native_device_context->VSSetConstantBuffers(kConstantsSlot, 1, &saved_vs_constants);
       native_device_context->PSSetConstantBuffers(kConstantsSlot, 1, &saved_ps_constants);
@@ -337,10 +443,19 @@ namespace SS2MotionVectors
       g_no_object_history_last_frame = std::exchange(g_no_object_history_frame, 0);
       g_refused_target_last_frame = std::exchange(g_refused_target_frame, 0);
       g_refused_depth_last_frame = std::exchange(g_refused_depth_frame, 0);
-      g_refused_blend_last_frame = std::exchange(g_refused_blend_frame, 0);
+      g_drawn_blended_last_frame = std::exchange(g_drawn_blended_frame, 0);
+      g_pass1_drawn_last_frame = std::exchange(g_pass1_drawn_frame, 0);
+      g_passes_last_frame = uint32_t(std::popcount(std::exchange(g_passes_mask_frame, 0u)));
+      {
+         const std::lock_guard lock(Detail::g_blend_clones_mutex);
+         g_blend_clones = uint32_t(Detail::g_blend_clones.size());
+      }
+      g_pass = 0;
+      g_world_seen = false;
       g_refused_not_custom_last_frame = std::exchange(g_refused_not_custom_frame, 0);
       const std::lock_guard lock(state.mutex);
       state.cleared = false;
-      state.constants_updated[0] = state.constants_updated[1] = false;
+      for (auto& updated : state.constants_updated)
+         std::fill(std::begin(updated), std::end(updated), false);
    }
 } // namespace SS2MotionVectors
