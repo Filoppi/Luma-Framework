@@ -7,5 +7,6 @@
   <ItemGroup>
     <ClInclude Include="object_identity.h" />
     <ClInclude Include="motion_history.h" />
+    <ClInclude Include="motion_vectors.h" />
   </ItemGroup>
 </Project>

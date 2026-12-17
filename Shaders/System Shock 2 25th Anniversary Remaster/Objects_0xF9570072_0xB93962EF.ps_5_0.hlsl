@@ -2,11 +2,18 @@
 // see VS 0x6FEB3DA7), times the incidence maps, then fog.
 // Luma (HDR only): expands the cube map reflections ("HDR Reflections") and the self-illumination of lamps, screens and indicator lights
 // ("Emissive Brightness" and "Emissive Highlights"), and writes how much of the pixel these boosts make up to the boost mask.
+// Luma: with ENABLE_SS2_MOTION_VECTORS (see Includes/SS2MotionVectors.hlsl) it also writes the motion vector to SV_Target1.
 // Variants: _F9570072 = plain objects (0xF9570072), _B93962EF = alpha test objects (0xB93962EF): they also discard below the draw's alpha reference,
 // and their boost mask write only happens where boosted (they discard, so they can't use early depth, and their hidden pixels run too).
 #include "Includes/Common.hlsl"
 #if _B93962EF
 #define DARK_MATERIAL_PARAMS_REGISTER b2
+#endif
+#include "Includes/SS2MotionVectors.hlsl"
+#if ENABLE_SS2_MOTION_VECTORS
+// The motion vector is the second render target, so the boost mask UAVs move to u2/u3
+#define BOOST_MASK_OPAQUE_REGISTER u2
+#define BOOST_MASK_BLENDED_REGISTER u3
 #endif
 #include "Includes/DarkMaterial.hlsl"
 
@@ -59,7 +66,14 @@ void main(
 	float2 v3 : TEXCOORD0,
 	float4 v4 : COLOR0,
 	float4 v5 : FOG0,
-	out float4 o0 : SV_TARGET0)
+#if ENABLE_SS2_MOTION_VECTORS
+	float3 vPrevWorldPos : PREVWORLDPOS0,
+#endif
+	out float4 o0 : SV_TARGET0
+#if ENABLE_SS2_MOTION_VECTORS
+	, out float2 oMotion : SV_TARGET1
+#endif
+	)
 {
 	float4 base;
 #if TONEMAP_TYPE >= 1
@@ -118,5 +132,11 @@ void main(
 #else
 	WriteBoostMask(v0, o0.xyz, vanillaColor, o0.w);
 #endif
+#endif
+
+#if ENABLE_SS2_MOTION_VECTORS
+	// Motion vector (UV space, previous minus current) of this pixel's surface point: the interpolated world position and last frame's one
+	// (the same one for objects without history), projected per pixel with this frame's and last frame's camera
+	oMotion = SS2MV_Motion(v2, vPrevWorldPos);
 #endif
 }

@@ -25,11 +25,14 @@
 #include <mutex>
 #include "object_identity.h"
 #include "motion_history.h"
+#include "motion_vectors.h"
 
 struct SS2GameDeviceData final : public GameDeviceData
 {
    // Last frame's model buffers, remaps and camera, for the motion vectors (see "motion_history.h")
    SS2MotionHistory::DeviceState motion_history;
+   // The motion vector target and the per renderer b10 (see "motion_vectors.h")
+   SS2MotionVectors::State motion_vectors;
 
    // Guards the lazily created textures and "lightmap_clipped_distances" (never held across draws)
    std::mutex resources_mutex;
@@ -117,9 +120,9 @@ namespace
    constexpr UINT ao_apply_scene_slot = 2;
    constexpr UINT ao_prepare_normals_uav_slot = 4; // The prepare pass writes its normals to u4 (the outputs 0-3 are render targets)
    constexpr UINT ao_prepare_cbuffer_slot = 1;     // ASSAO_Params in the prepare pass (the apply has it at b0)
-   // Boost mask: written by the world and objects shaders (u1 for opaque draws, u2 for blended ones, after their only render target),
-   // read by the final composites (t3, after t0-t2) and the Luma Bloom source (CS t1)
-   constexpr UINT boost_mask_uav_slot = 1;
+   // Boost mask: written by the world and objects shaders (u2 for opaque draws, u3 for blended ones, after the objects' two render targets: the scene
+   // and the motion vectors, which a UAV can't share a slot with), read by the final composites (t3, after t0-t2) and the Luma Bloom source (CS t1)
+   constexpr UINT boost_mask_uav_slot = 2;
    constexpr UINT boost_mask_composite_slot = 3;
    // HDR10 output: the float scene, read by the display composition (its HLSL hardcodes t64, see "Luma_SS2_DisplayComposition.hlsl").
    // A slot neither the game nor the core's composition (t0-t4) uses, so the binding from the frame's last swapchain draw lasts until "Present()".
@@ -838,6 +841,11 @@ public:
       // The camera's constant buffer shadow (see "motion_history.h"), in all builds
       SS2MotionHistory::RegisterEvents();
 #if DEVELOPMENT
+      Mcp::RegisterToggles({{"MV Draws", &SS2MotionVectors::g_enable}});
+      Mcp::RegisterCounters({{"mv.drawn", &SS2MotionVectors::g_drawn_last_frame}, {"mv.no_object_history", &SS2MotionVectors::g_no_object_history_last_frame}, {"mv.refused_target", &SS2MotionVectors::g_refused_target_last_frame}, {"mv.refused_depth", &SS2MotionVectors::g_refused_depth_last_frame}, {"mv.refused_blend", &SS2MotionVectors::g_refused_blend_last_frame}, {"mv.refused_not_custom", &SS2MotionVectors::g_refused_not_custom_last_frame}});
+      Mcp::RegisterTextures({{"ss2.mv", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).motion_vectors.texture.get(); }}});
+#endif
+#if DEVELOPMENT
       Mcp::RegisterCounters({{"mv.prev_valid_md", &SS2MotionHistory::g_prev_valid_last_frame[0]}, {"mv.prev_valid_mm", &SS2MotionHistory::g_prev_valid_last_frame[1]}, {"mv.remap_valid_md", &SS2MotionHistory::g_remap_valid_last_frame[0]}, {"mv.remap_valid_mm", &SS2MotionHistory::g_remap_valid_last_frame[1]}, {"mv.resized", &SS2MotionHistory::g_resized_last_frame}, {"mv.buffer_mismatch", &SS2MotionHistory::g_buffer_mismatch_last_frame}, {"mv.camera_valid", &SS2MotionHistory::g_camera_valid_last_frame}, {"mv.camera_moved", &SS2MotionHistory::g_camera_moved_last_frame}, {"mv.cb_shadows", &SS2MotionHistory::g_cb_shadows_last_frame}});
 #endif
 #if DEVELOPMENT
@@ -873,7 +881,10 @@ public:
    void OnDestroyDeviceData(DeviceData& device_data) override
    {
       if (device_data.game)
+      {
          GetGameDeviceData(device_data).motion_history.Release();
+         GetGameDeviceData(device_data).motion_vectors.Release();
+      }
       Game::OnDestroyDeviceData(device_data);
    }
 
@@ -964,7 +975,10 @@ public:
    {
       // Before anything else: the first draw of each model renderer and of the world records the state the motion vectors need (see "motion_history.h")
       if ((stages & reshade::api::shader_stage::all_graphics) != 0)
+      {
          SS2MotionHistory::OnDraw(native_device, native_device_context, GetGameDeviceData(device_data).motion_history, original_shader_hashes);
+         SS2MotionVectors::OnDraw(native_device, native_device_context, GetGameDeviceData(device_data).motion_vectors, original_shader_hashes);
+      }
 
       if (!g_output_hdr10_active || !original_draw_dispatch_func || (stages & reshade::api::shader_stage::all_graphics) == 0)
          return OnDrawOrDispatchSS2(native_device, native_device_context, cmd_list_data, device_data, stages, original_shader_hashes, is_custom_pass, updated_cbuffers, original_draw_dispatch_func);
@@ -1250,6 +1264,21 @@ public:
          native_device_context->PSSetShaderResources(ao_apply_scene_slot, 1, &srv_scene);
       }
 
+      // Opaque model draws also write the motion vectors (a replaced draw skips the core's per draw setup, so it is repeated right before the draw)
+      if (original_draw_dispatch_func && (stages & reshade::api::shader_stage::all_graphics) != 0)
+      {
+         const auto before_draw = [&]()
+         {
+            if (is_custom_pass && !updated_cbuffers)
+            {
+               SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaSettings);
+               SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaData);
+               updated_cbuffers = true;
+            }
+         };
+         return SS2MotionVectors::TryDraw(native_device, native_device_context, game_device_data.motion_history, game_device_data.motion_vectors, cmd_list_data, original_shader_hashes, *original_draw_dispatch_func, before_draw);
+      }
+
       return DrawOrDispatchOverrideType::None; // Don't cancel the original draw call
    }
    void OnPresent(ID3D11Device* native_device, DeviceData& device_data) override
@@ -1257,6 +1286,7 @@ public:
       SS2ObjectIdentity::OnFramePresented();
       auto& game_device_data = GetGameDeviceData(device_data);
       SS2MotionHistory::OnPresent(native_device, game_device_data.motion_history);
+      SS2MotionVectors::OnPresent(game_device_data.motion_vectors);
 
       device_data.has_drawn_main_post_processing = false;
       game_device_data.has_drawn_luma_bloom = false;

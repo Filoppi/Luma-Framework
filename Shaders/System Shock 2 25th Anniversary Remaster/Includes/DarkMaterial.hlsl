@@ -31,8 +31,13 @@ cbuffer DarkMaterial_Params : register(DARK_MATERIAL_PARAMS_REGISTER)
 // The boost mask: how much of each scene pixel the boosts above SDR white make up (HDR lighting, HDR reflections, emissives), read by the final
 // composites (their hue and saturation correction is for what vanilla clipped, not for the boosts) and by the Luma Bloom source.
 // The mod binds it to one of the two slots per draw, by the draw's blend state (the other one is null, its writes are dropped).
-RWTexture2D<float> uLumaBoostMaskOpaque : register(u1); // Opaque draws: replace what's behind
-RWTexture2D<float> uLumaBoostMaskBlended : register(u2); // Blended draws: only where they're boosted, by their alpha
+// Slots: u2/u3 for every shader ("boost_mask_uav_slot" in main.cpp): UAVs share the output slot space, and the object shaders also write the motion vectors to SV_Target1
+#ifndef BOOST_MASK_OPAQUE_REGISTER
+#define BOOST_MASK_OPAQUE_REGISTER u2
+#define BOOST_MASK_BLENDED_REGISTER u3
+#endif
+RWTexture2D<float> uLumaBoostMaskOpaque : register(BOOST_MASK_OPAQUE_REGISTER); // Opaque draws: replace what's behind
+RWTexture2D<float> uLumaBoostMaskBlended : register(BOOST_MASK_BLENDED_REGISTER); // Blended draws: only where they're boosted, by their alpha
 
 // Mirrors "SceneBoostsActive()" in main.cpp, which binds the mask
 bool SceneBoostsActive()
