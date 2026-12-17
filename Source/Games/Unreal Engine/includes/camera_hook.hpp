@@ -551,6 +551,23 @@ namespace UE::CameraHook
             }
          }
       }
+
+#if defined(_M_X64)
+      inline void CollectFovConversions(const EngineVersionDetail::Image& image, const IMAGE_NT_HEADERS64* nt, std::vector<const uint8_t*>& conversions)
+      {
+         using namespace EngineVersionDetail;
+         const auto* sections = IMAGE_FIRST_SECTION(nt);
+         for (unsigned section_index = 0; section_index < nt->FileHeader.NumberOfSections; ++section_index)
+         {
+            const auto& section = sections[section_index];
+            if ((section.Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0 || section.VirtualAddress >= image.size) continue;
+            const size_t size = (std::min)(size_t(section.Misc.VirtualSize), image.size - section.VirtualAddress);
+            const auto* code = image.base + section.VirtualAddress;
+            if (!IsReadable(code, size)) continue;
+            FindFovConversions(image, code, size, conversions);
+         }
+      }
+#endif
    }
 
    namespace Detail
@@ -608,15 +625,7 @@ namespace UE::CameraHook
          !IsReadable(sections, sizeof(*sections) * nt->FileHeader.NumberOfSections)) return result;
 
       std::vector<const uint8_t*> conversions;
-      for (unsigned section_index = 0; section_index < nt->FileHeader.NumberOfSections; ++section_index)
-      {
-         const auto& section = sections[section_index];
-         if ((section.Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0 || section.VirtualAddress >= image.size) continue;
-         const size_t size = (std::min)(size_t(section.Misc.VirtualSize), image.size - section.VirtualAddress);
-         const auto* code = base + section.VirtualAddress;
-         if (!IsReadable(code, size)) continue;
-         Detail::FindFovConversions(image, code, size, conversions);
-      }
+      Detail::CollectFovConversions(image, nt, conversions);
 
       std::unordered_map<const uint8_t*, uint32_t> functions;
       for (const uint8_t* conversion : conversions)
@@ -761,11 +770,230 @@ namespace UE::CameraHook
 #if UE_CAMERA_HOOK_SUPPORTED
       SafetyHookInline hook;
       SafetyHookInline game_fov_hook;
+      std::vector<SafetyHookMid> ue3_hooks;
 #endif
    };
    inline State state;
 
 #if UE_CAMERA_HOOK_SUPPORTED
+   // UE3 builds the matrix in ULocalPlayer::CalcSceneView and sometimes also in FastProject and FastDeProject.
+   // Edit the unconstrained projection in all three so world and screen coordinates still agree.
+   namespace UE3
+   {
+      inline bool Enabled()
+      {
+         return state.status.load(std::memory_order_relaxed) == Status::Hooked && settings.enabled.load(std::memory_order_relaxed);
+      }
+
+      // MaintainXFOV gives (1, width / height), MaintainYFOV gives (height / width, 1).
+      // The game supplies a horizontal FOV at 16:9. Keep that view's vertical FOV at every aspect ratio.
+      inline void FixAxes(float& x, float& y, bool vertical_fov = false)
+      {
+         if (!Enabled() || !settings.fix_fov_scaling.load(std::memory_order_relaxed)) return;
+         if ((x != 1.f && y != 1.f) || !(x > 0.f && y > 0.f)) return;
+         const float aspect = y / x;
+         if (!std::isfinite(aspect) || aspect <= 0.f) return;
+         y = vertical_fov ? 1.f : float(reference_aspect_ratio);
+         x = y / aspect;
+         state.calls.fetch_add(1, std::memory_order_relaxed);
+      }
+
+      // Shadows of the Damned uses the older FPerspectiveMatrix(HalfFOV, Width, Height, MinZ).
+      inline void FixHorizontalFov(SafetyHookContext& ctx)
+      {
+         if (!Enabled() || !settings.fix_fov_scaling.load(std::memory_order_relaxed)) return;
+         float& half_fov = ctx.xmm1.f32[0];
+         const float width = ctx.xmm2.f32[0], height = ctx.xmm3.f32[0];
+         if (!(half_fov > 0.f && half_fov < 1.5707963f && width > 0.f && height > 0.f)) return;
+         const float aspect = width / height;
+         if (!std::isfinite(aspect) || aspect <= 0.f) return;
+         if (aspect != float(reference_aspect_ratio)) half_fov = std::atan(std::tan(half_fov) * (aspect / float(reference_aspect_ratio)));
+         state.calls.fetch_add(1, std::memory_order_relaxed);
+      }
+
+      struct Site
+      {
+         const uint8_t* address;
+         safetyhook::MidHookFn detour;
+      };
+
+      // Start at the conversion of the camera FOV to half radians. Only accept the branch that
+      // tests the same AspectRatioAxisConstraint byte for MajorAxisFOV (2) and MaintainXFOV (1).
+      inline Site FindSite(const uint8_t* fov, uint32_t game_id)
+      {
+         using EngineVersionDetail::Matches;
+         if (game_id == GAME_SHADOWS_OF_THE_DAMNED)
+         {
+            // Effective width includes the viewport's pixel aspect ratio. Hook after the arguments are ready.
+            constexpr std::array pattern = {0xF3, 0x44, 0x0F, 0x59, 0x0D, -1, -1, -1, -1, 0xF3, 0x0F, 0x10, 0x05, -1, -1, -1, -1,
+               0xF3, 0x0F, 0x11, 0x44, 0x24, 0x20, 0x0F, 0x28, 0xDE, 0x41, 0x0F, 0x28, 0xC9, 0x48, 0x8D, 0x8D, -1, -1, -1, -1, 0xE8};
+            if (Matches(fov, 64, pattern)) return {fov + 30, FixHorizontalFov};
+            return {};
+         }
+
+         for (const uint8_t* test = fov + 8; test < fov + 96; ++test)
+         {
+            if (test[0] != 2 || test[1] != 0x74 || test[2] < 9 || test[2] > 11) continue;
+            const uint8_t* branch = test + test[2];
+            if (branch[0] != 1 || branch[1] != 0x75 || branch[2] < 24 || branch[2] > 40) continue;
+            const uint8_t* cmp = test + 3;
+            if (std::memcmp(cmp, cmp - test[2], test[2] - 3) != 0) continue;
+            if (*cmp == 0x41) ++cmp;
+            if (cmp[0] != 0x80 || (cmp[1] & 0xF8) != 0xB8 || branch - cmp != ((cmp[1] & 7) == 4 ? 7 : 6)) continue;
+
+            // Both arms divide the viewport dimensions, then join before building FPerspectiveMatrix.
+            const uint8_t* jump = branch + 3 + branch[2] - 2;
+            if (jump[0] != 0xEB || jump[1] < 20 || jump[1] > 40) continue;
+            const uint8_t* join = jump + 2 + jump[1];
+            if (game_id == GAME_GET_EVEN)
+            {
+               // Get Even optionally converts the FOV to vertical itself (atan(tan(HalfFOV) * 9 / 16)).
+               constexpr std::array pattern = {0xF3, 0x0F, 0x5E, 0xF0, 0x85, 0xC9, 0x74, 0x3A, 0x41, 0x0F, 0x28, 0xC4, 0xE8};
+               if (std::memcmp(jump - 4, "\xF3\x0F\x5E\xF8", 4) == 0 && Matches(join - 4, 64, pattern))
+                  return {join, [](SafetyHookContext& ctx) { FixAxes(ctx.xmm6.f32[0], ctx.xmm7.f32[0], uint32_t(ctx.rcx) != 0); }};
+               continue;
+            }
+
+            // X is in xmm3, Y is the result of the first division, passed as the fifth argument on the stack.
+            if (std::memcmp(join, "\xF3\x0F\x10\x05", 4) != 0) continue;
+            const std::string_view second_arm(reinterpret_cast<const char*>(jump + 2), jump[1]);
+            const std::string_view arguments(reinterpret_cast<const char*>(join), 40);
+            if (!second_arm.contains("\xF3\x0F\x5E\xD8")) continue;
+            if (std::memcmp(jump - 4, "\xF3\x0F\x5E\xD0", 4) == 0 && arguments.contains("\xF3\x0F\x11\x54\x24\x20"))
+               return {join, [](SafetyHookContext& ctx) { FixAxes(ctx.xmm3.f32[0], ctx.xmm2.f32[0]); }};
+            if (std::memcmp(jump - 4, "\xF3\x0F\x5E\xC8", 4) == 0 && arguments.contains("\xF3\x0F\x11\x4C\x24\x20"))
+               return {join, [](SafetyHookContext& ctx) { FixAxes(ctx.xmm3.f32[0], ctx.xmm1.f32[0]); }};
+            if (std::memcmp(jump - 5, "\xF3\x44\x0F\x5E\xF8", 5) == 0 && arguments.contains("\xF3\x44\x0F\x11\x7C\x24\x20"))
+               return {join, [](SafetyHookContext& ctx) { FixAxes(ctx.xmm3.f32[0], ctx.xmm15.f32[0]); }};
+         }
+         return {};
+      }
+
+      // The null camera check and the bConstrainAspectRatio test both branch to the
+      // unconstrained projection. The other path starts with its own FOV conversion.
+      inline const uint8_t* FindConstraint(const std::vector<const uint8_t*>& conversions, const uint8_t* free_fov)
+      {
+         for (const uint8_t* fixed_fov : conversions)
+         {
+            if (fixed_fov >= free_fov || free_fov - fixed_fov > 512) continue;
+            // FindFovConversions leaves at least 64 readable bytes on either side.
+            for (const uint8_t* branch = fixed_fov - 6; branch >= fixed_fov - 22; --branch)
+            {
+               if (branch[-1] != 2 || branch[0] != 0x0F || branch[1] != 0x84) continue;
+               const uint8_t* test = branch - 7; // test byte ptr [camera + disp32], 2
+               if (test[-1] == 0xF6 && test[0] == 0x84 && test[1] == 0x24) --test; // SIB for r12
+               if (test[0] != 0xF6 || (test[1] & 0xF8) != 0x80) continue;
+               if (test[-1] == 0x41) --test;
+               if (test[-6] != 0x0F || test[-5] != 0x84) continue;
+               int32_t if_null, if_free;
+               std::memcpy(&if_null, test - 4, sizeof(if_null));
+               std::memcpy(&if_free, branch + 2, sizeof(if_free));
+               if (if_free <= 0 || if_free > 512 || if_null != if_free + (branch + 6 - test)) continue;
+               const auto distance = free_fov - (branch + 6) - if_free;
+               if (distance >= 0 && distance <= 96) return branch;
+            }
+         }
+         return nullptr;
+      }
+
+      inline void RemoveConstraint(SafetyHookContext& ctx)
+      {
+         // Set ZF just for the conditional jump. Leave the camera and its other users alone.
+         if (Enabled() && settings.remove_black_bars.load(std::memory_order_relaxed)) ctx.rflags |= 0x40;
+      }
+
+      // Shadows of the Damned also clamps the render size to 16:10 through 16:9 even
+      // though the swapchain is already full size. Both resize paths meet at the width store.
+      inline const uint8_t* FindViewportSize(const EngineVersionDetail::Image& image, const IMAGE_NT_HEADERS64* nt)
+      {
+         const uint8_t* result = nullptr;
+         const auto* sections = IMAGE_FIRST_SECTION(nt);
+         for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i)
+         {
+            const auto& section = sections[i];
+            if (!(section.Characteristics & IMAGE_SCN_MEM_EXECUTE) || section.VirtualAddress >= image.size) continue;
+            const size_t size = (std::min)(size_t(section.Misc.VirtualSize), image.size - section.VirtualAddress);
+            const uint8_t* code = image.base + section.VirtualAddress;
+            if (!EngineVersionDetail::IsReadable(code, size)) continue;
+            const std::string_view bytes(reinterpret_cast<const char*>(code), size);
+            // vdivss (width / height), vcomiss, save the requested width and height, jbe
+            constexpr std::array clamp = {0xC5, 0xFA, 0x5E, 0xCB, 0xC5, 0xF8, 0x2F, 0xD1, 0x89, 0x91, -1, -1, -1, -1,
+               0x44, 0x89, 0x81, -1, -1, -1, -1, 0x76, -1, 0xC5, 0xFA, 0x5E, 0xC2, 0xC4, 0xE1, 0xFA, 0x2C, 0xC0, 0x8B, 0xCA, 0x41, 0x89, 0x8A};
+            for (size_t pos = 0; (pos = bytes.find("\xC5\xFA\x5E\xCB", pos)) != std::string_view::npos; ++pos)
+            {
+               if (!EngineVersionDetail::Matches(code + pos, size - pos, clamp)) continue;
+               const size_t wide = pos + 23 + code[pos + 22];
+               if (wide + 28 > size || bytes.substr(wide + 8, 7) != "\xC5\xF8\x2F\xC8\x41\x8B\xC0") continue;
+               if (code[wide + 26] != 0xEB || wide + 28 + int8_t(code[wide + 27]) != pos + 34) continue;
+               if (result) return nullptr;
+               result = code + pos + 34;
+            }
+         }
+         return result;
+      }
+
+      inline void UseFullViewport(SafetyHookContext& ctx)
+      {
+         if (!Enabled() || !settings.remove_black_bars.load(std::memory_order_relaxed)) return;
+         ctx.rcx = uint32_t(ctx.rdx);
+         ctx.rax = uint32_t(ctx.r8);
+      }
+
+      inline Status Install(HMODULE module, uint32_t game_id)
+      {
+         using namespace EngineVersionDetail;
+         const auto* base = reinterpret_cast<const uint8_t*>(module);
+         const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+         const Image image{base, nt->OptionalHeader.SizeOfImage};
+         std::vector<const uint8_t*> conversions;
+         Detail::CollectFovConversions(image, nt, conversions);
+         std::vector<Site> sites;
+         std::vector<const uint8_t*> constraints;
+         for (const auto* fov : conversions)
+         {
+            if (!image.Contains(fov, 256) || !IsReadable(fov, 256)) continue;
+            const Site site = FindSite(fov, game_id);
+            if (!site.address) continue;
+            sites.push_back(site);
+            if (const auto* branch = FindConstraint(conversions, fov)) constraints.push_back(branch);
+         }
+         if (sites.empty() || (game_id == GAME_BULLETSTORM && sites.size() < 3)) return Status::NotFound;
+         if (sites.size() != 1 && sites.size() != 3) return Status::Ambiguous;
+         if ((game_id == GAME_GET_EVEN || game_id == GAME_SHADOWS_OF_THE_DAMNED) && sites.size() != 1) return Status::Ambiguous;
+
+         // Keep projection and deprojection in sync, including when only some constraint tests were recognized.
+         if (constraints.size() == sites.size())
+         {
+            for (const auto* branch : constraints) sites.push_back({branch, RemoveConstraint});
+         }
+         else
+            reshade::log::message(reshade::log::level::warning, "UE Camera Hook: UE3 camera aspect constraints not found for every view, leaving them unchanged.");
+
+         if (game_id == GAME_SHADOWS_OF_THE_DAMNED)
+         {
+            if (const auto* viewport = FindViewportSize(image, nt))
+               sites.push_back({viewport, UseFullViewport});
+            else
+               reshade::log::message(reshade::log::level::warning, "UE Camera Hook: viewport size clamp not found or already patched.");
+         }
+
+         std::vector<SafetyHookMid> hooks;
+         for (const auto& site : sites)
+         {
+            auto hook = SafetyHookMid::create(const_cast<uint8_t*>(site.address), site.detour);
+            if (!hook) return Status::HookFailed;
+            hooks.push_back(std::move(*hook));
+         }
+         state.ue3_hooks = std::move(hooks);
+         for (const auto& site : sites)
+         {
+            const char* target = site.detour == UseFullViewport ? "viewport size" : (site.detour == RemoveConstraint ? "aspect constraint" : "projection");
+            reshade::log::message(reshade::log::level::info, std::format("UE Camera Hook: hooked UE3 {} at +0x{:X}.", target, site.address - base).c_str());
+         }
+         return Status::Hooked;
+      }
+   }
+
    // void FMinimalViewInfo::CalculateProjectionMatrixGivenView(FMinimalViewInfo& ViewInfo, TEnumAsByte<EAspectRatioAxisConstraint> AspectRatioAxisConstraint, FViewport* Viewport, FSceneViewProjectionData& InOutProjectionData)
    // Some engine versions pass the axis constraint by value and others by pointer, so it's forwarded as the whole register
    inline void Detour(uint8_t* view_info, uintptr_t aspect_ratio_axis_constraint, void* viewport, uint8_t* projection_data)
@@ -863,11 +1091,20 @@ namespace UE::CameraHook
    inline void Update(const EngineVersion& engine_version, uint32_t game_id = GAME_UNREAL_ENGINE_GENERIC)
    {
       const bool enabled = settings.enabled.load(std::memory_order_relaxed);
-      HeadTracking::Update(enabled && state.status.load(std::memory_order_relaxed) == Status::Hooked);
+      HeadTracking::Update(engine_version.major != 3 && enabled && state.status.load(std::memory_order_relaxed) == Status::Hooked);
       if (!enabled || state.install_attempted.exchange(true)) return;
 
 #if UE_CAMERA_HOOK_SUPPORTED
       const HMODULE module = GetModuleHandleW(nullptr);
+      if (engine_version.major == 3)
+      {
+         const Status status = UE3::Install(module, game_id);
+         state.status = status;
+         if (status != Status::Hooked)
+            reshade::log::message(reshade::log::level::warning, status == Status::HookFailed ? "UE Camera Hook: failed to hook UE3 projection." :
+               (status == Status::Ambiguous ? "UE Camera Hook: ambiguous UE3 projections." : "UE Camera Hook: UE3 projection not found."));
+         return;
+      }
       state.layout = GetLayout(engine_version);
       Target target;
       if (state.layout)
@@ -956,7 +1193,7 @@ namespace UE::CameraHook
       settings.fix_fov_scaling = fix_fov_scaling;
    }
 
-   inline void DrawSettings(reshade::api::effect_runtime* runtime, const char* section)
+   inline void DrawSettings(reshade::api::effect_runtime* runtime, const char* section, bool is_ue3)
    {
       if (!ImGui::TreeNode("Camera Hook (Experimental)")) return;
 
@@ -993,6 +1230,11 @@ namespace UE::CameraHook
       case Status::UnexpectedArguments: ImGui::TextUnformatted("Status: unexpected arguments, edits stopped"); break;
       case Status::Hooked:
       {
+         if (is_ue3)
+         {
+            ImGui::Text("Status: hooked UE3 projection, %u FOV updates", state.calls.load(std::memory_order_relaxed));
+            break;
+         }
          const uint32_t flags = state.last_flags.load(std::memory_order_relaxed);
          if (state.legacy)
             ImGui::Text("Status: hooked +0x%llX (pre 4.8 engine), %u calls", static_cast<unsigned long long>(state.function_offset), state.calls.load(std::memory_order_relaxed));
@@ -1023,7 +1265,17 @@ namespace UE::CameraHook
       ImGui::BeginDisabled(!settings.enabled.load(std::memory_order_relaxed));
 
       checkbox("Remove Black Bars", settings.remove_black_bars, "CameraHookRemoveBlackBars",
+         is_ue3 ? "Extends fixed-aspect cameras to the whole viewport. In Shadows of the Damned, change resolution or restart after toggling this to resize the viewport." :
          "Extends the views that are constrained to the camera's aspect ratio (pillarboxed or letterboxed) to the whole screen.\nBlack bars drawn by the UI or by materials aren't affected.");
+      if (is_ue3)
+      {
+         checkbox("Fix FOV Scaling", settings.fix_fov_scaling, "CameraHookFixFovScaling",
+            "Treats the game's FOV as horizontal at 16:9 and keeps the corresponding vertical FOV at every aspect ratio.");
+         ImGui::EndDisabled();
+         ImGui::TreePop();
+         return;
+      }
+
       checkbox("Fix FOV Scaling", settings.fix_fov_scaling, "CameraHookFixFovScaling",
          "Makes screens that aren't 16:9 always show more of the scene, never less: wider ones keep the vertical FOV of 16:9 (Hor+), narrower ones its horizontal FOV.\nIf off, the game decides. On engines before 4.8 it can't tell if a game already extends the FOV on wider screens: turn it off there if the FOV ends up too wide.");
 

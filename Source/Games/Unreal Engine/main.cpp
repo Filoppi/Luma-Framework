@@ -651,6 +651,10 @@ public:
 
    void OnCreateDevice(ID3D11Device* native_device, DeviceData& device_data) override
    {
+      // Shadows of the Damned clamps the viewport size before the first present.
+      if (engine_version.major == 3 && game_info.id == UE::GAME_SHADOWS_OF_THE_DAMNED)
+         UE::CameraHook::Update(engine_version, game_info.id);
+
       device_data.game = new GameDeviceDataUnrealEngine;
       auto& game_device_data = GetGameDeviceData(device_data);
 
@@ -3102,7 +3106,7 @@ public:
       }
 #endif
 
-      UE::CameraHook::DrawSettings(runtime, NAME);
+      UE::CameraHook::DrawSettings(runtime, NAME, engine_version.major == 3);
       UE::GameSpeedHook::DrawSettings(runtime, NAME);
       UE::ConsoleVariables::DrawSettings(runtime, NAME);
       UE::ConsoleVariables::Editor::DrawSettings();
