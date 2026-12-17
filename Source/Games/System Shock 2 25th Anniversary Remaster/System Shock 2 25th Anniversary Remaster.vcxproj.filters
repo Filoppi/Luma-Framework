@@ -4,4 +4,8 @@
     <ClCompile Include="main.cpp" />
     <ClCompile Include="..\..\Core\unity_build.cpp" />
   </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="object_identity.h" />
+    <ClInclude Include="motion_history.h" />
+  </ItemGroup>
 </Project>

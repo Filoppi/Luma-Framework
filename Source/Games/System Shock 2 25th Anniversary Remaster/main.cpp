@@ -23,9 +23,14 @@
 
 #include "..\..\Core\core.hpp"
 #include <mutex>
+#include "object_identity.h"
+#include "motion_history.h"
 
 struct SS2GameDeviceData final : public GameDeviceData
 {
+   // Last frame's model buffers, remaps and camera, for the motion vectors (see "motion_history.h")
+   SS2MotionHistory::DeviceState motion_history;
+
    // Guards the lazily created textures and "lightmap_clipped_distances" (never held across draws)
    std::mutex resources_mutex;
 
@@ -827,6 +832,17 @@ public:
       native_shaders_definitions.emplace("SS2 XeGTAO Main Pass CS"_h, ShaderDefinition{"Luma_SS2_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "main_pass_cs"});
       native_shaders_definitions.emplace("SS2 XeGTAO Denoise Pass 1 CS"_h, ShaderDefinition{"Luma_SS2_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "denoise_pass_cs", {{"XE_GTAO_FINAL_APPLY", "0"}}});
       native_shaders_definitions.emplace("SS2 XeGTAO Denoise Pass 2 CS"_h, ShaderDefinition{"Luma_SS2_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "denoise_pass_cs", {{"XE_GTAO_FINAL_APPLY", "1"}}});
+
+      // CPU hook on the game's model renderers' upload, for the objects' motion vectors (see "object_identity.h"). It touches no D3D object.
+      SS2ObjectIdentity::Install();
+      // The camera's constant buffer shadow (see "motion_history.h"), in all builds
+      SS2MotionHistory::RegisterEvents();
+#if DEVELOPMENT
+      Mcp::RegisterCounters({{"mv.prev_valid_md", &SS2MotionHistory::g_prev_valid_last_frame[0]}, {"mv.prev_valid_mm", &SS2MotionHistory::g_prev_valid_last_frame[1]}, {"mv.remap_valid_md", &SS2MotionHistory::g_remap_valid_last_frame[0]}, {"mv.remap_valid_mm", &SS2MotionHistory::g_remap_valid_last_frame[1]}, {"mv.resized", &SS2MotionHistory::g_resized_last_frame}, {"mv.buffer_mismatch", &SS2MotionHistory::g_buffer_mismatch_last_frame}, {"mv.camera_valid", &SS2MotionHistory::g_camera_valid_last_frame}, {"mv.camera_moved", &SS2MotionHistory::g_camera_moved_last_frame}, {"mv.cb_shadows", &SS2MotionHistory::g_cb_shadows_last_frame}});
+#endif
+#if DEVELOPMENT
+      Mcp::RegisterCounters({{"mv.hook_installed", &SS2ObjectIdentity::g_hook_installed}, {"mv.uploads_md", &SS2ObjectIdentity::g_uploads_last_frame[0]}, {"mv.uploads_mm", &SS2ObjectIdentity::g_uploads_last_frame[1]}, {"mv.objects_md", &SS2ObjectIdentity::g_objects_last_frame[0]}, {"mv.objects_mm", &SS2ObjectIdentity::g_objects_last_frame[1]}, {"mv.matched", &SS2ObjectIdentity::g_matched_last_frame}, {"mv.no_history", &SS2ObjectIdentity::g_no_history_last_frame}, {"mv.dupes", &SS2ObjectIdentity::g_dupes_last_frame}, {"mv.invalid", &SS2ObjectIdentity::g_invalid_last_frame}, {"mv.unknown_this", &SS2ObjectIdentity::g_unknown_this_last_frame}});
+#endif
    }
 
    // Before the game creates its swapchain: pick its format (the first device decides, the swapchain can't change format later)
@@ -851,6 +867,14 @@ public:
    void OnCreateDevice(ID3D11Device* native_device, DeviceData& device_data) override
    {
       device_data.game = new SS2GameDeviceData;
+   }
+
+   // "GameDeviceData" has no virtual destructor, so the base delete doesn't run ours: release the mod's D3D objects of the motion history explicitly
+   void OnDestroyDeviceData(DeviceData& device_data) override
+   {
+      if (device_data.game)
+         GetGameDeviceData(device_data).motion_history.Release();
+      Game::OnDestroyDeviceData(device_data);
    }
 
    // Whether the highlight boosts follow the display's peak and paper white ("UpdateAppliedHighlightBoosts()"), always in release builds
@@ -938,6 +962,10 @@ public:
 
    DrawOrDispatchOverrideType OnDrawOrDispatch(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, reshade::api::shader_stage stages, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, bool is_custom_pass, bool& updated_cbuffers, std::function<void()>* original_draw_dispatch_func) override
    {
+      // Before anything else: the first draw of each model renderer and of the world records the state the motion vectors need (see "motion_history.h")
+      if ((stages & reshade::api::shader_stage::all_graphics) != 0)
+         SS2MotionHistory::OnDraw(native_device, native_device_context, GetGameDeviceData(device_data).motion_history, original_shader_hashes);
+
       if (!g_output_hdr10_active || !original_draw_dispatch_func || (stages & reshade::api::shader_stage::all_graphics) == 0)
          return OnDrawOrDispatchSS2(native_device, native_device_context, cmd_list_data, device_data, stages, original_shader_hashes, is_custom_pass, updated_cbuffers, original_draw_dispatch_func);
 
@@ -1226,7 +1254,9 @@ public:
    }
    void OnPresent(ID3D11Device* native_device, DeviceData& device_data) override
    {
+      SS2ObjectIdentity::OnFramePresented();
       auto& game_device_data = GetGameDeviceData(device_data);
+      SS2MotionHistory::OnPresent(native_device, game_device_data.motion_history);
 
       device_data.has_drawn_main_post_processing = false;
       game_device_data.has_drawn_luma_bloom = false;
