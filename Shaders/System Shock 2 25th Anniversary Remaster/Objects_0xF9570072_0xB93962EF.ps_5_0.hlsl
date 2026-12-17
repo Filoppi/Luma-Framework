@@ -68,6 +68,7 @@ void main(
 	out float4 o0 : SV_TARGET0
 #if ENABLE_SS2_MOTION_VECTORS
 	, out float2 oMotion : SV_TARGET1
+	, out float oCharacter : SV_TARGET2 // The character mask (see "SS2MV_Character"): the motion blur gives creatures their own strength
 #endif
 	)
 {
@@ -146,6 +147,7 @@ void main(
 	// (the same one for objects without history), projected per pixel with this frame's and last frame's camera. Skipped (and not written) when b10 isn't
 	// the mod's: the draw has no motion vector target.
 	oMotion = 0.0;
+	oCharacter = SS2MV_Character != 0 ? 1.0 : 0.0;
 	if (SS2MV_Enabled != 0)
 		oMotion = SS2MV_Motion(v2, vPrevWorldPos);
 #endif

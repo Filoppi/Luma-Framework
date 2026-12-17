@@ -26,6 +26,9 @@ namespace SS2SR
    inline bool g_flip_jitter_y = false;
    inline bool g_flip_mv_x = false;
    inline bool g_flip_mv_y = false;
+   // Off by default: auto exposure on this gamma-encoded HDR input made DLSS overshoot for ~30 frames after sudden
+   // brightness changes (a light switching on), which Luma Bloom spread into a white flash. Exposure 1 / pre-exposure 1 is passed instead.
+   inline bool g_auto_exposure = false;
 
    // The "sr.*" counters (MCP): totals since the start
    inline uint32_t g_draws = 0;
@@ -204,7 +207,7 @@ namespace SS2SR
       settings_data.inverted_depth = false;
       settings_data.mvs_jittered = false;
       settings_data.render_preset = dlss_render_preset;
-      settings_data.auto_exposure = true;
+      settings_data.auto_exposure = g_auto_exposure;
       settings_data.mvs_x_scale = float(render_width) * (g_flip_mv_x ? -1.f : 1.f);
       settings_data.mvs_y_scale = float(render_height) * (g_flip_mv_y ? -1.f : 1.f);
 

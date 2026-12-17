@@ -19,13 +19,28 @@
 
 namespace SS2MotionBlur
 {
-   inline int g_mode = 1;           // "MotionBlur": 0 off, 1 objects only, 2 objects and camera
-   inline float g_shutter = 180.f;  // "MotionBlurShutter": shutter angle in degrees (Kino's velocity scale is angle / 360)
-   inline int g_quality = 1;        // "MotionBlurQuality": index in "kSampleCounts"
-   inline bool g_frame_rate_independent = true; // "MotionBlurFrameRateIndependent": the shutter follows the real frame time (as if at 60 fps)
-   inline float g_object_strength = 2.f; // "MotionBlurObjectStrength" 0-4
-   inline float g_camera_strength = 1.f; // "MotionBlurCameraStrength" 0-2 (mode 2)
-   inline float g_max_radius = 6.f;      // "MotionBlurMaxRadius": % of the screen height, 2-10
+   // Defaults (init and the menu's reset buttons)
+   inline constexpr int kDefaultMode = 1;
+   inline constexpr float kDefaultShutter = 180.f;
+   inline constexpr int kDefaultQuality = 1;
+   inline constexpr bool kDefaultFrameRateIndependent = true;
+   inline constexpr float kDefaultObjectStrength = 2.f;
+   inline constexpr float kDefaultEnemyStrength = 1.f;
+   inline constexpr float kDefaultCameraStrength = 1.f;
+   inline constexpr float kDefaultMaxRadius = 6.f;
+   inline constexpr int kDefaultAlgorithm = 0;
+   inline constexpr bool kDefaultCameraBlur = kDefaultMode == 2;
+
+   inline int g_mode = kDefaultMode;           // "MotionBlur": 0 off, 1 objects only, 2 objects and camera
+   inline bool g_camera_blur = kDefaultCameraBlur; // Menu only: the "Camera Blur" toggle's state, remembered while the motion blur is off (mode 2 when on)
+   inline float g_shutter = kDefaultShutter;  // "MotionBlurShutter": shutter angle in degrees (Kino's velocity scale is angle / 360)
+   inline int g_quality = kDefaultQuality;        // "MotionBlurQuality": index in "kSampleCounts"
+   inline bool g_frame_rate_independent = kDefaultFrameRateIndependent; // "MotionBlurFrameRateIndependent": the shutter follows the real frame time (as if at 60 fps)
+   inline float g_object_strength = kDefaultObjectStrength; // "MotionBlurObjectStrength" 0-4
+   inline float g_enemy_strength = kDefaultEnemyStrength;  // "MotionBlurEnemyStrength" 0-4: objects' strength on creature pixels (the character mask)
+   inline float g_camera_strength = kDefaultCameraStrength; // "MotionBlurCameraStrength" 0-2 (mode 2)
+   inline float g_max_radius = kDefaultMaxRadius;      // "MotionBlurMaxRadius": % of the screen height, 2-10
+   inline int g_algorithm = kDefaultAlgorithm;      // "MotionBlurAlgorithm": reconstruction filter, 0 Jimenez, 1 Kino/Motion (McGuire)
    inline bool g_debug = false;     // DEVELOPMENT toggle "Motion Blur Debug": shows the velocity and the NeighborMax tiles
 
    inline constexpr int kSampleCounts[] = {8, 16, 32, 64}; // Kino's sample count (its loop count is half of it)
@@ -60,7 +75,7 @@ namespace SS2MotionBlur
       float rcp_max_blur_radius;
       float loop_count;
       uint32_t tile_size;
-      uint32_t reserved;
+      float enemy_strength;
       uint32_t debug_view;
       float time;
       float depth_projection[4]; // A, B, C, D of depth = (A * z + B) / (C * z + D)
@@ -244,11 +259,12 @@ namespace SS2MotionBlur
          return false;
       ID3D11ShaderResourceView* const mask_srv = SS2SceneDepth::GetViewModelMaskSRV(depth_state); // Null: no view model pixels known
 
-      ComPtr<ID3D11ShaderResourceView> mv_srv;
+      ComPtr<ID3D11ShaderResourceView> mv_srv, character_mask_srv; // The mask is null if it couldn't be made: no creature gets its own strength
       UINT mv_width, mv_height;
       {
          const std::lock_guard lock(mv_state.mutex);
          mv_srv = mv_state.srv;
+         character_mask_srv = mv_state.character_mask_srv;
          mv_width = mv_state.width;
          mv_height = mv_state.height;
       }
@@ -272,8 +288,9 @@ namespace SS2MotionBlur
       const bool camera_cut = SS2MotionHistory::IsCameraCut(history); // Not under the history's lock (it may take it)
       // A camera cut has no meaningful motion (a teleport, a level load without a gap): no blur that frame. Both strengths 0 leave the image as it is: nothing to do.
       const float object_strength = camera_cut ? 0.f : (std::clamp)(g_object_strength, 0.f, 4.f);
+      const float enemy_strength = camera_cut ? 0.f : (std::clamp)(g_enemy_strength, 0.f, 4.f);
       const float camera_strength = g_mode == 2 && !camera_cut ? (std::clamp)(g_camera_strength, 0.f, 2.f) : 0.f;
-      if (object_strength <= 0.f && camera_strength <= 0.f)
+      if (object_strength <= 0.f && enemy_strength <= 0.f && camera_strength <= 0.f)
          return false;
 
       Constants constants = {};
@@ -301,6 +318,7 @@ namespace SS2MotionBlur
       constants.depth_projection[2] = current.rows[2][3];
       constants.depth_projection[3] = current.rows[3][3];
       constants.object_strength = object_strength;
+      constants.enemy_strength = enemy_strength;
       constants.camera_strength = camera_strength;
       {
          // The depth was rasterised shifted by the jitter (NDC y up): pixel offset 2 * x / width, -2 * y / height
@@ -331,11 +349,11 @@ namespace SS2MotionBlur
          native_device_context->CSSetConstantBuffers(0, 1, &constants_buffer);
          native_device_context->CSSetSamplers(0, 1, &sampler);
 
-         // One pass: "srvs" bound at t0-t5, "uav" at u0
-         auto dispatch = [&](int pass, [[maybe_unused]] const char* name, ID3D11ShaderResourceView* const (&srvs)[6], ID3D11UnorderedAccessView* uav, UINT groups_x, UINT groups_y)
+         // One pass: "srvs" bound at t0-t6, "uav" at u0
+         auto dispatch = [&](int pass, [[maybe_unused]] const char* name, ID3D11ShaderResourceView* const (&srvs)[7], ID3D11UnorderedAccessView* uav, UINT groups_x, UINT groups_y)
          {
             native_device_context->CSSetShader(cs[pass], nullptr, 0);
-            native_device_context->CSSetShaderResources(0, 6, srvs);
+            native_device_context->CSSetShaderResources(0, 7, srvs);
             native_device_context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
             native_device_context->Dispatch(groups_x, groups_y, 1);
 #if DEVELOPMENT
@@ -343,18 +361,18 @@ namespace SS2MotionBlur
 #endif
             ID3D11UnorderedAccessView* const null_uav = nullptr;
             native_device_context->CSSetUnorderedAccessViews(0, 1, &null_uav, nullptr);
-            ID3D11ShaderResourceView* const null_srvs[6] = {};
-            native_device_context->CSSetShaderResources(0, 6, null_srvs);
+            ID3D11ShaderResourceView* const null_srvs[7] = {};
+            native_device_context->CSSetShaderResources(0, 7, null_srvs);
          };
          const UINT groups_x = (state.width + 8 - 1) / 8;
          const UINT groups_y = (state.height + 8 - 1) / 8;
          const UINT tile_groups_x = (state.tiles_x + 8 - 1) / 8;
          const UINT tile_groups_y = (state.tiles_y + 8 - 1) / 8;
 
-         dispatch(0, "SS2 Motion Blur Velocity", {mv_srv.get(), depth_srv, mask_srv, nullptr, nullptr, nullptr}, state.velocity_uav.get(), groups_x, groups_y);
-         dispatch(1, "SS2 Motion Blur TileMax", {nullptr, nullptr, nullptr, state.velocity_srv.get(), nullptr, nullptr}, state.tile_max_uav.get(), state.tiles_x, state.tiles_y);
-         dispatch(2, "SS2 Motion Blur NeighborMax", {nullptr, nullptr, nullptr, nullptr, state.tile_max_srv.get(), nullptr}, state.neighbor_max_uav.get(), tile_groups_x, tile_groups_y);
-         dispatch(3, "SS2 Motion Blur Reconstruction", {nullptr, nullptr, nullptr, state.velocity_srv.get(), state.neighbor_max_srv.get(), scene_srv}, state.output_uav.get(), groups_x, groups_y);
+         dispatch(0, "SS2 Motion Blur Velocity", {mv_srv.get(), depth_srv, mask_srv, nullptr, nullptr, nullptr, character_mask_srv.get()}, state.velocity_uav.get(), groups_x, groups_y);
+         dispatch(1, "SS2 Motion Blur TileMax", {nullptr, nullptr, nullptr, state.velocity_srv.get(), nullptr, nullptr, nullptr}, state.tile_max_uav.get(), state.tiles_x, state.tiles_y);
+         dispatch(2, "SS2 Motion Blur NeighborMax", {nullptr, nullptr, nullptr, nullptr, state.tile_max_srv.get(), nullptr, nullptr}, state.neighbor_max_uav.get(), tile_groups_x, tile_groups_y);
+         dispatch(3, "SS2 Motion Blur Reconstruction", {nullptr, nullptr, nullptr, state.velocity_srv.get(), state.neighbor_max_srv.get(), scene_srv, nullptr}, state.output_uav.get(), groups_x, groups_y);
 
          native_device_context->CopyResource(scene, state.output.get());
       }

@@ -367,6 +367,7 @@ namespace SS2MotionHistory
       uint32_t resized = 0, buffer_mismatch = 0; // This frame's accumulators
       // Camera cut of this frame ("IsCameraCut()"): known once the first world draw read the camera, "cut_last" holds the finished frame's after present
       bool cut_known = false, cut_frame = true, cut_last = true;
+      uint32_t camera_attempts = 0; // World draws that tried to read the camera this frame (valid or not)
       bool was_tracking = false; // The model buffers were tracked at the last present
       std::chrono::steady_clock::time_point last_camera_time = {}; // The previous frame's first world draw (for the cut thresholds' frame time), default = none
 
@@ -518,13 +519,21 @@ namespace SS2MotionHistory
          return camera;
       }
 
-      inline void ReadCamera(ID3D11DeviceContext* native_device_context, DeviceState& state)
+      // False if the bound camera isn't valid (nothing is changed then: an invalid read is "unknown", not a cut, the caller retries at the next world draw)
+      inline bool ReadCamera(ID3D11DeviceContext* native_device_context, DeviceState& state)
       {
          const Camera camera = ReadBoundCamera(native_device_context);
+         if (!camera.valid)
+         {
+            const std::lock_guard lock(state.mutex);
+            state.camera_attempts++;
+            return false;
+         }
          bool cut;
          float distance, cosine, frame_scale = 1.f;
          {
             const std::lock_guard lock(state.mutex);
+            state.camera_attempts++;
             const auto now = std::chrono::steady_clock::now();
             if (state.last_camera_time != std::chrono::steady_clock::time_point{})
                frame_scale = std::chrono::duration<float>(now - state.last_camera_time).count() / kCutReferenceFrameTime;
@@ -546,8 +555,9 @@ namespace SS2MotionHistory
             }
          }
          static std::atomic<int> logged = 0;
-         if (cut && camera.valid && logged.load(std::memory_order_relaxed) < 8 && logged.fetch_add(1) < 8)
+         if (cut && logged.load(std::memory_order_relaxed) < 8 && logged.fetch_add(1) < 8)
             reshade::log::message(reshade::log::level::info, std::format("[SS2 Motion History] camera cut: moved {:.2f} units, axes cosine {:.3f} (limits scaled by {:.2f}, frame time over 1/60 s)", distance, cosine, std::clamp(frame_scale, 1.f, kCutMaxFrameScale)).c_str());
+         return true;
       }
    } // namespace Detail
 
@@ -557,8 +567,12 @@ namespace SS2MotionHistory
    {
       if (original_shader_hashes.Contains(kWorldVertexShader, reshade::api::shader_stage::vertex))
       {
+         // Retried at the next world draw until a valid camera is read (the first world draw can bind an unshadowed cb0, e.g. on a light switch frame)
          if (!state.camera_read.load(std::memory_order_relaxed) && !state.camera_read.exchange(true))
-            Detail::ReadCamera(native_device_context, state);
+         {
+            if (!Detail::ReadCamera(native_device_context, state))
+               state.camera_read = false;
+         }
          return;
       }
       if (!IsTrackingActive())
@@ -752,6 +766,26 @@ namespace SS2MotionHistory
             reshade::log::message(reshade::log::level::warning, std::format("[SS2 Motion History] {} model draws in a frame bound other t1-t3 buffers than their renderer's first draw: they get no motion vectors (logged once)", state.buffer_mismatch).c_str());
       }
       state.resized = state.buffer_mismatch = 0;
+      // World draws happened but none gave a valid camera: hold last frame's camera (unknown, not a cut)
+      if (!state.cut_known && state.camera_attempts > 0 && !state.current_camera.valid && state.previous_camera.valid)
+      {
+         state.current_camera = state.previous_camera;
+         for (int p = 0; p < kMaxPasses; p++)
+            if (!state.pass_current[p].valid)
+               state.pass_current[p] = state.pass_previous[p];
+         state.cut_known = true;
+         state.cut_frame = false;
+         static std::atomic<int> logged_hold = 0;
+         if (logged_hold.load(std::memory_order_relaxed) < 8 && logged_hold.fetch_add(1) < 8)
+            reshade::log::message(reshade::log::level::info, std::format("[SS2 Motion History] no valid camera read in a frame ({} world draws tried): holding the previous camera, no cut", state.camera_attempts).c_str());
+      }
+      else if (state.camera_attempts > 1 && state.cut_known)
+      {
+         static std::atomic<int> logged_retry = 0;
+         if (logged_retry.load(std::memory_order_relaxed) < 8 && logged_retry.fetch_add(1) < 8)
+            reshade::log::message(reshade::log::level::info, std::format("[SS2 Motion History] the camera read needed {} world draws to get a valid camera (retried)", state.camera_attempts).c_str());
+      }
+      state.camera_attempts = 0;
       const bool camera_valid = state.current_camera.valid && state.previous_camera.valid;
       g_camera_valid_last_frame = camera_valid ? 1 : 0;
       g_camera_moved_last_frame = camera_valid && std::memcmp(state.current_camera.rows, state.previous_camera.rows, sizeof(state.current_camera.rows)) != 0 ? 1 : 0;

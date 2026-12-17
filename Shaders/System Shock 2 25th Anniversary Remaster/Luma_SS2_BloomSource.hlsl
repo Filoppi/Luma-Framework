@@ -26,7 +26,13 @@ float3 LoadLinear(int2 pixel, int2 size)
 	pixel = clamp(pixel, 0, size - 1); // Clamp at the edges instead of reading black
 	const float unboostedScale = 1.0 - saturate(LoadBoostMask(boostMask, (pixel + 0.5) / size)); // By the pixel centre's UV, as the final composite does (the same texel at equal sizes)
 	const float3 color = DecodeForHDR(max(sourceTexture.Load(int3(pixel, 0)).rgb * unboostedScale, 0.0));
-	return all(isfinite(color)) ? color : 0.0;
+	if (!all(isfinite(color)))
+		return 0.0;
+	// Safety net: values beyond the tone mapper's white clip display as white anyway, and a transient spike from an upstream pass (e.g. a wrong
+	// exposure for a few frames) must not turn into a screen-wide bloom. Hue preserving: the max channel is scaled down to the ceiling.
+	const float ceiling = max(LumaSettings.GameSettings.PrismWhiteClip, 1.0);
+	const float maxChannel = max(color.r, max(color.g, color.b));
+	return maxChannel > ceiling ? color * (ceiling / maxChannel) : color;
 }
 
 float GetKarisWeight(float3 color)

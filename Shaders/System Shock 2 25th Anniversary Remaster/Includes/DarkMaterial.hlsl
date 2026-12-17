@@ -32,10 +32,10 @@ cbuffer DarkMaterial_Params : register(DARK_MATERIAL_PARAMS_REGISTER)
 // source (it takes the boosts out of the bloom's input) and by the development "Show Boosted Surfaces" view in the final composites.
 // Only written while something reads it: with the game's own bloom selected (and no debug view) the draws skip the store.
 // The mod binds it to one of the two slots per draw, by the draw's blend state (the other one is null, its writes are dropped).
-// Slots: u2/u3 for every shader ("boost_mask_uav_slot" in main.cpp): UAVs share the output slot space, and the object shaders also write the motion vectors to SV_Target1
+// Slots: u3/u4 for every shader ("boost_mask_uav_slot" in main.cpp): UAVs share the output slot space, and the object shaders also write the motion vectors to SV_Target1 and the character mask to SV_Target2
 #ifndef BOOST_MASK_OPAQUE_REGISTER
-#define BOOST_MASK_OPAQUE_REGISTER u2
-#define BOOST_MASK_BLENDED_REGISTER u3
+#define BOOST_MASK_OPAQUE_REGISTER u3
+#define BOOST_MASK_BLENDED_REGISTER u4
 #endif
 RWTexture2D<float> uLumaBoostMaskOpaque : register(BOOST_MASK_OPAQUE_REGISTER); // Opaque draws: replace what's behind
 RWTexture2D<float> uLumaBoostMaskBlended : register(BOOST_MASK_BLENDED_REGISTER); // Blended draws: only where they're boosted, by their alpha

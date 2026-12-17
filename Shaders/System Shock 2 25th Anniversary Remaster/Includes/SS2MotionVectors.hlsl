@@ -59,7 +59,8 @@ cbuffer SS2MotionVectors : register(b10)
 	row_major float4x4 SS2MV_PrevViewProj; // Last frame's (the current one when there is no camera history)
 	uint SS2MV_ObjectHistoryValid; // 1: t8-t11 hold valid previous data
 	uint SS2MV_Enabled;            // 1: the draw writes the motion vector target (b10 is only bound by the mod's draws), 0: skip the math
-	uint2 SS2MV_Padding;
+	uint SS2MV_Character;          // 1: the character mask (SV_Target2) gets 1 from this draw's pixels (creatures), 0: it gets 0
+	uint SS2MV_Padding;
 }
 
 // Previous minus current, in UV space, 0 if either position is behind the near plane

@@ -146,9 +146,9 @@ namespace
    constexpr UINT ao_apply_scene_slot = 2;
    constexpr UINT ao_prepare_normals_uav_slot = 4; // The prepare pass writes its normals to u4 (the outputs 0-3 are render targets)
    constexpr UINT ao_prepare_cbuffer_slot = 1;     // ASSAO_Params in the prepare pass (the apply has it at b0)
-   // Boost mask: written by the world and objects shaders (u2 for opaque draws, u3 for blended ones, after the objects' two render targets: the scene
-   // and the motion vectors, which a UAV can't share a slot with), read by the final composites (t3, after t0-t2) and the Luma Bloom source (CS t1)
-   constexpr UINT boost_mask_uav_slot = 2;
+   // Boost mask: written by the world and objects shaders (u3 for opaque draws, u4 for blended ones, after the objects' three render targets: the scene,
+   // the motion vectors and the character mask, which a UAV can't share a slot with), read by the final composites (t3, after t0-t2) and the Luma Bloom source (CS t1)
+   constexpr UINT boost_mask_uav_slot = 3;
    constexpr UINT boost_mask_composite_slot = 3;
    // HDR10 output: the float scene, read by the display composition (its HLSL hardcodes t64, see "Luma_SS2_DisplayComposition.hlsl").
    // A slot neither the game nor the core's composition (t0-t4) uses, so the binding from the frame's last swapchain draw lasts until "Present()".
@@ -183,9 +183,11 @@ namespace
    // DEVELOPMENT slider: XeGTAO's darkness dial (visibility ^ power), to calibrate against the game's ASSAO live
    float g_xegtao_final_value_power = 1.f;
    // "Asset Highlight Boost": the boosts above SDR white (light pools, reflections, lamps and screens); off is vanilla
-   bool g_highlight_boosts = true;
+   constexpr bool kDefaultHighlightBoosts = true;
+   bool g_highlight_boosts = kDefaultHighlightBoosts;
    // "Auto Boost": the tuned defaults instead of the sliders (both carried over to the display, see "UpdateAppliedHighlightBoosts()")
-   bool g_auto_highlight_boosts = true;
+   constexpr bool kDefaultAutoHighlightBoosts = true;
+   bool g_auto_highlight_boosts = kDefaultAutoHighlightBoosts;
    // "Enthusiast Tooltips": technical tooltips instead of the plain ones
    bool g_enthusiast_tooltips = false;
    // HDR output is always HDR10 (PQ BT.2020, 10 bit). The swapchain gets it when a display is in HDR at device creation ("OnInitDevice()"): with Windows
@@ -802,7 +804,8 @@ public:
       native_shaders_definitions.emplace("SS2 Motion Blur Velocity CS"_h, ShaderDefinition{"Luma_SS2_MotionBlur", reshade::api::pipeline_subobject_type::compute_shader, nullptr, nullptr, {{"MB_PASS", "0"}}});
       native_shaders_definitions.emplace("SS2 Motion Blur TileMax CS"_h, ShaderDefinition{"Luma_SS2_MotionBlur", reshade::api::pipeline_subobject_type::compute_shader, nullptr, nullptr, {{"MB_PASS", "1"}}});
       native_shaders_definitions.emplace("SS2 Motion Blur NeighborMax CS"_h, ShaderDefinition{"Luma_SS2_MotionBlur", reshade::api::pipeline_subobject_type::compute_shader, nullptr, nullptr, {{"MB_PASS", "2"}}});
-      native_shaders_definitions.emplace("SS2 Motion Blur Reconstruction CS"_h, ShaderDefinition{"Luma_SS2_MotionBlur", reshade::api::pipeline_subobject_type::compute_shader, nullptr, nullptr, {{"MB_PASS", "3"}}});
+      native_shaders_definitions.emplace("SS2 Motion Blur Reconstruction CS"_h, ShaderDefinition{"Luma_SS2_MotionBlur", reshade::api::pipeline_subobject_type::compute_shader, nullptr, nullptr, {{"MB_PASS", "3"}, {"MB_RECONSTRUCTION", "1"}}});
+      native_shaders_definitions.emplace("SS2 Motion Blur Reconstruction Kino CS"_h, ShaderDefinition{"Luma_SS2_MotionBlur", reshade::api::pipeline_subobject_type::compute_shader, nullptr, nullptr, {{"MB_PASS", "3"}, {"MB_RECONSTRUCTION", "0"}}});
 #if DEVELOPMENT
       native_shaders_definitions.emplace("SS2 MV Warp Test CS"_h, ShaderDefinition{"Luma_SS2_MVWarpTest", reshade::api::pipeline_subobject_type::compute_shader});
 #endif
@@ -845,7 +848,8 @@ public:
       Mcp::RegisterToggles({{"Motion Blur Debug", &SS2MotionBlur::g_debug}});
       Mcp::RegisterCounters({{"mb.runs", &SS2MotionBlur::g_runs_last_frame}, {"mb.fps_factor_x100", &SS2MotionBlur::g_fps_factor_x100}});
       Mcp::RegisterTextures({{"ss2.mb_velocity", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).motion_blur.velocity.get(); }}});
-      Mcp::RegisterToggles({{"SR Jitter Flip X", &SS2SR::g_flip_jitter_x}, {"SR Jitter Flip Y", &SS2SR::g_flip_jitter_y}, {"SR MV Flip X", &SS2SR::g_flip_mv_x}, {"SR MV Flip Y", &SS2SR::g_flip_mv_y}});
+      Mcp::RegisterTextures({{"ss2.mv_character_mask", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).motion_vectors.character_mask.get(); }}});
+      Mcp::RegisterToggles({{"SR Jitter Flip X", &SS2SR::g_flip_jitter_x}, {"SR Jitter Flip Y", &SS2SR::g_flip_jitter_y}, {"SR MV Flip X", &SS2SR::g_flip_mv_x}, {"SR MV Flip Y", &SS2SR::g_flip_mv_y}, {"SR Auto Exposure", &SS2SR::g_auto_exposure}});
       Mcp::RegisterCounters({{"sr.draws", &SS2SR::g_draws}, {"sr.resets", &SS2SR::g_resets}, {"sr.failures", &SS2SR::g_failures}});
       Mcp::RegisterCounters({{"depth.saved", &SS2SceneDepth::g_saved_last_frame}, {"depth.composited", &SS2SceneDepth::g_composited_last_frame}});
       Mcp::RegisterTextures({{"ss2.scene_depth", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).scene_depth.world_depth.get(); }}}); // The pass composites in place on the world depth
@@ -1341,6 +1345,17 @@ public:
             if (it != device_data.native_compute_shaders.end())
                blur_cs[i] = it->second.get();
          }
+         // The reconstruction is the chosen algorithm's shader, or the other one if it did not compile
+         {
+            const auto jimenez = device_data.native_compute_shaders.find("SS2 Motion Blur Reconstruction CS"_h);
+            const auto kino = device_data.native_compute_shaders.find("SS2 Motion Blur Reconstruction Kino CS"_h);
+            const bool has_jimenez = jimenez != device_data.native_compute_shaders.end();
+            const bool has_kino = kino != device_data.native_compute_shaders.end();
+            if (has_kino && (SS2MotionBlur::g_algorithm == 1 || !has_jimenez))
+               blur_cs[3] = kino->second.get();
+            else if (has_jimenez)
+               blur_cs[3] = jimenez->second.get();
+         }
          SS2MotionBlur::Run(native_device, native_device_context, game_device_data.motion_history, game_device_data.motion_vectors, game_device_data.scene_depth, game_device_data.motion_blur, scene_target.get(), SS2SR::GetPendingOutputSRV(game_device_data.super_resolution), blur_cs, game_device_data.frame);
       }
       if (passes_pending)
@@ -1599,12 +1614,17 @@ public:
       reshade::get_config_value(runtime, NAME, "MotionBlurQuality", SS2MotionBlur::g_quality);
       reshade::get_config_value(runtime, NAME, "MotionBlurFrameRateIndependent", SS2MotionBlur::g_frame_rate_independent);
       reshade::get_config_value(runtime, NAME, "MotionBlurObjectStrength", SS2MotionBlur::g_object_strength);
+      reshade::get_config_value(runtime, NAME, "MotionBlurEnemyStrength", SS2MotionBlur::g_enemy_strength);
       reshade::get_config_value(runtime, NAME, "MotionBlurCameraStrength", SS2MotionBlur::g_camera_strength);
       reshade::get_config_value(runtime, NAME, "MotionBlurMaxRadius", SS2MotionBlur::g_max_radius);
+      reshade::get_config_value(runtime, NAME, "MotionBlurAlgorithm", SS2MotionBlur::g_algorithm);
+      SS2MotionBlur::g_algorithm = std::clamp(SS2MotionBlur::g_algorithm, 0, 1);
       SS2MotionBlur::g_object_strength = std::clamp(SS2MotionBlur::g_object_strength, 0.f, 4.f);
+      SS2MotionBlur::g_enemy_strength = std::clamp(SS2MotionBlur::g_enemy_strength, 0.f, 4.f);
       SS2MotionBlur::g_camera_strength = std::clamp(SS2MotionBlur::g_camera_strength, 0.f, 2.f);
       SS2MotionBlur::g_max_radius = std::clamp(SS2MotionBlur::g_max_radius, 2.f, 10.f);
       SS2MotionBlur::g_mode = std::clamp(SS2MotionBlur::g_mode, 0, 2);
+      SS2MotionBlur::g_camera_blur = SS2MotionBlur::g_mode == 2 ? true : (SS2MotionBlur::g_mode == 1 ? false : SS2MotionBlur::kDefaultCameraBlur);
       SS2MotionBlur::g_shutter = std::clamp(SS2MotionBlur::g_shutter, 0.f, 360.f);
       SS2MotionBlur::g_quality = std::clamp(SS2MotionBlur::g_quality, 0, SS2MotionBlur::kQualityCount - 1);
 
@@ -1655,6 +1675,15 @@ public:
          reshade::set_config_value(runtime, NAME, name, value);
          device_data.cb_luma_global_settings_dirty = true;
       };
+      // Reset buttons for the non float settings (saved like the others)
+      auto reset_toggle = [&](bool& value, bool default_value, const char* name)
+      {
+         return DrawResetButton(value, default_value, name, runtime);
+      };
+      auto reset_int = [&](int& value, int default_value, const char* name)
+      {
+         return DrawResetButton(value, default_value, name, runtime);
+      };
 
       ImGui::TextDisabled("Hover over a setting to see what it does. Changes apply immediately.");
 
@@ -1669,20 +1698,31 @@ public:
          "This extends each one above paper white where it clipped, hue preserving and in linear light: the lightmap from the shape of its clipped discs,\n"
          "the reflections at the top of their range, and emissives by texel brightness and by how deep the texel sits in the texture's bright area.\n"
          "The boosted share of each pixel is tracked, so the bloom treats it separately. Off is vanilla.");
+      if (reset_toggle(g_highlight_boosts, kDefaultHighlightBoosts, "HighlightBoosts"))
+         device_data.cb_luma_global_settings_dirty = true;
       if (g_highlight_boosts)
       {
          if (ImGui::Checkbox("Auto Boost##AutoHighlightBoosts", &g_auto_highlight_boosts))
             bool_setting_changed(g_auto_highlight_boosts, "AutoHighlightBoosts");
-         tooltip("Uses tuned amounts for the boosts instead of the sliders below.\n"
+         tooltip("Uses tuned amounts for the boosts instead of the sliders in Options.\n"
                  "Turn it off to set each boost yourself.",
             "Uses the tuned defaults (lamp highlights 4x, reflections and light pools 0.5), scene referred: the Prism tone mapper maps them to your display.\n"
-            "Turn it off to use the sliders below.");
+            "Turn it off to use the sliders in Options.");
+         if (reset_toggle(g_auto_highlight_boosts, kDefaultAutoHighlightBoosts, "AutoHighlightBoosts"))
+            device_data.cb_luma_global_settings_dirty = true;
       }
-      if (g_highlight_boosts && !g_auto_highlight_boosts)
+      if (g_highlight_boosts && ImGui::TreeNodeEx("Options##Highlights"))
       {
+         // The sliders stay visible but greyed out while Auto Boost drives the amounts
+         ImGui::BeginDisabled(g_auto_highlight_boosts);
+         auto boost_tooltip = [&](const char* text, const char* enthusiast_text)
+         {
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+               ImGui::SetTooltip("%s%s", g_enthusiast_tooltips ? enthusiast_text : text, g_auto_highlight_boosts ? "\n\nTurn off Auto Boost to adjust." : "");
+         };
          if (ImGui::SliderFloat("Light Pools##HDRLighting", &user_settings.HDRLighting, 0.f, 1.f, user_settings.HDRLighting > 0.f ? "%.2f" : "Off"))
             float_setting_changed(user_settings.HDRLighting, "HDRLighting");
-         tooltip("The brightest patches of light that lamps cast on walls and floors were cut off flat in the original game's lighting.\n"
+         boost_tooltip("The brightest patches of light that lamps cast on walls and floors were cut off flat in the original game's lighting.\n"
                  "This rebuilds them as smooth highlights that rise towards their center. 0 turns it off.",
             "The lightmap atlas is 8-bit and was baked clipped: about 7% of the lit texels sit at 255, in flat discs at the centers of the light pools.\n"
             "A compute pass measures each texel's distance to the real falloff edge, and the lightmap is scaled by a dome that leaves the edge\n"
@@ -1691,7 +1731,7 @@ public:
          reset_button(user_settings.HDRLighting, default_user_settings.HDRLighting, "HDRLighting");
          if (ImGui::SliderFloat("Reflections##HDRReflections", &user_settings.HDRReflections, 0.f, 1.f, user_settings.HDRReflections > 0.f ? "%.2f" : "Off"))
             float_setting_changed(user_settings.HDRReflections, "HDRReflections");
-         tooltip("Shiny surfaces reflect a stored picture of their surroundings that can't go brighter than white.\n"
+         boost_tooltip("Shiny surfaces reflect a stored picture of their surroundings that can't go brighter than white.\n"
                  "This lets the brightest parts of those reflections, mostly reflected lamps, shine brighter, while the rest stays as it was. 0 turns it off.",
             "The cube maps are 8-bit (or BC7), so reflected lights stop at 1 times the surface lighting. Their top quarter (max channel above 0.75,\n"
             "gamma space) is expanded by a C1 quadratic that reaches 1 + 2x this value at white, hue preserving; the rest is unchanged.\n"
@@ -1699,23 +1739,37 @@ public:
          reset_button(user_settings.HDRReflections, default_user_settings.HDRReflections, "HDRReflections");
          if (ImGui::SliderFloat("Lamps & Screens Brightness##EmissiveBrightness", &user_settings.EmissiveBrightness, 1.f, 4.f, "%.2fx"))
             float_setting_changed(user_settings.EmissiveBrightness, "EmissiveBrightness");
-         tooltip("Overall brightness of lamps, screens and indicator lights, darker parts included. 1 matches the original game.",
+         boost_tooltip("Overall brightness of lamps, screens and indicator lights, darker parts included. 1 matches the original game.",
             "Linear scale of the emissive term only (texture x Illumination x Color of self-illuminated materials); the lit part of the surface is untouched.");
          reset_button(user_settings.EmissiveBrightness, default_user_settings.EmissiveBrightness, "EmissiveBrightness");
          if (ImGui::SliderFloat("Lamps & Screens Highlights##EmissiveHighlights", &user_settings.EmissiveHighlights, 1.f, 10.f, "%.1fx"))
             float_setting_changed(user_settings.EmissiveHighlights, "EmissiveHighlights");
-         tooltip("How bright the brightest parts of lamps and screens get (light panels, bulbs, screen text), while frames and darker areas stay as they are.\n"
+         boost_tooltip("How bright the brightest parts of lamps and screens get (light panels, bulbs, screen text), while frames and darker areas stay as they are.\n"
                  "The centers of bright areas rise the most, so lamps get a natural hot spot with a hint of their color instead of a flat white shape.\n"
                  "1 matches the original game.",
             "Emissive boost weighted by the 4th power of the texel's linear brightness and by how deep it sits inside the texture's bright area,\n"
             "read from a ~8x8 mip (plateau edges keep 35%), since the art draws lamp cores as flat white. The excess above paper white takes on\n"
             "half of the chroma of its surroundings in the texture. Added to the pixel as linear light.");
          reset_button(user_settings.EmissiveHighlights, default_user_settings.EmissiveHighlights, "EmissiveHighlights");
+         ImGui::EndDisabled();
+         ImGui::TreePop();
       }
       ImGui::EndDisabled();
 
       begin_section("Tone Mapping (Prism)", luma_tonemap && hdr, needs_hdr);
-      ImGui::TextDisabled("Prism by OopyDoopy (MIT)");
+      {
+         bool gamut_guard = settings.PrismGamutGuard > 0.5f;
+         if (ImGui::Checkbox("Gamut Guard##PrismGamutGuard", &gamut_guard))
+         {
+            settings.PrismGamutGuard = gamut_guard ? 1.f : 0.f;
+            float_setting_changed(settings.PrismGamutGuard, "PrismGamutGuard");
+         }
+         tooltip("Keeps strongly saturated colors from being pushed out of gamut by the grading. Off is faster (about a quarter of the HDR final pass) but can shift very saturated lights.",
+            "Prism gamut_expansion_guard.");
+         reset_button(settings.PrismGamutGuard, defaults.PrismGamutGuard, "PrismGamutGuard");
+      }
+      if (ImGui::TreeNodeEx("Options##Prism"))
+      {
       auto prism_slider = [&](const char* label, float& value, float default_value, float min, float max, const char* name, const char* text, const char* enthusiast_text)
       {
          if (ImGui::SliderFloat(label, &value, min, max, "%.2f"))
@@ -1744,20 +1798,9 @@ public:
       prism_slider("White Clip##PrismWhiteClip", settings.PrismWhiteClip, defaults.PrismWhiteClip, 10.f, 100.f, "PrismWhiteClip",
          "The scene brightness (in paper whites) that reaches the display peak. Lower values make highlights brighter, higher values keep more detail in very bright areas.", "Prism tone_map_white_clip, in paper whites.");
       {
-         bool gamut_guard = settings.PrismGamutGuard > 0.5f;
-         if (ImGui::Checkbox("Gamut Guard##PrismGamutGuard", &gamut_guard))
-         {
-            settings.PrismGamutGuard = gamut_guard ? 1.f : 0.f;
-            float_setting_changed(settings.PrismGamutGuard, "PrismGamutGuard");
-         }
-         tooltip("Keeps strongly saturated colors from being pushed out of gamut by the grading. Off is faster (about a quarter of the HDR final pass) but can shift very saturated lights.",
-            "Prism gamut_expansion_guard.");
-         reset_button(settings.PrismGamutGuard, defaults.PrismGamutGuard, "PrismGamutGuard");
-      }
-      {
          static const char* const primaries_names[] ={"SS2 (authored)", "Prism Default", "High Integration (wide colors)", "Low Integration"};
          int primaries = std::clamp(int(settings.PrismPrimaries + 0.5f), 0, 3);
-         if (ImGui::Combo("Primaries##PrismPrimaries", &primaries, primaries_names, IM_ARRAYSIZE(primaries_names)))
+         if (ImGui::SliderInt("Primaries##PrismPrimaries", &primaries, 0, 3, primaries_names[primaries], ImGuiSliderFlags_NoInput))
          {
             settings.PrismPrimaries = float(primaries);
             float_setting_changed(settings.PrismPrimaries, "PrismPrimaries");
@@ -1765,6 +1808,8 @@ public:
          tooltip("How far colors are allowed to spread into your display's wide color gamut.",
             "Prism primaries mode: SS2 (authored) is the Prism Primary Tool preset for this game, Prism Default is the stock Prism set, High Integration spreads colors into the wide gamut, Low Integration does so less.");
          reset_button(settings.PrismPrimaries, defaults.PrismPrimaries, "PrismPrimaries");
+      }
+      ImGui::TreePop();
       }
       ImGui::EndDisabled();
 
@@ -1794,7 +1839,7 @@ public:
          "Replaces the game's bloom with a Gaussian mip pyramid computed in linear HDR, its input rolled off to the display peak.\n"
          "Its source leaves out the mod's highlight boosts, so lights glow as much as in the original game rather than more.");
       reset_button(settings.LumaBloom, defaults.LumaBloom, "LumaBloom");
-      if (luma_bloom)
+      if (luma_bloom && ImGui::TreeNodeEx("Options##Bloom"))
       {
          if (ImGui::SliderFloat("Intensity##LumaBloomIntensity", &settings.LumaBloomIntensity, 0.f, 2.f, "%.2f"))
             float_setting_changed(settings.LumaBloomIntensity, "LumaBloomIntensity");
@@ -1806,46 +1851,97 @@ public:
          tooltip("How bright something has to be before it glows. Lower values make more of the scene glow.",
             "Soft threshold on linear brightness, where 1 is paper white. The default (0.45) is the game's bloom threshold (0.7 in gamma space).");
          reset_button(settings.LumaBloomThreshold, defaults.LumaBloomThreshold, "LumaBloomThreshold");
+         ImGui::TreePop();
       }
       ImGui::EndDisabled();
 
       begin_section("Motion Blur", true, "");
       {
-         static const char* const motion_blur_names[] = {"Off", "Objects Only", "Objects + Camera"};
-         if (ImGui::Combo("Motion Blur##MotionBlur", &SS2MotionBlur::g_mode, motion_blur_names, IM_ARRAYSIZE(motion_blur_names)))
-            reshade::set_config_value(runtime, NAME, "MotionBlur", SS2MotionBlur::g_mode);
-         tooltip("Blurs things that move: enemies, doors, projectiles and particles. Objects + Camera also blurs the whole view when you turn or move.\n"
+         namespace MB = SS2MotionBlur;
+         const auto save_mode = [&]() { reshade::set_config_value(runtime, NAME, "MotionBlur", MB::g_mode); };
+         bool motion_blur = MB::g_mode != 0;
+         if (ImGui::Checkbox("Motion Blur##MotionBlur", &motion_blur))
+         {
+            MB::g_mode = motion_blur ? (MB::g_camera_blur ? 2 : 1) : 0;
+            save_mode();
+         }
+         tooltip("Blurs things that move: enemies, doors, projectiles and particles.\n"
                  "Off draws every frame sharp.",
             "Kino/Motion (MIT, Keijiro Takahashi), a port of McGuire's reconstruction filter for plausible motion blur, driven by the game's per pixel motion vectors.\n"
-            "Objects Only removes the camera's own motion (reprojected from the depth) from the vectors; the first person weapon keeps its own.");
-         ImGui::BeginDisabled(SS2MotionBlur::g_mode == 0);
-         if (ImGui::SliderFloat("Shutter Angle##MotionBlurShutter", &SS2MotionBlur::g_shutter, 0.f, 360.f, "%.0f deg"))
-            reshade::set_config_value(runtime, NAME, "MotionBlurShutter", SS2MotionBlur::g_shutter);
-         tooltip("How long the virtual camera shutter stays open: longer streaks at higher values. 180 is the look of film.",
-            "Kino's shutter angle: the blur length is the motion over the frame time times angle / 360, capped at 5% of the screen height.");
-         if (ImGui::SliderFloat("Object Strength##MotionBlurObjectStrength", &SS2MotionBlur::g_object_strength, 0.f, 4.f, "%.2fx"))
-            reshade::set_config_value(runtime, NAME, "MotionBlurObjectStrength", SS2MotionBlur::g_object_strength);
-         tooltip("How strongly characters, enemies and other moving things are blurred.",
-            "Multiplier of the objects' own motion (the motion vector minus the camera's reprojected motion).");
-         if (SS2MotionBlur::g_mode == 2)
+            "With Camera Blur off, the camera's own motion (reprojected from the depth) is removed from the vectors; the first person weapon keeps its own.");
+         if (reset_int(MB::g_mode, MB::kDefaultMode, "MotionBlur"))
+            MB::g_camera_blur = MB::g_mode == 2;
+         ImGui::BeginDisabled(MB::g_mode == 0);
+         bool camera_blur = MB::g_camera_blur;
+         if (ImGui::Checkbox("Camera Blur##MotionBlurCamera", &camera_blur))
          {
-            if (ImGui::SliderFloat("Camera Strength##MotionBlurCameraStrength", &SS2MotionBlur::g_camera_strength, 0.f, 2.f, "%.2fx"))
-               reshade::set_config_value(runtime, NAME, "MotionBlurCameraStrength", SS2MotionBlur::g_camera_strength);
-            tooltip("How strongly the whole view is blurred when you turn or move.", "Multiplier of the camera's own motion (reprojected from the depth).");
+            MB::g_camera_blur = camera_blur;
+            if (MB::g_mode != 0)
+            {
+               MB::g_mode = camera_blur ? 2 : 1;
+               save_mode();
+            }
          }
-         if (ImGui::SliderFloat("Max Blur Length##MotionBlurMaxRadius", &SS2MotionBlur::g_max_radius, 2.f, 10.f, "%.1f%%"))
-            reshade::set_config_value(runtime, NAME, "MotionBlurMaxRadius", SS2MotionBlur::g_max_radius);
-         tooltip("The longest blur streak, as a share of the screen height.", "Kino's maximum blur radius (5% there); also sizes the TileMax tiles.");
-         if (ImGui::Checkbox("Frame Rate Independent##MotionBlurFrameRateIndependent", &SS2MotionBlur::g_frame_rate_independent))
-            reshade::set_config_value(runtime, NAME, "MotionBlurFrameRateIndependent", SS2MotionBlur::g_frame_rate_independent);
-         tooltip("Keeps the blur the same at any frame rate, as if the game ran at 60 fps. Off blurs only by the motion of a single frame, which is tiny at high frame rates.",
-            "Scales the velocity by 1/60 s over the smoothed real frame time (clamped to 0.25x-8x).");
-         static const char* const quality_names[] = {"Low", "Medium", "High", "Ultra"};
-         if (ImGui::Combo("Quality##MotionBlurQuality", &SS2MotionBlur::g_quality, quality_names, IM_ARRAYSIZE(quality_names)))
-            reshade::set_config_value(runtime, NAME, "MotionBlurQuality", SS2MotionBlur::g_quality);
-         tooltip("How many samples smooth the blur: higher is smoother and costs more.",
-            "Kino's sample count: 8 / 16 / 32 / 64 (its loop runs half of that along each direction).");
+         tooltip("Also blurs the whole view when you turn or move.", "Mode 2 of \"MotionBlur\": the vectors as they are, with the camera's own motion kept.");
+         if (DrawResetButton<bool, false>(MB::g_camera_blur, MB::kDefaultCameraBlur, "MotionBlurCamera", runtime) && MB::g_mode != 0)
+         {
+            MB::g_mode = MB::g_camera_blur ? 2 : 1;
+            save_mode();
+         }
          ImGui::EndDisabled();
+         if (ImGui::TreeNodeEx("Options##MotionBlur"))
+         {
+            ImGui::BeginDisabled(MB::g_mode == 0);
+            bool jimenez = MB::g_algorithm == 0;
+            if (ImGui::Checkbox("Jimenez Filter##MotionBlurAlgorithm", &jimenez))
+            {
+               MB::g_algorithm = jimenez ? 0 : 1;
+               reshade::set_config_value(runtime, NAME, "MotionBlurAlgorithm", MB::g_algorithm);
+            }
+            tooltip("On: Call of Duty: Advanced Warfare's reconstruction, cleaner edges on moving objects. Off: Kino/Motion (McGuire).",
+               "Only the final reconstruction pass differs; the velocity setup and the tile passes are shared.");
+            reset_int(MB::g_algorithm, MB::kDefaultAlgorithm, "MotionBlurAlgorithm");
+            if (ImGui::Checkbox("Frame Rate Independent##MotionBlurFrameRateIndependent", &MB::g_frame_rate_independent))
+               reshade::set_config_value(runtime, NAME, "MotionBlurFrameRateIndependent", MB::g_frame_rate_independent);
+            tooltip("Keeps the blur the same at any frame rate, as if the game ran at 60 fps. Off blurs only by the motion of a single frame, which is tiny at high frame rates.",
+               "Scales the velocity by 1/60 s over the smoothed real frame time (clamped to 0.25x-8x).");
+            reset_toggle(MB::g_frame_rate_independent, MB::kDefaultFrameRateIndependent, "MotionBlurFrameRateIndependent");
+            if (ImGui::SliderFloat("Shutter Angle##MotionBlurShutter", &MB::g_shutter, 0.f, 360.f, "%.0f deg"))
+               reshade::set_config_value(runtime, NAME, "MotionBlurShutter", MB::g_shutter);
+            tooltip("How long the virtual camera shutter stays open: longer streaks at higher values. 180 is the look of film.",
+               "Kino's shutter angle: the blur length is the motion over the frame time times angle / 360, capped at 5% of the screen height.");
+            reset_button(MB::g_shutter, MB::kDefaultShutter, "MotionBlurShutter");
+            if (ImGui::SliderFloat("Object Strength##MotionBlurObjectStrength", &MB::g_object_strength, 0.f, 4.f, "%.2fx"))
+               reshade::set_config_value(runtime, NAME, "MotionBlurObjectStrength", MB::g_object_strength);
+            tooltip("How strongly characters, enemies and other moving things are blurred.",
+               "Multiplier of the objects' own motion (the motion vector minus the camera's reprojected motion).");
+            reset_button(MB::g_object_strength, MB::kDefaultObjectStrength, "MotionBlurObjectStrength");
+            if (ImGui::SliderFloat("Enemy Strength##MotionBlurEnemyStrength", &MB::g_enemy_strength, 0.f, 4.f, "%.2fx"))
+               reshade::set_config_value(runtime, NAME, "MotionBlurEnemyStrength", MB::g_enemy_strength);
+            tooltip("Motion blur of creatures (skinned characters). Turrets, cameras and other rigid objects follow Object Strength.",
+               "Multiplier of the objects' own motion on the pixels the character mask marks (renderer MM draws of the world pass).");
+            reset_button(MB::g_enemy_strength, MB::kDefaultEnemyStrength, "MotionBlurEnemyStrength");
+            if (MB::g_mode == 2)
+            {
+               if (ImGui::SliderFloat("Camera Strength##MotionBlurCameraStrength", &MB::g_camera_strength, 0.f, 2.f, "%.2fx"))
+                  reshade::set_config_value(runtime, NAME, "MotionBlurCameraStrength", MB::g_camera_strength);
+               tooltip("How strongly the whole view is blurred when you turn or move.", "Multiplier of the camera's own motion (reprojected from the depth).");
+               reset_button(MB::g_camera_strength, MB::kDefaultCameraStrength, "MotionBlurCameraStrength");
+            }
+            if (ImGui::SliderFloat("Max Blur Length##MotionBlurMaxRadius", &MB::g_max_radius, 2.f, 10.f, "%.1f%%"))
+               reshade::set_config_value(runtime, NAME, "MotionBlurMaxRadius", MB::g_max_radius);
+            tooltip("The longest blur streak, as a share of the screen height.", "Kino's maximum blur radius (5% there); also sizes the TileMax tiles.");
+            reset_button(MB::g_max_radius, MB::kDefaultMaxRadius, "MotionBlurMaxRadius");
+            static const char* const quality_names[] = {"Low", "Medium", "High", "Ultra"};
+            MB::g_quality = std::clamp(MB::g_quality, 0, MB::kQualityCount - 1);
+            if (ImGui::SliderInt("Quality##MotionBlurQuality", &MB::g_quality, 0, MB::kQualityCount - 1, quality_names[MB::g_quality], ImGuiSliderFlags_NoInput))
+               reshade::set_config_value(runtime, NAME, "MotionBlurQuality", MB::g_quality);
+            tooltip("How many samples smooth the blur: higher is smoother and costs more.",
+               "Kino's sample count: 8 / 16 / 32 / 64 (its loop runs half of that along each direction).");
+            reset_int(MB::g_quality, MB::kDefaultQuality, "MotionBlurQuality");
+            ImGui::EndDisabled();
+            ImGui::TreePop();
+         }
       }
       ImGui::EndDisabled();
 
@@ -1903,7 +1999,19 @@ public:
       tooltip("Shows technical descriptions of how each option works instead of these short ones.",
          "Technical descriptions of how each option works. Off shows short, plain ones.");
 
+   }
+
 #if DEVELOPMENT
+   void DrawImGuiDevSettings(DeviceData& device_data) override
+   {
+      reshade::api::effect_runtime* runtime = nullptr;
+      auto& settings = cb_luma_global_settings.GameSettings;
+      auto float_setting_changed = [&](float& value, const char* name)
+      {
+         reshade::set_config_value(runtime, NAME, name, value);
+         device_data.cb_luma_global_settings_dirty = true;
+      };
+
       ImGui::NewLine();
       ImGui::Text("Development A/B (not saved, applies immediately)");
       struct DevBypass
@@ -1957,12 +2065,13 @@ public:
          if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
             ImGui::SetTooltip("%s", dev_bypass.tooltip);
       }
+   }
 #endif
 
-      // Credits and links, at the bottom of the menu
-      ImGui::NewLine();
-      ImGui::Separator();
-      ImGui::TextUnformatted("Luma For System Shock 2: 25th Anniversary Remaster Made By Ostad");
+   void PrintImGuiAbout() override
+   {
+      ImGui::TextWrapped("Luma for System Shock 2: 25th Anniversary Remaster, made by Ostad. Free and open source; consider supporting.");
+
       ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(255, 94, 91, 255)); // Ko-fi red
       ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(255, 116, 113, 255));
       ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(255, 138, 135, 255));
@@ -1982,14 +2091,16 @@ public:
          ShellExecuteA(nullptr, "open", discord_link.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
       }
       ImGui::PopStyleColor(4);
-   }
 
-   void PrintImGuiAbout() override
-   {
-      ImGui::Text("System Shock 2: 25th Anniversary Remaster Luma mod");
-      ImGui::Text("Video Auto HDR: PumboAutoHDR (github.com/Filoppi/PumboAutoHDR).");
-      ImGui::Text("Luma Bloom: Luma framework pyramid bloom.");
-      ImGui::Text("XeGTAO ambient occlusion by Intel (MIT, github.com/GameTechDev/XeGTAO).");
+      ImGui::NewLine();
+      ImGui::TextUnformatted("Credits:");
+      ImGui::TextWrapped("Luma framework: Pumbo (Filoppi)");
+      ImGui::TextWrapped("ReShade: crosire");
+      ImGui::TextWrapped("Prism tone mapper: OopyDoopy (MIT)");
+      ImGui::TextWrapped("XeGTAO: Intel (MIT)");
+      ImGui::TextWrapped("PumboAutoHDR: Filoppi");
+      ImGui::TextWrapped("Motion blur: Jorge Jimenez (Call of Duty: Advanced Warfare, SIGGRAPH 2014), Kino/Motion by Keijiro Takahashi (MIT), McGuire et al. 2012, Wicked Engine reference (MIT)");
+      ImGui::TextWrapped("NVIDIA DLSS and AMD FSR 3");
    }
 };
 

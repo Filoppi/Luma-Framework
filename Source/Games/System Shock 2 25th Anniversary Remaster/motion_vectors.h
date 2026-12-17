@@ -136,7 +136,8 @@ namespace SS2MotionVectors
       float prev_view_proj[4][4]; // Last frame's (= current without camera history)
       uint32_t object_history_valid;
       uint32_t enabled; // 1: the draw writes the motion vector target (the shaders skip the math when the buffer isn't bound or this is 0)
-      uint32_t pad[2];
+      uint32_t character; // 1: the pixel shader writes 1 to the character mask (RT2), else 0 (creatures: renderer MM in pass 0)
+      uint32_t pad;
    };
    static_assert(sizeof(Constants) == 144, "b10 layout is fixed by the shaders");
    static_assert(offsetof(Constants, prev_view_proj) == 64 && offsetof(Constants, object_history_valid) == 128 && offsetof(Constants, enabled) == 132, "b10 layout is fixed by the shaders");
@@ -170,6 +171,10 @@ namespace SS2MotionVectors
       ComPtr<ID3D11RenderTargetView> rtv;
       ComPtr<ID3D11ShaderResourceView> srv;
       ComPtr<ID3D11UnorderedAccessView> uav; // Null without typed load support (the fill needs it)
+      // Creature pixels (1 where a skinned character was drawn, last), R8, the vector target's size and lifetime; read by the blur for its own strength
+      ComPtr<ID3D11Texture2D> character_mask;
+      ComPtr<ID3D11RenderTargetView> character_mask_rtv;
+      ComPtr<ID3D11ShaderResourceView> character_mask_srv;
       UINT width = 0, height = 0;
       std::atomic<bool> cleared = false; // The first world draw of this frame was seen (the sentinel clear happened if it was active)
       std::atomic<bool> sentinel_cleared = false; // The target holds this frame's sentinel (drawn on and filled only then)
@@ -184,6 +189,9 @@ namespace SS2MotionVectors
       {
          const std::lock_guard lock(mutex);
          uav.reset();
+         character_mask_srv.reset();
+         character_mask_rtv.reset();
+         character_mask.reset();
          srv.reset();
          rtv.reset();
          texture.reset();
@@ -241,7 +249,12 @@ namespace SS2MotionVectors
          ComPtr<ID3D11RenderTargetView> rtv;
          ComPtr<ID3D11ShaderResourceView> srv;
          ComPtr<ID3D11UnorderedAccessView> uav;
+         ComPtr<ID3D11Texture2D> mask_texture;
+         ComPtr<ID3D11RenderTargetView> mask_rtv;
+         ComPtr<ID3D11ShaderResourceView> mask_srv;
          const bool created = SUCCEEDED(native_device->CreateTexture2D(&desc, nullptr, texture.put())) && SUCCEEDED(native_device->CreateRenderTargetView(texture.get(), nullptr, rtv.put())) && SUCCEEDED(native_device->CreateShaderResourceView(texture.get(), nullptr, srv.put()));
+         const CD3D11_TEXTURE2D_DESC mask_desc(DXGI_FORMAT_R8_UNORM, width, height, 1, 1, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
+         const bool mask_created = created && SUCCEEDED(native_device->CreateTexture2D(&mask_desc, nullptr, mask_texture.put())) && SUCCEEDED(native_device->CreateRenderTargetView(mask_texture.get(), nullptr, mask_rtv.put())) && SUCCEEDED(native_device->CreateShaderResourceView(mask_texture.get(), nullptr, mask_srv.put()));
          if (created && typed_uav_load)
             native_device->CreateUnorderedAccessView(texture.get(), nullptr, uav.put()); // Null on failure: only the fill is refused
          const std::lock_guard lock(state.mutex);
@@ -249,6 +262,10 @@ namespace SS2MotionVectors
          state.rtv = created ? std::move(rtv) : nullptr;
          state.srv = created ? std::move(srv) : nullptr;
          state.uav = created ? std::move(uav) : nullptr;
+         // Without the mask the draws keep RT2 unbound and the blur no creature strength: the vectors still work
+         state.character_mask = mask_created ? std::move(mask_texture) : nullptr;
+         state.character_mask_rtv = mask_created ? std::move(mask_rtv) : nullptr;
+         state.character_mask_srv = mask_created ? std::move(mask_srv) : nullptr;
          state.width = created ? width : 0;
          state.height = created ? height : 0;
          state.cleared = false; // A new target holds nothing
@@ -302,6 +319,10 @@ namespace SS2MotionVectors
          mv.DestBlend = mv.DestBlendAlpha = D3D11_BLEND_ZERO;
          mv.BlendOp = mv.BlendOpAlpha = D3D11_BLEND_OP_ADD;
          mv.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_RED | D3D11_COLOR_WRITE_ENABLE_GREEN;
+         // RT2 (the character mask): written (red) without blending, so the flag lands as is
+         D3D11_RENDER_TARGET_BLEND_DESC& character = desc.RenderTarget[2];
+         character = mv;
+         character.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_RED;
          ComPtr<ID3D11BlendState> clone;
          if (FAILED(native_device->CreateBlendState(&desc, clone.put())))
             return nullptr;
@@ -351,10 +372,11 @@ namespace SS2MotionVectors
       const bool active = IsActive();
       if (active && !Detail::EnsureTarget(native_device, state, scene_desc.Width, scene_desc.Height))
          return;
-      ComPtr<ID3D11RenderTargetView> mv_rtv;
+      ComPtr<ID3D11RenderTargetView> mv_rtv, mask_rtv;
       {
          const std::lock_guard lock(state.mutex);
          mv_rtv = state.rtv;
+         mask_rtv = state.character_mask_rtv;
          state.scene_dsv = active ? scene_dsv : nullptr; // Not kept while nothing consumes the vectors (the cache of the trigger draws tests it)
          state.scene_resource = scene_resource;
          state.cleared = true;
@@ -367,6 +389,11 @@ namespace SS2MotionVectors
          return; // The target (if any) holds an older frame: nothing may read it
       const float sentinel[4] = {kSentinel, kSentinel, 0.f, 0.f};
       native_device_context->ClearRenderTargetView(mv_rtv.get(), sentinel);
+      if (mask_rtv)
+      {
+         const float no_character[4] = {};
+         native_device_context->ClearRenderTargetView(mask_rtv.get(), no_character);
+      }
       state.sentinel_cleared = true;
    }
 
@@ -417,6 +444,7 @@ namespace SS2MotionVectors
          }
          constants.object_history_valid = object_history_valid ? 1 : 0;
          constants.enabled = 1;
+         constants.character = (r == 1 && pass == 0) ? 1 : 0; // Creatures (renderer MM) of the world pass only: rigid objects and the view model (pass 1+) reset the mask
          native_device_context->UpdateSubresource(constants_buffer, 0, nullptr, &constants, 0, 0);
       }
       return constants_buffer;
@@ -460,11 +488,12 @@ namespace SS2MotionVectors
             rtvs[i]->Release();
       }
 
-      ComPtr<ID3D11RenderTargetView> mv_rtv;
+      ComPtr<ID3D11RenderTargetView> mv_rtv, mask_rtv;
       UINT mv_width, mv_height;
       {
          const std::lock_guard lock(state.mutex);
          mv_rtv = state.rtv;
+         mask_rtv = state.character_mask_rtv;
          mv_width = state.width;
          mv_height = state.height;
       }
@@ -579,9 +608,9 @@ namespace SS2MotionVectors
       native_device_context->VSGetConstantBuffers(kConstantsSlot, 1, &saved_vs_constants);
       native_device_context->PSGetConstantBuffers(kConstantsSlot, 1, &saved_ps_constants);
 
-      // RT0 unchanged, RT1 the motion vectors. The UAVs stay (the boost mask lives at u2/u3, after both targets).
-      ID3D11RenderTargetView* const draw_rtvs[2] = {original_rtv.get(), mv_rtv.get()};
-      native_device_context->OMSetRenderTargetsAndUnorderedAccessViews(2, draw_rtvs, dsv.get(), 0, D3D11_KEEP_UNORDERED_ACCESS_VIEWS, nullptr, nullptr);
+      // RT0 unchanged, RT1 the motion vectors, RT2 the character mask (if it exists). The UAVs stay (the boost mask lives at u3/u4, after the targets).
+      ID3D11RenderTargetView* const draw_rtvs[3] = {original_rtv.get(), mv_rtv.get(), mask_rtv.get()};
+      native_device_context->OMSetRenderTargetsAndUnorderedAccessViews(mask_rtv ? 3 : 2, draw_rtvs, dsv.get(), 0, D3D11_KEEP_UNORDERED_ACCESS_VIEWS, nullptr, nullptr);
       native_device_context->OMSetBlendState(blend_clone.get(), blend_factor, sample_mask);
       ID3D11ShaderResourceView* const raw_previous_srvs[kPreviousSlots] = {previous_srvs[0].get(), previous_srvs[1].get(), previous_srvs[2].get(), previous_srvs[3].get()};
       native_device_context->VSSetShaderResources(kFirstPreviousSlot, kPreviousSlots, raw_previous_srvs);
