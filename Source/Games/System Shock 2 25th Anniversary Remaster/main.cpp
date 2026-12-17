@@ -1390,6 +1390,25 @@ public:
       SS2MotionFill::OnPresent();
       SS2SceneDepth::OnPresent();
 
+      // Release visible summary of the motion vector system (all builds), once every 600 frames, last finished frame's values
+      {
+         static uint32_t summary_frame = 0;
+         if (++summary_frame % 600 == 0)
+         {
+            const std::string summary = std::format(
+               "[SS2 MV] identity hook {}, objects matched {} no history {}, model MV draws {} (blended {}, no object history {}) refused {} (target {}, depth {}, not custom {}), fill runs {} (at clear {}, at prefilter {}), camera valid {}, sprite hooks {}/7, sprite draws {}/{} eligible (no history {}), scene depth composites {}",
+               SS2ObjectIdentity::g_hook_installed, SS2ObjectIdentity::g_matched_last_frame, SS2ObjectIdentity::g_no_history_last_frame,
+               SS2MotionVectors::g_drawn_last_frame, SS2MotionVectors::g_drawn_blended_last_frame, SS2MotionVectors::g_no_object_history_last_frame,
+               SS2MotionVectors::g_refused_target_last_frame + SS2MotionVectors::g_refused_depth_last_frame + SS2MotionVectors::g_refused_not_custom_last_frame,
+               SS2MotionVectors::g_refused_target_last_frame, SS2MotionVectors::g_refused_depth_last_frame, SS2MotionVectors::g_refused_not_custom_last_frame,
+               SS2MotionFill::g_runs_last_frame, SS2MotionFill::g_at_clear_last_frame, SS2MotionFill::g_at_prefilter_last_frame,
+               SS2MotionHistory::g_camera_valid_last_frame, SS2SpriteHistory::g_hooks_installed,
+               SS2SpriteMotionVectors::g_drawn_last_frame, SS2SpriteMotionVectors::g_eligible_last_frame, SS2SpriteMotionVectors::g_no_history_last_frame,
+               SS2SceneDepth::g_composited_last_frame);
+            reshade::log::message(reshade::log::level::info, summary.c_str());
+         }
+      }
+
       device_data.has_drawn_main_post_processing = false;
       game_device_data.has_drawn_luma_bloom = false;
       game_device_data.skipping_game_bloom = false;
