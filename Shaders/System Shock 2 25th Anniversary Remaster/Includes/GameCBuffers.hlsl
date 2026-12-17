@@ -33,6 +33,7 @@ namespace CB
 		float SDRTonemap; // 0/1 (SDR only): a soft per channel rolloff to SDR white instead of the original's hard clip (see "FinalSceneToHDR()")
 		float Dithering; // 0/1 (SDR only): 8 bit output dithering (HDR10 output is always dithered, see "Luma_SS2_DisplayComposition")
 		float ShoulderStrength; // 0.5-3: strength of the C-infinity max channel rolloff toward the display peak (HDR), default 1
+		float SuperResolutionActive; // 1 = DLSS/FSR anti aliased the scene this frame: the SMAA blend passes the scene through (set per frame by main.cpp)
 	};
 
 	// Define the game specific cbuffer (instance/pass) data here

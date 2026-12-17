@@ -32,6 +32,7 @@
 #include "motion_fill.h"
 #include "mv_warp_test.h"
 #include "scene_depth.h"
+#include "super_resolution.h"
 
 struct SS2GameDeviceData final : public GameDeviceData
 {
@@ -45,6 +46,8 @@ struct SS2GameDeviceData final : public GameDeviceData
    SS2MotionFill::State motion_fill;
    // The full scene depth for the upscaler: the world depth saved before the mid frame clear, composited with the view model's (see "scene_depth.h")
    SS2SceneDepth::State scene_depth;
+   // The upscaler's output texture and history bookkeeping (see "super_resolution.h")
+   SS2SR::State super_resolution;
 #if DEVELOPMENT
    // The motion vector acceptance test (see "mv_warp_test.h")
    SS2MVWarpTest::State mv_warp_test;
@@ -838,6 +841,7 @@ public:
 
       default_user_settings.AmbientOcclusion = user_settings.AmbientOcclusion = 1.f;                                                // XeGTAO (0 = the game's ASSAO)
       default_luma_global_game_settings.AmbientOcclusionActive = cb_luma_global_settings.GameSettings.AmbientOcclusionActive = 0.f; // Set per frame
+      default_luma_global_game_settings.SuperResolutionActive = cb_luma_global_settings.GameSettings.SuperResolutionActive = 0.f;   // Set per frame
 
       native_shaders_definitions.emplace("SS2 Bloom Source CS"_h, ShaderDefinition{"Luma_SS2_BloomSource", reshade::api::pipeline_subobject_type::compute_shader});
       // The sprites' motion vector draw: the game's DarkWS VS/PS plus the previous position input and SV_Target1 (see "sprite_motion_vectors.h")
@@ -885,6 +889,8 @@ public:
       };
 #if DEVELOPMENT
       Mcp::RegisterToggles({{"Scene Depth Composite", &SS2SceneDepth::g_toggle}});
+      Mcp::RegisterToggles({{"SR Jitter Flip X", &SS2SR::g_flip_jitter_x}, {"SR Jitter Flip Y", &SS2SR::g_flip_jitter_y}, {"SR MV Flip X", &SS2SR::g_flip_mv_x}, {"SR MV Flip Y", &SS2SR::g_flip_mv_y}});
+      Mcp::RegisterCounters({{"sr.draws", &SS2SR::g_draws}, {"sr.resets", &SS2SR::g_resets}, {"sr.failures", &SS2SR::g_failures}});
       Mcp::RegisterCounters({{"depth.saved", &SS2SceneDepth::g_saved_last_frame}, {"depth.composited", &SS2SceneDepth::g_composited_last_frame}});
       Mcp::RegisterTextures({{"ss2.world_depth", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).scene_depth.world_depth.get(); }}, {"ss2.scene_depth", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).scene_depth.scene_depth.get(); }}});
       Mcp::RegisterToggles({{"MV Draws", &SS2MotionVectors::g_enable}, {"MV Fill", &SS2MotionFill::g_enable}});
@@ -942,6 +948,7 @@ public:
          GetGameDeviceData(device_data).sprite_motion_vectors.Release();
          GetGameDeviceData(device_data).motion_fill.Release();
          GetGameDeviceData(device_data).scene_depth.Release();
+         GetGameDeviceData(device_data).super_resolution.Release();
       }
       Game::OnDestroyDeviceData(device_data);
    }
@@ -1282,6 +1289,34 @@ public:
          if (depth_cs != device_data.native_compute_shaders.end() && depth_dsv)
             SS2SceneDepth::Composite(native_device, native_device_context, game_device_data.motion_history, game_device_data.scene_depth, depth_cs->second.get(), depth_dsv.get(), device_data.uav_max_count);
       }
+      // Super resolution, once per frame right before the prefilter (after the depth composite and the motion vector fill above). The scene it leaves is anti aliased.
+      if (!SS2SR::g_ran_this_frame.load() && game_device_data.scene_render_target && original_shader_hashes.Contains(bloom_prefilter_hashes[0], reshade::api::shader_stage::pixel))
+      {
+         ComPtr<ID3D11ShaderResourceView> mv_srv;
+         ComPtr<ID3D11Texture2D> mv_texture;
+         {
+            const std::lock_guard lock(game_device_data.motion_vectors.mutex);
+            mv_texture = game_device_data.motion_vectors.texture;
+         }
+         const SS2MotionHistory::Camera camera = SS2MotionHistory::GetCurrentCamera(game_device_data.motion_history);
+         const SS2MotionHistory::Camera previous_camera = SS2MotionHistory::GetPreviousCamera(game_device_data.motion_history);
+         SS2SR::Run(native_device, native_device_context, device_data, game_device_data.super_resolution, game_device_data.scene_render_target, SS2SceneDepth::GetSceneDepthSRV(game_device_data.scene_depth), mv_texture.get(), camera, previous_camera, game_device_data.frame, device_data.uav_max_count);
+      }
+      // The game's SMAA is skipped when super resolution ran (its blend becomes a copy, see its shader): edge detection and blend weights only feed the blend
+      static const uint32_t smaa_edge_hash = Shader::Hash_StrToNum("F86F9178");
+      static const uint32_t smaa_weights_hash = Shader::Hash_StrToNum("574B67AC");
+      static const uint32_t smaa_blend_hash = Shader::Hash_StrToNum("0247DB4D");
+      if (SS2SR::g_ran_this_frame.load() && (original_shader_hashes.Contains(smaa_edge_hash, reshade::api::shader_stage::pixel) || original_shader_hashes.Contains(smaa_weights_hash, reshade::api::shader_stage::pixel)))
+         return DrawOrDispatchOverrideType::Skip;
+      if (original_shader_hashes.Contains(smaa_blend_hash, reshade::api::shader_stage::pixel))
+      {
+         const float sr_active = SS2SR::g_ran_this_frame.load() ? 1.f : 0.f;
+         if (cb_luma_global_settings.GameSettings.SuperResolutionActive != sr_active)
+         {
+            cb_luma_global_settings.GameSettings.SuperResolutionActive = sr_active;
+            device_data.cb_luma_global_settings_dirty = true;
+         }
+      }
 #if DEVELOPMENT
       // Motion vector acceptance test, once per frame before the bloom prefilter (also when Luma Bloom then skips it)
       if (SS2MVWarpTest::g_enable && game_device_data.scene_render_target && game_device_data.frame != game_device_data.mv_warp_test_frame && original_shader_hashes.Contains(bloom_prefilter_hashes[0], reshade::api::shader_stage::pixel))
@@ -1390,6 +1425,7 @@ public:
       SS2MotionVectors::OnPresent(game_device_data.motion_vectors);
       SS2SpriteMotionVectors::OnPresent(game_device_data.sprite_motion_vectors);
       SS2MotionFill::OnPresent();
+      const bool sr_active = SS2SR::OnPresent(device_data); // Before the jitter: it asks for the next frame's jitter and scene depth
       SS2Jitter::OnPresent(float(device_data.output_resolution.x), float(device_data.output_resolution.y));
       SS2SceneDepth::OnPresent();
 
@@ -1399,7 +1435,7 @@ public:
          if (++summary_frame % 600 == 0)
          {
             const std::string summary = std::format(
-               "[SS2 MV] identity hook {}, objects matched {} no history {}, model MV draws {} (blended {}, no object history {}) refused {} (target {}, depth {}, not custom {}), fill runs {} (at clear {}, at prefilter {}), camera valid {}, jitter {} (phases {}, patched writes {}), sprite hooks {}/7, sprite draws {}/{} eligible (no history {}), scene depth composites {}",
+               "[SS2 MV] identity hook {}, objects matched {} no history {}, model MV draws {} (blended {}, no object history {}) refused {} (target {}, depth {}, not custom {}), fill runs {} (at clear {}, at prefilter {}), camera valid {}, jitter {} (phases {}, patched writes {}), sprite hooks {}/7, sprite draws {}/{} eligible (no history {}), scene depth composites {}, super resolution {} (ran {}, draws {}, resets {}, failures {})",
                SS2ObjectIdentity::g_hook_installed, SS2ObjectIdentity::g_matched_last_frame, SS2ObjectIdentity::g_no_history_last_frame,
                SS2MotionVectors::g_drawn_last_frame, SS2MotionVectors::g_drawn_blended_last_frame, SS2MotionVectors::g_no_object_history_last_frame,
                SS2MotionVectors::g_refused_target_last_frame + SS2MotionVectors::g_refused_depth_last_frame + SS2MotionVectors::g_refused_not_custom_last_frame,
@@ -1407,7 +1443,7 @@ public:
                SS2MotionFill::g_runs_last_frame, SS2MotionFill::g_at_clear_last_frame, SS2MotionFill::g_at_prefilter_last_frame,
                SS2MotionHistory::g_camera_valid_last_frame, SS2Jitter::IsActive(), SS2Jitter::GetJitterPhases(), SS2Jitter::g_patched_writes_last_frame, SS2SpriteHistory::g_hooks_installed,
                SS2SpriteMotionVectors::g_drawn_last_frame, SS2SpriteMotionVectors::g_eligible_last_frame, SS2SpriteMotionVectors::g_no_history_last_frame,
-               SS2SceneDepth::g_composited_last_frame);
+               SS2SceneDepth::g_composited_last_frame, sr_active, SS2SR::g_ran_last_frame, SS2SR::g_draws, SS2SR::g_resets, SS2SR::g_failures);
             reshade::log::message(reshade::log::level::info, summary.c_str());
          }
       }

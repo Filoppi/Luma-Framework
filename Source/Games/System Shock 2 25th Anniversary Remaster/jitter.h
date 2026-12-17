@@ -16,6 +16,7 @@ namespace SS2Jitter
    inline bool g_toggle = false;    // DEVELOPMENT "MV Jitter": jitter without an upscaler makes the image shake
    inline float g_render_height = 0.f; // 0 = unknown (same as the output)
    inline float g_output_height = 0.f;
+   inline uint32_t g_phases_override = 0; // The upscaler's own phase count (0 = the NVIDIA formula below)
    inline float g_fallback_width = 0.f; // The scene size, used if the view size rows of a write are unusable
    inline float g_fallback_height = 0.f;
 
@@ -49,6 +50,8 @@ namespace SS2Jitter
    // The NVIDIA suggested count: 8 * (output height / render height)^2
    inline uint32_t ComputePhases()
    {
+      if (g_phases_override > 0)
+         return g_phases_override;
       const int base = SR::GetDefaultJitterPhases();
       float ratio = 1.f;
       if (g_render_height > 0.f && g_output_height > 0.f)

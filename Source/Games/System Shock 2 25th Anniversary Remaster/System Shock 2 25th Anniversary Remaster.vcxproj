@@ -34,6 +34,9 @@
   <PropertyGroup>
     <!-- Packaging defaults to off; enable via Project Properties -> Luma Properties -> Package after build. -->
     <!-- The object identity hook on the game's model renderers (object_identity.h) -->
+    <!-- DLSS and FSR 3 super resolution (native resolution for now, see "super_resolution.h") -->
+    <UseLumaNGX>true</UseLumaNGX>
+    <UseLumaFSR>true</UseLumaFSR>
     <UseLumaSafetyHook>true</UseLumaSafetyHook>
     <LumaPackage>false</LumaPackage>
   </PropertyGroup>
