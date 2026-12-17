@@ -12,6 +12,11 @@
 #include "includes/CombineLUTBindings.hlsl"
 #include "includes/CombineLUTACES.hlsl"
 
+// Whether we actually emulate the vanilla code AP1->Rec.709 clipping from the filmic tonemapper etc
+#ifndef LUMA_UE_FORCE_CLIPPING
+#define LUMA_UE_FORCE_CLIPPING 0
+#endif
+
 #include "includes/Common.hlsl"
 #include "../Includes/ColorGradingLUT.hlsl"
 
@@ -439,8 +444,10 @@ float3 ApplySDRLUTsLuma(float3 color, bool hdr)
 
    float3 graded = SRGBToLinear(BlendSDRLUTs(LinearToSRGB(source), true, true));
    
+#if LUMA_UE_FORCE_CLIPPING // Skip reprojecting the LUT in SDR if we aren't doing a full gamut mapping
    if (!hdr && LumaSettings.GameSettings.RaisedBlacksReduction == 0.0)
       return graded;
+#endif
 
    float3 black = BlendSDRLUTs(0.0, false, true); // We need to normalize these samples too for consistency
    float3 grey = BlendSDRLUTs(0.5, false, true);
