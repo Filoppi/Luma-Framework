@@ -11,7 +11,7 @@
 #define UE3_TRANSLUCENCY 0
 #endif
 
-#if GAME_SHADOWS_OF_THE_DAMNED // Its older tonemapper has no grain nor translucency, both are done before tonemap, but their permutations might be registered anyway so we need to handle it
+#if GAME_SHADOWS_OF_THE_DAMNED || GAME_BULLETSTORM // Its older tonemapper has no grain nor translucency, both are done before tonemap, but their permutations might be registered anyway so we need to handle it
 #undef UE3_NOISE
 #define UE3_NOISE 0
 #undef UE3_TRANSLUCENCY
@@ -39,6 +39,33 @@
 #if ENABLE_LUMA
 #include "../Includes/ColorGradingLUT.hlsl"
 #endif
+
+#if GAME_BULLETSTORM
+Texture2D<float4> Scene : register(t0);
+Texture2D<float4> OutlineMask : register(t1);
+Texture2D<float4> OutlineColor : register(t2);
+Texture2D<float4> Bloom : register(t3);
+Texture2D<float4> Dirt : register(t4);
+Texture2D<float4> ColorGradingLUT : register(t5);
+Texture2D<float4> HalfResEffects : register(t6);
+SamplerState SceneSampler : register(s0);
+SamplerState OutlineMaskSampler : register(s1);
+SamplerState OutlineColorSampler : register(s2);
+SamplerState BloomSampler : register(s3);
+SamplerState DirtSampler : register(s4);
+SamplerState ColorGradingLUTSampler : register(s5);
+SamplerState HalfResSampler : register(s6);
+
+cbuffer UberParameters : register(b0)
+{
+   float4 BloomTintAndThreshold : packoffset(c50);
+   float Exposure : packoffset(c53.y);
+   float4 HalfResBounds : packoffset(c54);
+   float3 DirtMaskColorAndIntensity : packoffset(c56);
+   float OutlineEnabled : packoffset(c57.z);
+   float VignetteStrength : packoffset(c57.w);
+};
+#else
 
 // Common defaults
 #if GAME_GET_EVEN
@@ -163,6 +190,7 @@ cbuffer UberParameters : register(b0)
 };
 
 #endif
+#endif // GAME_BULLETSTORM
 
 static const float GradingGamma = 2.2;
 
@@ -179,6 +207,26 @@ float GetGammaAdjustedRelativePeak()
    return relativePeak;
 }
 
+#if GAME_BULLETSTORM
+// Somehow this game has a custom tonemapper
+float3 TonemapAndEncode(float3 color, out float3 SDROutput)
+{
+   const float power = 0.564518631;
+   const float decay = 0.98255378 / 1.7;
+   color *= Exposure;
+   const float3 x = clamp(color, 0.0, 1.7);
+   SDROutput = pow(x, power) * (1.44580638 * exp2(-decay * x));
+#if ENABLE_LUMA
+   // The stock curve starts getting darker past 1.41. Extend its tangent where it first reaches 0.5 linear.
+   const float inputPivot = 0.39390834;
+   const float outputPivot = 0.5;
+   const float slope = outputPivot * GradingGamma * (power / inputPivot - decay * log(2.0));
+   return LumaHDR::ExtendLinearShoulderHDR(color, SDROutput, slope, outputPivot - inputPivot * slope, inputPivot, GetGammaAdjustedRelativePeak(), LumaSettings.GameSettings.HDRHighlightsSoftening, GradingGamma);
+#else
+   return SDROutput;
+#endif
+}
+#else
 // Follows the stock curve up to the pivot (the shoulder start output), then continues along its tangent in linear space, and compresses that to the display peak.
 // Both the value and the slope match at the pivot.
 float3 ExtendShoulderHDR(float3 color, float3 encodedShoulder)
@@ -261,6 +309,7 @@ float3 TonemapAndEncode(float3 color, out float3 SDROutput)
 
 #endif
 }
+#endif // GAME_BULLETSTORM
 
 // Every sampled value, including HDR probes, must use the same channel order.
 float3 SwizzleLUTColor(float3 color)
@@ -368,6 +417,8 @@ static const float SceneNormalizationFactor = 4.0;
 
 #if GAME_SHADOWS_OF_THE_DAMNED
 float4 main(float4 screen : TEXCOORD0, float2 blurUV : TEXCOORD1) : SV_Target0
+#elif GAME_BULLETSTORM
+float4 main(float4 screen : TEXCOORD0, float4 filterUV : TEXCOORD1, float4 screenUV : TEXCOORD2, float2 outlineStep : TEXCOORD3) : SV_Target0
 #else
 float4 main(float4 screen : TEXCOORD0, float4 filterUV : TEXCOORD1, float2 pixelPos : TEXCOORD2) : SV_Target0
 #endif
@@ -414,10 +465,44 @@ float4 main(float4 screen : TEXCOORD0, float4 filterUV : TEXCOORD1, float2 pixel
 #endif // ENABLE_LUMA
    // Add less bloom in highlights (helps avoid clipping)
    float bloomWeight = saturate(BloomTintAndThreshold.a * exp2(-3.0 * bloomLuminance));
-   float3 bloom = Bloom.Sample(BloomSampler, bloomUV).rgb * SceneNormalizationFactor * BloomTintAndThreshold.rgb;
+   float3 bloomTint = BloomTintAndThreshold.rgb;
+#if GAME_BULLETSTORM
+   bloomTint += Dirt.Sample(DirtSampler, screenUV.zw).rgb * DirtMaskColorAndIntensity;
+#endif
+   float3 bloom = Bloom.Sample(BloomSampler, bloomUV).rgb * SceneNormalizationFactor * bloomTint;
    sceneColor += bloom * bloomWeight;
 #endif // ENABLE_BLOOM
 #endif // GAME_SHADOWS_OF_THE_DAMNED
+
+#if GAME_BULLETSTORM
+   if (OutlineEnabled > 0.0)
+   {
+#if ENABLE_LUMA
+      // Fix outlines side getting smaller at higher resolutions, we preserve the original 1080p size
+      float2 sceneSize;
+      Scene.GetDimensions(sceneSize.x, sceneSize.y);
+      outlineStep *= max(sceneSize.y / 1080.0, 1.0);
+#endif
+      // Red is coverage, green selects the outline color.
+      const float2 center = OutlineMask.Sample(OutlineMaskSampler, sceneUV).rg;
+      float coverage = center.r;
+      float colorIndex = max(center.g, 0.0);
+      [unroll]
+      for (int y = -1; y <= 1; ++y)
+      {
+         [unroll]
+         for (int x = -1; x <= 1; ++x)
+         {
+            if (x == 0 && y == 0) continue;
+            const float2 mask = OutlineMask.Sample(OutlineMaskSampler, sceneUV + float2(x, y) * outlineStep).rg;
+            coverage += mask.r;
+            colorIndex = max(colorIndex, mask.g);
+         }
+      }
+      const float3 outline = OutlineColor.Sample(OutlineColorSampler, float2(colorIndex, 0.0)).rgb * 2.0;
+      sceneColor = lerp(sceneColor, outline, saturate(coverage / 9.0 - center.r));
+   }
+#endif
 
    float3 tonemappedEncodedColorSDR;
    float3 tonemappedEncodedColor = TonemapAndEncode(sceneColor, tonemappedEncodedColorSDR); // Note: vanilla UE3 saturated this output, but we don't do it as it serves no purpose, the LUT sampling will clamp it anyway, or UNORM output.
@@ -496,6 +581,26 @@ float4 main(float4 screen : TEXCOORD0, float4 filterUV : TEXCOORD1, float2 pixel
    // 8 bit dither
    tonemappedGradedEncodedColor += noise * (1.0 / 255.0); // Original was 256 but that's less correct, it was likely a mistake
 #endif
+#endif
+
+#if GAME_BULLETSTORM
+   const float2 offset = screenUV.zw - float2(0.5, 0.7);
+   const float weight = VignetteStrength * sqr(saturate(1.5 * dot(offset, offset)));
+   const float3 tint = float3(0.25, 0.25, 0.18) + (1.0 - screenUV.w) * float3(0.31, 0.09, 0.02);
+#if ENABLE_LUMA // Fix vignette depending on the SDR output brightness, breaking gradients or going crazy high/low in HDR
+   // Roll off the brightest channel above 85% of paper white, in the same gamma space as the vignette.
+   const float shoulder = pow(0.85, 1.0 / GradingGamma);
+   const float peak = max(max3(tonemappedGradedEncodedColor), shoulder);
+   const float scale = Reinhard::ReinhardRanged(peak, shoulder).x / peak;
+   const float3 color = 1.2 * max(tonemappedGradedEncodedColor, 0.0);
+   // Leave one factor uncompressed to restore HDR brightness after cubing.
+   float3 vignette = color * sqr(color * scale);
+#else
+   float3 vignette = 1.2 * saturate(tonemappedGradedEncodedColor);
+   vignette = vignette * vignette * vignette;
+#endif
+   vignette = lerp(vignette, GetLuminance(vignette), 0.5); // Luma: fixed BT.601 luminance
+   tonemappedGradedEncodedColor = lerp(tonemappedGradedEncodedColor, (vignette + 0.1) * tint, weight);
 #endif
 
    return PrepareOutputForStorage(float4(tonemappedGradedEncodedColor, luminance)); // Some games, like "GAME_SHADOWS_OF_THE_DAMNED" output 0 instead of luminance but it shouldn't matter

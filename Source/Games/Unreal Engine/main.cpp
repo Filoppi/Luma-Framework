@@ -506,7 +506,7 @@ public:
          post_process_engine_version.value = game_info.post_process_engine_version_override;
          post_process_engine_version.source = UE::EngineVersionSource::GameOverride;
       }
-      const bool is_ue3 = engine_version.IsKnown() && engine_version.major  == 3;
+      const bool is_ue3 = post_process_engine_version.major == 3;
 
       GetShaderDefineData(VANILLA_ENCODING_TYPE_HASH).SetDefaultValue(enable_hdr && !is_ue3 ? '0' : '1'); // Unreal Engine 4+ games almost always encode with sRGB, not gamma 2.2. UE3 was gamma 2.2 // TODO: expose a user setting for this, or auto detect it from shader branches (though the selection happens at runtime)
       GetShaderDefineData(GAMMA_CORRECTION_TYPE_HASH).SetDefaultValue('1');

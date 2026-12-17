@@ -384,6 +384,15 @@ namespace UE::CombineLUT
             return {UE3PostProcessPass::Tonemap, 0, 1, true, false, true};
          return {};
       }
+      if (game_id == GAME_BULLETSTORM)
+      {
+         // 0xF74269C4 samples the outline mask nine times and binds the grading LUT at t5.
+         constexpr uint64_t bulletstorm_globals = (1ull << 50) | (1ull << 53) | (1ull << 54) | (1ull << 56) | (1ull << 57);
+         if (textures == 0x7F && samples == 16 && constants == bulletstorm_globals &&
+             has_slice_floor && tone_slice && tone_offset && tone_bloom && has_power)
+            return {UE3PostProcessPass::Tonemap, 0, 1, false, false, true};
+         return {};
+      }
       if (samples >= 4 && has_slice_floor && tone_slice && tone_offset && tone_luma && tone_bloom && reads(47))
       {
          const bool grain = reads(48);
