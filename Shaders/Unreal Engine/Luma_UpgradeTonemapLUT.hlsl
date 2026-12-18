@@ -10,11 +10,13 @@
 #ifndef LUMA_UE_TARGET_LUT_SIZE
 #define LUMA_UE_TARGET_LUT_SIZE LUT_SIZE
 #endif
-// The LUT builder divided its output by 1.05 and the tonemappers multiplied it back in, but we patched the original shaders inline to not do it
+// The LUT builder divided its output by 1.05 and the tonemappers multiplied it back in, but we patched the original shaders inline to not do it.
+// Automatically set from c++ if we patched it correctly in the tonemapper which samples the LUT and the LUT generator.
 #ifndef LUMA_UE_FIX_LUT_OUTPUT_SCALE
-#define LUMA_UE_FIX_LUT_OUTPUT_SCALE 1
+#define LUMA_UE_FIX_LUT_OUTPUT_SCALE 0
 #endif
-// UE 4.8-4.15 encoded the LUT input without the black offset, though we patch the original LUT builder and tonemappers inline to fix this even with the legacy HDR
+// UE 4.8-4.15 encoded the LUT input without the black offset, though we patch the original LUT builder and tonemappers inline to fix this even with the legacy HDR.
+// Automatically set from c++ if we patched it correctly in the tonemapper which samples the LUT and the LUT generator, or if the engine is detected to be UE4.16+ (which fixes this issue).
 #ifndef LUMA_UE_LUT_LOG_ZERO_OFFSET
 #define LUMA_UE_LUT_LOG_ZERO_OFFSET 1
 #endif

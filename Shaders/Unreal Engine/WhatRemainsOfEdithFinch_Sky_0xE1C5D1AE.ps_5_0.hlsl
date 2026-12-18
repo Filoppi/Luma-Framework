@@ -27,6 +27,7 @@ cbuffer cb0 : register(b0)
 }
 
 // TODO: make sure this is the only Sky shader, or add the others too
+// Note: this can influence moon shafts too, maybe negatively
 void main(
   linear centroid float4 v0 : TEXCOORD10,
   linear centroid float4 v1 : TEXCOORD11,
