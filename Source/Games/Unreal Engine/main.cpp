@@ -16,6 +16,7 @@
 #include "includes\game_speed_hook.hpp"
 #include "includes\console_variables.hpp"
 #include "includes\console_variable_editor.hpp"
+#include "includes\render_target_pool.hpp"
 #include "includes\high_dpi.hpp"
 
 #include <bit>
@@ -503,6 +504,9 @@ public:
 
       engine_version = UE::DetectEngineVersion();
       post_process_engine_version = engine_version;
+      // What Remains of Edith Finch's custom pool destroys and recreates render targets every frame when over a low hardcoded budget (e.g. at high resolutions)
+      if (game_info.id == UE::GAME_WHAT_REMAINS_OF_EDITH_FINCH)
+         UE::RenderTargetPool::DisableGSOverBudgetFreeing();
       if (game_info.post_process_engine_version_override != 0)
       {
          reshade::log::message(reshade::log::level::info, std::format("UE: Overriding post process engine version {} with {} for this game.", engine_version.value, game_info.post_process_engine_version_override).c_str());

@@ -317,6 +317,7 @@
     <ClInclude Include="includes\camera_hook.hpp" />
     <ClInclude Include="includes\game_speed_hook.hpp" />
     <ClInclude Include="includes\high_dpi.hpp" />
+    <ClInclude Include="includes\render_target_pool.hpp" />
     <ClInclude Include="includes\tonemap.h" />
   </ItemGroup>
   <!-- Apply feature settings after the final per-configuration properties. -->

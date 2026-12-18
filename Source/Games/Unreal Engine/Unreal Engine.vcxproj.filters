@@ -20,6 +20,9 @@
     <ClInclude Include="includes\high_dpi.hpp">
       <Filter>includes</Filter>
     </ClInclude>
+    <ClInclude Include="includes\render_target_pool.hpp">
+      <Filter>includes</Filter>
+    </ClInclude>
     <ClInclude Include="includes\shader_detect.hpp">
       <Filter>includes</Filter>
     </ClInclude>

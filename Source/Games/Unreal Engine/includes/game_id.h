@@ -22,6 +22,7 @@ namespace UE
    constexpr uint32_t GAME_LITTLE_NIGHTMARES_ENHANCED = 10;
    constexpr uint32_t GAME_BULLETSTORM = 11;
    constexpr uint32_t GAME_SIFU = 12;
+   constexpr uint32_t GAME_WHAT_REMAINS_OF_EDITH_FINCH = 13;
 
    struct GameInfo
    {
@@ -60,6 +61,7 @@ namespace UE
       {{L"Atlas-Win64-Shipping.exe", L"Little_Nightmares_Enhanced.exe"}, GameInfo{"Little Nightmares Enhanced Edition", UE_GAME_ID(GAME_LITTLE_NIGHTMARES_ENHANCED)}},
       {{L"StormGame-Win64-Shipping.exe"}, GameInfo{"Bulletstorm: Full Clip Edition", UE_GAME_ID(GAME_BULLETSTORM), 300}},
       {{L"Sifu-Win64-Shipping.exe", L"Sifu-WinGDK-Shipping.exe", L"Sifu.exe"}, GameInfo{"Sifu", UE_GAME_ID(GAME_SIFU)}},
+      {{L"FinchGame-Win64-Shipping.exe", L"FinchGame.exe"}, GameInfo{"What Remains of Edith Finch", UE_GAME_ID(GAME_WHAT_REMAINS_OF_EDITH_FINCH)}},
    };
 
    inline constexpr GameInfo generic_game_info = GameInfo{"Generic Unreal Engine Game", UE_GAME_ID(GAME_UNREAL_ENGINE_GENERIC)};
