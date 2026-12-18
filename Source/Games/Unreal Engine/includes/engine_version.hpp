@@ -21,6 +21,7 @@ namespace UE
       UE3Signature,
       BuildBranch,
       GameOverride,
+      RuntimeGlobals,
    };
 
    struct EngineVersion
@@ -44,6 +45,7 @@ namespace UE
       case EngineVersionSource::RuntimeAccessor: return "FEngineVersion::Current accessor";
       case EngineVersionSource::UE3Signature: return "UE3 executable string";
       case EngineVersionSource::BuildBranch: return "embedded build branch";
+      case EngineVersionSource::RuntimeGlobals: return "FEngineVersion globals";
       case EngineVersionSource::GameOverride: return "game override";
       default: return "unknown";
       }
@@ -314,6 +316,59 @@ namespace UE
          return {};
       }
 
+#if defined(_M_X64)
+      // Older UE4 builds have GEngineVersion and GCompatibleWithEngineVersion instead of Current().
+      // Look for the two globals next to each other. They share the same major, minor and branch,
+      // even when the developer's branch name doesn't include the engine version.
+      inline EngineVersion FindGlobalVersion(const Image& image, const IMAGE_SECTION_HEADER* sections, unsigned count)
+      {
+         struct GlobalVersion
+         {
+            VersionPrefix version;
+            const wchar_t* branch;
+            int32_t length, capacity;
+         };
+         static_assert(offsetof(GlobalVersion, branch) == 16 && sizeof(GlobalVersion) == 32);
+
+         EngineVersion result;
+         for (unsigned i = 0; i < count; ++i)
+         {
+            const auto& section = sections[i];
+            if (!(section.Characteristics & IMAGE_SCN_MEM_WRITE) || (section.Characteristics & IMAGE_SCN_MEM_EXECUTE) || section.VirtualAddress >= image.size) continue;
+            const auto* data = image.base + section.VirtualAddress;
+            const size_t size = (std::min)(size_t(section.Misc.VirtualSize), image.size - section.VirtualAddress);
+            if (!IsReadable(data, size)) continue;
+
+            for (size_t offset = 0; offset + 2 * sizeof(GlobalVersion) <= size; offset += alignof(GlobalVersion))
+            {
+               if (data[offset] != 4 && data[offset] != 5) continue;
+               GlobalVersion a, b;
+               std::memcpy(&a, data + offset, sizeof(a));
+               std::memcpy(&b, data + offset + sizeof(a), sizeof(b));
+               if (a.version.major != b.version.major || a.version.minor != b.version.minor) continue;
+               if (a.length < 4 || a.length > 256 || a.length != b.length || a.capacity < a.length || b.capacity < b.length) continue;
+
+               const bool newer_patch = a.version.patch > b.version.patch;
+               const bool newer_build = a.version.patch == b.version.patch && a.version.changelist >= b.version.changelist;
+               const auto& current = (newer_patch || newer_build) ? a.version : b.version;
+               const auto candidate = MakeVersion(current.major, current.minor, current.patch, EngineVersionSource::RuntimeGlobals, current.changelist);
+               if (!candidate.IsKnown()) continue;
+
+               // The FString buffers are outside the image. Copy them safely before checking the branch.
+               wchar_t first[256], second[256];
+               const size_t bytes = a.length * sizeof(wchar_t);
+               if (!ReadProcessMemory(GetCurrentProcess(), a.branch, first, bytes, nullptr) ||
+                   !ReadProcessMemory(GetCurrentProcess(), b.branch, second, bytes, nullptr)) continue;
+               if (first[0] != L'+' || first[1] != L'+' || first[a.length - 1] != 0) continue;
+               if (std::find(first, first + a.length - 1, L'\0') != first + a.length - 1 || std::memcmp(first, second, bytes) != 0) continue;
+               if (result.IsKnown() && result.value != candidate.value) return {};
+               result = candidate;
+            }
+         }
+         return result;
+      }
+#endif
+
       inline EngineVersion FindRuntimeVersion(HMODULE module)
       {
 #if defined(_M_X64)
@@ -367,6 +422,7 @@ namespace UE
             if (!result.IsKnown() || candidate.patch > result.patch || (candidate.patch == result.patch && candidate.changelist > result.changelist))
                result = candidate;
          }
+         if (!result.IsKnown()) return FindGlobalVersion(image, sections, nt->FileHeader.NumberOfSections);
          return result;
 #else
          (void)module;
