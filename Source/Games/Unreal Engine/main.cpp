@@ -696,7 +696,10 @@ public:
       {
          const std::lock_guard lock(s_mutex_dumping);
          static std::unordered_map<std::string, std::vector<std::byte>> pending;
+
+         // Cache all shaders that pass through here so we could dump them later. There's only ~10 tonemapper+LUT permutations so this shouldn't make stutters worse.
          pending.try_emplace(std::format("{}_0x{:08X}.cso", name, uint32_t(shader_hash)), shader_object, shader_object + shader_object_size);
+
          if (!dump_tonemap_shaders)
             return;
 
@@ -712,7 +715,7 @@ public:
          pending.clear();
       };
 
-      // UE3 combined grading LUT detection:
+      // UE3 and UE4 (<= 4.7) combined grading LUT detection:
       if (enable_hdr && type == reshade::api::pipeline_subobject_type::pixel_shader && UE::Tonemap::Permutation::IsSupportedVersion(post_process_engine_version.value))
       {
          if (const auto shader_permutation = UE::Tonemap::DeterminePermutationFromBytecode(post_process_engine_version.value, code, size, game_info.id))
@@ -732,8 +735,7 @@ public:
             lock.unlock();
 
             // Only dump the legacy tonemappers here, we dump the 4.8+ ones elsewhere.
-            if (shader_permutation->IsLegacyUE4())
-               DumpTonemapShader("Tonemap");
+            DumpTonemapShader("Tonemap");
             reshade::log::message(reshade::log::level::info, std::format("UE: {} 0x{:08X}", shader_name, shader_hash).c_str());
 
             return nullptr;
@@ -746,6 +748,7 @@ public:
          const auto ue3 = UE::CombineLUT::DetectUE3PostProcess(code, size, game_info.id);
          if (ue3.pass == UE::CombineLUT::UE3PostProcessPass::LUTBuilder)
          {
+            DumpTonemapShader("LUT");
             reshade::log::message(reshade::log::level::info, std::format("UE3: LUT builder 0x{:08X}, game {}, LUMA_UE_LUT_COUNT={}", shader_hash, game_info.shader_define, ue3.lut_count).c_str());
 
             const UE::CombineLUT::Permutation permutation{post_process_engine_version.value, ue3.lut_count, UE::CombineLUT::Dimensions::Unwrapped2D};
@@ -767,6 +770,7 @@ public:
          // TODO: delay this until the bottom where we also apply some patches to fix BT.601 luminance?
          else if (ue3.pass == UE::CombineLUT::UE3PostProcessPass::Tonemap)
          {
+            DumpTonemapShader("Tonemap");
             if (ue3.generic_tonemap_layout)
                reshade::log::message(reshade::log::level::info, std::format("UE3: Tonemapper 0x{:08X}, UE3_TONEMAP_MODE={}, UE3_NOISE={}, UE3_TRANSLUCENCY={}", shader_hash, ue3.tone_mode, int(ue3.grain), int(ue3.translucency)).c_str());
             else
@@ -849,11 +853,10 @@ public:
          {
             reshade::log::message(reshade::log::level::warning, std::format("UE: Combined LUT 0x{:08X} has parameters added among the stock ones, the game modified it.", uint32_t(shader_hash)).c_str());
             // Warn once, without blocking the thread creating the shader
-            // We start dumping from now on. Note that we might have already missed dumping some previously registered shaders in this case.
             static std::atomic<bool> warned_modified_layout = false;
             if (!warned_modified_layout.exchange(true))
             {
-               dump_tonemap_shaders = true;
+               dump_tonemap_shaders = true; // Start dumping from now on.
                std::thread([]()
                {
                   MessageBoxA(NULL, "This game's tonemapping/grading/encoding combined LUT shader seems to not match with its identified vanilla Unreal Engine version.\nLuma will fall back to its Legacy HDR for it.\n\nAfter closing the game, please send the .cso files in \"Luma\\Unreal Engine\\TonemapDump\" to the Luma developers.", NAME, MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
