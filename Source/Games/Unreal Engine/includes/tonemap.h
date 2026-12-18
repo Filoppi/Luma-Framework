@@ -2,6 +2,7 @@
 
 #include "combine_lut.h"
 #include "game_id.h"
+#include <memory>
 
 namespace UE::Tonemap
 {
@@ -208,5 +209,41 @@ namespace UE::Tonemap
       bool compiled = false;
       ForEachPermutation(version, [&](const Permutation& candidate) { compiled |= candidate.Key() == p.Key(); });
       return compiled ? std::optional{p} : std::nullopt;
+   }
+
+   inline std::unique_ptr<std::byte[]> Patch(const std::byte* code, size_t& size, uint32_t game_id = GAME_UNREAL_ENGINE_GENERIC)
+   {
+      if (game_id == GAME_SIFU)
+      {
+         // Sifu runs CAS before tonemapping. Its third mul_sat clips the sharpened scene color before undoing pre-exposure.
+         const auto* tokens = reinterpret_cast<const uint32_t*>(code);
+         unsigned mul_sat_count = 0;
+         for (size_t i = 0, length; i + 15 <= size / sizeof(uint32_t); i += length)
+         {
+            const auto* mul = tokens + i;
+            const auto opcode = DECODE_D3D10_SB_OPCODE_TYPE(mul[0]);
+            length = opcode == D3D10_SB_OPCODE_CUSTOMDATA ? mul[1] : DECODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(mul[0]);
+            if (!length || length > size / sizeof(uint32_t) - i) break;
+            if (opcode != D3D10_SB_OPCODE_MUL || !(mul[0] & D3D10_SB_INSTRUCTION_SATURATE_MASK) || ++mul_sat_count != 3) continue;
+
+            // mul_sat rN.xyz/yzw, ... followed by mul rN.xyz/yzw, rN, cbX[Y]
+            if (length != 7 || (mul[1] != 0x00100072 && mul[1] != 0x001000E2)) break;
+            const auto* exposure = mul + length;
+            if (exposure[0] != 0x08000038 || exposure[1] != mul[1] || exposure[2] != mul[2] ||
+                exposure[4] != mul[2] || DECODE_D3D10_SB_OPERAND_TYPE(exposure[5]) != D3D10_SB_OPERAND_TYPE_CONSTANT_BUFFER) break;
+
+            // Keep max(0, color) so negative sharpening overshoot doesn't subtract from bloom.
+            const uint32_t max_zero[] = {0x07000034, mul[1], mul[2], 0x00100E46, mul[2], 0x00004001, 0};
+            const size_t offset = (i + length) * sizeof(uint32_t);
+            auto patched = std::make_unique<std::byte[]>(size + sizeof(max_zero));
+            std::memcpy(patched.get(), tokens, offset);
+            reinterpret_cast<uint32_t*>(patched.get())[i] &= ~D3D10_SB_INSTRUCTION_SATURATE_MASK;
+            std::memcpy(patched.get() + offset, max_zero, sizeof(max_zero));
+            std::memcpy(patched.get() + offset + sizeof(max_zero), exposure, size - offset);
+            size += sizeof(max_zero);
+            return patched;
+         }
+      }
+      return nullptr;
    }
 }

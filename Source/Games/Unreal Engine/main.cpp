@@ -1366,6 +1366,9 @@ public:
                reshade::log::message(reshade::log::level::error, std::format("UE: Tonemapper 0x{:08X} doesn't encode the combined LUT input in the expected way, it will sample the upgraded LUT with the wrong range.", shader_hash).c_str());
          }
 
+         if (auto patched = UE::Tonemap::Patch(new_code ? new_code.get() : code, size, game_info.id))
+            return patched;
+
          return new_code;
       }
 
