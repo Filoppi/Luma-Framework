@@ -66,6 +66,7 @@ namespace
       bool enable_hdr = hdr_enabled; // Boot state
       bool next_boot_enable_hdr = enable_hdr; // The value we serialize, that will be ignored until reboot
       bool force_original_combined_lut_shaders = false;
+      std::atomic<bool> dump_tonemap_shaders;
       bool use_legacy_hdr = false;
       bool auto_rebuild_combined_lut = false;
 
@@ -481,6 +482,10 @@ public:
    {
       GetShaderDefineData(POST_PROCESS_SPACE_TYPE_HASH).SetDefaultValue('0');
 
+      bool force_dump_tonemap_shaders = false;
+      if (reshade::get_config_value(nullptr, NAME, "DumpTonemapShaders", force_dump_tonemap_shaders))
+         dump_tonemap_shaders = force_dump_tonemap_shaders;
+
       // Identify the game before registering or compiling its shader permutations, as in the Unity mod.
       // The user can force the mod to behave like a specific game, otherwise it's identified by the executable
       uint32_t forced_game_id = UE::GAME_UNREAL_ENGINE_GENERIC;
@@ -682,6 +687,27 @@ public:
       if (type != reshade::api::pipeline_subobject_type::pixel_shader && type != reshade::api::pipeline_subobject_type::compute_shader)
          return nullptr;
 
+      // Dump the raw CSOs before making any modifications to them. We do this in "DEVELOPMENT" too for consistency.
+      const auto DumpTonemapShader = [&](const char* name)
+      {
+         const std::lock_guard lock(s_mutex_dumping);
+         static std::unordered_map<std::string, std::vector<std::byte>> pending;
+         pending.try_emplace(std::format("{}_0x{:08X}.cso", name, uint32_t(shader_hash)), shader_object, shader_object + shader_object_size);
+         if (!dump_tonemap_shaders)
+            return;
+
+         const auto path = shaders_path / Globals::GAME_NAME / "TonemapDump";
+         std::error_code ec;
+         std::filesystem::create_directories(path, ec);
+         for (const auto& [filename, bytes] : pending)
+         {
+            std::ofstream file(path / filename, std::ios::binary);
+            if (!file.write(reinterpret_cast<const char*>(bytes.data()), bytes.size()))
+               reshade::log::message(reshade::log::level::warning, ("UE: Failed to dump " + filename).c_str());
+         }
+         pending.clear();
+      };
+
       // UE3 combined grading LUT detection:
       if (enable_hdr && type == reshade::api::pipeline_subobject_type::pixel_shader && UE::Tonemap::Permutation::IsSupportedVersion(post_process_engine_version.value))
       {
@@ -700,6 +726,10 @@ public:
             forced_shader_names.emplace(uint32_t(shader_hash), shader_name);
 #endif
             lock.unlock();
+
+            // Only dump the legacy tonemappers here, we dump the 4.8+ ones elsewhere.
+            if (shader_permutation->IsLegacyUE4())
+               DumpTonemapShader("Tonemap");
             reshade::log::message(reshade::log::level::info, std::format("UE: {} 0x{:08X}", shader_name, shader_hash).c_str());
 
             return nullptr;
@@ -815,15 +845,19 @@ public:
          {
             reshade::log::message(reshade::log::level::warning, std::format("UE: Combined LUT 0x{:08X} has parameters added among the stock ones, the game modified it.", uint32_t(shader_hash)).c_str());
             // Warn once, without blocking the thread creating the shader
+            // We start dumping from now on. Note that we might have already missed dumping some previously registered shaders in this case.
             static std::atomic<bool> warned_modified_layout = false;
             if (!warned_modified_layout.exchange(true))
             {
+               dump_tonemap_shaders = true;
                std::thread([]()
                {
-                  MessageBoxA(NULL, "This game's tonemapping/grading/encoding combined LUT shader seems to not match with its identified vanilla Unreal Engine version.\nLuma will fall back to its Legacy HDR for it.\n\nPlease contact the Luma developers to add support for it.", NAME, MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+                  MessageBoxA(NULL, "This game's tonemapping/grading/encoding combined LUT shader seems to not match with its identified vanilla Unreal Engine version.\nLuma will fall back to its Legacy HDR for it.\n\nAfter closing the game, please send the .cso files in \"Luma\\Unreal Engine\\TonemapDump\" to the Luma developers.", NAME, MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
                }).detach();
             }
          }
+
+         DumpTonemapShader(found_modified_combined_lut_layout ? "CustomLUT" : "LUT");
 
          bool registered = false;
          if (combined_lut_shader_permutation)
@@ -1249,6 +1283,8 @@ public:
 
       if (found_tonemap)
       {
+         DumpTonemapShader("Tonemap");
+
          std::unique_lock shader_lock(s_mutex_shader_registration);
          if (type == reshade::api::pipeline_subobject_type::pixel_shader)
          {
