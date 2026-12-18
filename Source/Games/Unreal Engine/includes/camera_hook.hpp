@@ -14,6 +14,7 @@
 #include <format>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <Windows.h>
 #include "engine_version.hpp"
 #include "game_id.h"
@@ -785,15 +786,32 @@ namespace UE::CameraHook
          return state.status.load(std::memory_order_relaxed) == Status::Hooked && settings.enabled.load(std::memory_order_relaxed);
       }
 
+      // Offset of ACamera::ConstrainedAspectRatio from its bConstrainAspectRatio bitfield, as read by the constrained projection.
+      inline int32_t camera_aspect_offset = 0;
+      // Set by the aspect constraint hook when it extends a camera constrained to its own aspect ratio (e.g. cinematics).
+      // The game would have built that projection from the camera's aspect ratio and a horizontal FOV, so it becomes the reference.
+      // The projection hook in the same function consumes it, on the same thread.
+      inline thread_local float constrained_aspect_ratio = 0.f;
+
+      inline float ReferenceAspectRatio()
+      {
+         const float constrained = std::exchange(constrained_aspect_ratio, 0.f);
+         return constrained > 0.f ? constrained : float(reference_aspect_ratio);
+      }
+
       // MaintainXFOV gives (1, width / height), MaintainYFOV gives (height / width, 1).
-      // The game supplies a horizontal FOV at 16:9. Keep that view's vertical FOV at every aspect ratio.
+      // With MaintainXFOV the game supplies a horizontal FOV at 16:9. Keep that view's vertical FOV at every aspect ratio.
+      // MaintainYFOV (e.g. set in the ini) already keeps a vertical FOV, so leave it alone, unless the camera was constrained.
       inline void FixAxes(float& x, float& y, bool vertical_fov = false)
       {
+         const bool constrained = constrained_aspect_ratio > 0.f;
+         const float reference = ReferenceAspectRatio();
          if (!Enabled() || !settings.fix_fov_scaling.load(std::memory_order_relaxed)) return;
-         if ((x != 1.f && y != 1.f) || !(x > 0.f && y > 0.f)) return;
+         if ((!constrained && x != 1.f) || !(x > 0.f && y > 0.f)) return;
          const float aspect = y / x;
          if (!std::isfinite(aspect) || aspect <= 0.f) return;
-         y = vertical_fov ? 1.f : float(reference_aspect_ratio);
+         // Get Even already converted the FOV to vertical assuming 16:9
+         y = vertical_fov ? reference / float(reference_aspect_ratio) : reference;
          x = y / aspect;
          state.calls.fetch_add(1, std::memory_order_relaxed);
       }
@@ -801,13 +819,14 @@ namespace UE::CameraHook
       // Shadows of the Damned uses the older FPerspectiveMatrix(HalfFOV, Width, Height, MinZ).
       inline void FixHorizontalFov(SafetyHookContext& ctx)
       {
+         const float reference = ReferenceAspectRatio();
          if (!Enabled() || !settings.fix_fov_scaling.load(std::memory_order_relaxed)) return;
          float& half_fov = ctx.xmm1.f32[0];
          const float width = ctx.xmm2.f32[0], height = ctx.xmm3.f32[0];
          if (!(half_fov > 0.f && half_fov < 1.5707963f && width > 0.f && height > 0.f)) return;
          const float aspect = width / height;
          if (!std::isfinite(aspect) || aspect <= 0.f) return;
-         if (aspect != float(reference_aspect_ratio)) half_fov = std::atan(std::tan(half_fov) * (aspect / float(reference_aspect_ratio)));
+         if (aspect != reference) half_fov = std::atan(std::tan(half_fov) * (aspect / reference));
          state.calls.fetch_add(1, std::memory_order_relaxed);
       }
 
@@ -815,6 +834,7 @@ namespace UE::CameraHook
       {
          const uint8_t* address;
          safetyhook::MidHookFn detour;
+         const char* target = "projection";
       };
 
       // Start at the conversion of the camera FOV to half radians. Only accept the branch that
@@ -871,7 +891,14 @@ namespace UE::CameraHook
 
       // The null camera check and the bConstrainAspectRatio test both branch to the
       // unconstrained projection. The other path starts with its own FOV conversion.
-      inline const uint8_t* FindConstraint(const std::vector<const uint8_t*>& conversions, const uint8_t* free_fov)
+      struct Constraint
+      {
+         const uint8_t* branch = nullptr;
+         uint8_t camera = 0; // Register holding the camera
+         int32_t aspect_offset = 0; // From the bConstrainAspectRatio bitfield to ConstrainedAspectRatio, 0 if not found
+      };
+
+      inline Constraint FindConstraint(const std::vector<const uint8_t*>& conversions, const uint8_t* free_fov)
       {
          for (const uint8_t* fixed_fov : conversions)
          {
@@ -890,17 +917,60 @@ namespace UE::CameraHook
                std::memcpy(&if_free, branch + 2, sizeof(if_free));
                if (if_free <= 0 || if_free > 512 || if_null != if_free + (branch + 6 - test)) continue;
                const auto distance = free_fov - (branch + 6) - if_free;
-               if (distance >= 0 && distance <= 96) return branch;
+               if (distance < 0 || distance > 96) continue;
+
+               Constraint constraint{branch};
+               const uint8_t* instruction = test + (test[0] == 0x41 ? 1 : 0);
+               const uint8_t rm = instruction[1] & 7;
+               constraint.camera = rm | (test[0] == 0x41 ? 8 : 0);
+               int32_t flags_offset;
+               std::memcpy(&flags_offset, instruction + (rm == 4 ? 3 : 2), sizeof(flags_offset));
+               // The constrained path reads the camera's aspect ratio as a float operand of movss/mulss/divss [camera + disp32]
+               // (FPerspectiveMatrix(HalfFOV, ConstrainedAspectRatio, 1, MinZ)), shortly after the flags.
+               const uint8_t* constrained = branch + 6;
+               for (const uint8_t* operand = constrained + 3; operand + (rm == 4 ? 6 : 5) <= constrained + if_free; ++operand)
+               {
+                  if (operand[-2] != 0x0F || (operand[-1] != 0x10 && operand[-1] != 0x59 && operand[-1] != 0x5E)) continue;
+                  if ((operand[0] & 0xC7) != (0x80 | rm) || (rm == 4 && operand[1] != 0x24)) continue;
+                  const uint8_t* prefix = operand[-3] == 0xF3 ? operand - 3 : operand - 4;
+                  if (prefix[0] != 0xF3 || (prefix + 1 != operand - 2 && (prefix[1] & 0xF1) != (0x40 | (test[0] == 0x41 ? 1 : 0)))) continue;
+                  if (prefix + 1 == operand - 2 && test[0] == 0x41) continue;
+                  int32_t offset;
+                  std::memcpy(&offset, operand + (rm == 4 ? 2 : 1), sizeof(offset));
+                  if (offset <= flags_offset || offset > flags_offset + 64) continue;
+                  constraint.aspect_offset = offset - flags_offset;
+                  break;
+               }
+               return constraint;
             }
          }
-         return nullptr;
+         return {};
       }
 
+      inline constexpr std::array registers = {&SafetyHookContext::rax, &SafetyHookContext::rcx, &SafetyHookContext::rdx, &SafetyHookContext::rbx,
+         &SafetyHookContext::rsp, &SafetyHookContext::rbp, &SafetyHookContext::rsi, &SafetyHookContext::rdi, &SafetyHookContext::r8, &SafetyHookContext::r9,
+         &SafetyHookContext::r10, &SafetyHookContext::r11, &SafetyHookContext::r12, &SafetyHookContext::r13, &SafetyHookContext::r14, &SafetyHookContext::r15};
+
+      // Hooked on the "je" after "test byte ptr [camera + bConstrainAspectRatio], 2".
+      template <size_t Camera>
       inline void RemoveConstraint(SafetyHookContext& ctx)
       {
+         constrained_aspect_ratio = 0.f;
+         if (!Enabled() || !settings.remove_black_bars.load(std::memory_order_relaxed)) return;
+         // ZF is clear if the camera is constrained. Keep its aspect ratio as the projection's reference.
+         if (!(ctx.rflags & 0x40) && camera_aspect_offset != 0)
+         {
+            const float aspect = *reinterpret_cast<const float*>(ctx.*registers[Camera] + camera_aspect_offset);
+            if (std::isfinite(aspect) && aspect > 0.25f && aspect < 8.f) constrained_aspect_ratio = aspect;
+         }
          // Set ZF just for the conditional jump. Leave the camera and its other users alone.
-         if (Enabled() && settings.remove_black_bars.load(std::memory_order_relaxed)) ctx.rflags |= 0x40;
+         ctx.rflags |= 0x40;
       }
+
+      inline constexpr auto remove_constraint = []<size_t... Camera>(std::index_sequence<Camera...>)
+      {
+         return std::array<safetyhook::MidHookFn, sizeof...(Camera)>{&RemoveConstraint<Camera>...};
+      }(std::make_index_sequence<registers.size()>{});
 
       // Shadows of the Damned also clamps the render size to 16:10 through 16:9 even
       // though the swapchain is already full size. Both resize paths meet at the width store.
@@ -948,14 +1018,14 @@ namespace UE::CameraHook
          std::vector<const uint8_t*> conversions;
          Detail::CollectFovConversions(image, nt, conversions);
          std::vector<Site> sites;
-         std::vector<const uint8_t*> constraints;
+         std::vector<Constraint> constraints;
          for (const auto* fov : conversions)
          {
             if (!image.Contains(fov, 256) || !IsReadable(fov, 256)) continue;
             const Site site = FindSite(fov, game_id);
             if (!site.address) continue;
             sites.push_back(site);
-            if (const auto* branch = FindConstraint(conversions, fov)) constraints.push_back(branch);
+            if (const Constraint constraint = FindConstraint(conversions, fov); constraint.branch) constraints.push_back(constraint);
          }
          if (sites.empty() || (game_id == GAME_BULLETSTORM && sites.size() < 3)) return Status::NotFound;
          if (sites.size() != 1 && sites.size() != 3) return Status::Ambiguous;
@@ -964,7 +1034,15 @@ namespace UE::CameraHook
          // Keep projection and deprojection in sync, including when only some constraint tests were recognized.
          if (constraints.size() == sites.size())
          {
-            for (const auto* branch : constraints) sites.push_back({branch, RemoveConstraint});
+            // All views use the same camera class, so they should agree on where its aspect ratio is
+            camera_aspect_offset = constraints[0].aspect_offset;
+            for (const auto& constraint : constraints)
+            {
+               if (constraint.aspect_offset != camera_aspect_offset) camera_aspect_offset = 0;
+               sites.push_back({constraint.branch, remove_constraint[constraint.camera], "aspect constraint"});
+            }
+            if (camera_aspect_offset == 0)
+               reshade::log::message(reshade::log::level::warning, "UE Camera Hook: UE3 constrained camera aspect ratio not found, extended cameras will assume 16:9.");
          }
          else
             reshade::log::message(reshade::log::level::warning, "UE Camera Hook: UE3 camera aspect constraints not found for every view, leaving them unchanged.");
@@ -972,7 +1050,7 @@ namespace UE::CameraHook
          if (game_id == GAME_SHADOWS_OF_THE_DAMNED)
          {
             if (const auto* viewport = FindViewportSize(image, nt))
-               sites.push_back({viewport, UseFullViewport});
+               sites.push_back({viewport, UseFullViewport, "viewport size"});
             else
                reshade::log::message(reshade::log::level::warning, "UE Camera Hook: viewport size clamp not found or already patched.");
          }
@@ -987,8 +1065,7 @@ namespace UE::CameraHook
          state.ue3_hooks = std::move(hooks);
          for (const auto& site : sites)
          {
-            const char* target = site.detour == UseFullViewport ? "viewport size" : (site.detour == RemoveConstraint ? "aspect constraint" : "projection");
-            reshade::log::message(reshade::log::level::info, std::format("UE Camera Hook: hooked UE3 {} at +0x{:X}.", target, site.address - base).c_str());
+            reshade::log::message(reshade::log::level::info, std::format("UE Camera Hook: hooked UE3 {} at +0x{:X}.", site.target, site.address - base).c_str());
          }
          return Status::Hooked;
       }
@@ -1270,7 +1347,7 @@ namespace UE::CameraHook
       if (is_ue3)
       {
          checkbox("Fix FOV Scaling", settings.fix_fov_scaling, "CameraHookFixFovScaling",
-            "Treats the game's FOV as horizontal at 16:9 and keeps the corresponding vertical FOV at every aspect ratio.");
+            "Treats the game's FOV as horizontal at 16:9 and keeps the corresponding vertical FOV at every aspect ratio.\nGames set to AspectRatio_MaintainYFOV already do that, so they are left unchanged.");
          ImGui::EndDisabled();
          ImGui::TreePop();
          return;
