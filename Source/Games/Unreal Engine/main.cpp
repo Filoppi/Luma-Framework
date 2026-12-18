@@ -783,7 +783,7 @@ public:
       std::optional<UE::CombineLUT::Permutation> combined_lut_shader_permutation = std::nullopt;
       bool found_combined_lut = false;
       bool found_modified_combined_lut_layout = false;
-      if (enable_hdr)
+      if (enable_hdr && post_process_engine_version.IsKnown())
       {
          if (modern_lut || grading_only_legacy_lut)
          {
@@ -1226,7 +1226,8 @@ public:
       constexpr auto pattern_grain_scale = MakeFloatsPattern(std::array{493013.0f});
 
       bool found_tonemap = false;
-      if (enable_hdr && post_process_engine_version.value >= 400)
+      // If the version is unknown, Legacy HDR can still use the game's LUT if we recognize the tonemapper.
+      if (enable_hdr && (!post_process_engine_version.IsKnown() || post_process_engine_version.value >= 400))
       {
          if (grading_only_legacy_lut)
          {

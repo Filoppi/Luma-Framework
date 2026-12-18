@@ -54,7 +54,7 @@ namespace UE::CombineLUT
 
    // Up to 4.7, the combined LUT only mixed SDR grading LUTs (16^3, 8 bit), tonemapping was done per pixel later.
    // Its shader, draw and globals didn't change from 4.0 to 4.7.
-   constexpr bool IsGradingOnlyLegacyVersion(uint32_t version) { return version <= 407; }
+   constexpr bool IsGradingOnlyLegacyVersion(uint32_t version) { return version != 0 && version <= 407; }
 
    struct Permutation
    {
