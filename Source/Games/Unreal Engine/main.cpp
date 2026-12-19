@@ -188,7 +188,7 @@ namespace
             patched_container = std::move(report->output_bytes);
       };
 
-      if (!tonemapper && HasCombinedLUTUpgrade(UE::CombineLUT::Upgrades::FixEarlyLog))
+      if (HasCombinedLUTUpgrade(UE::CombineLUT::Upgrades::FixEarlyLog))
       {
          static const std::shared_ptr<const dxp::sm5::Recipe> recipe = LoadGameRecipe(early_ue4_log_recipe);
          execute(recipe, "Early log LUT fix");
