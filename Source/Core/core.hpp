@@ -464,6 +464,11 @@ namespace
 
       bool force_disable_display_composition = false;
 
+#if DEVELOPMENT
+      // Only for debug drawing textures
+      DisplayEncodingType default_display_encoding = DisplayEncodingType::Unknown;
+#endif
+
       //
       // Samplers
       //
@@ -5020,6 +5025,10 @@ namespace
 
       CommandListData& cmd_list_data = *cmd_list->create_private_data<CommandListData>();
 
+#if DEVELOPMENT
+      cmd_list_data.display_encoding = default_display_encoding;
+#endif
+
 #if ENABLE_AUTO_CBUFFER_RESTORATION
       cmd_list_data.ClearOriginalConstantBuffers();
 #endif
@@ -5116,6 +5125,8 @@ namespace
       }
 
 #if DEVELOPMENT
+      cmd_list_data.display_encoding = default_display_encoding;
+
       //ASSERT_ONCE(cmd_list_data.is_primary || cmd_list_data.trace_draw_calls_data.empty()); // This should already be the case (no, sometimes it triggers with acceptable cases, no need to check for this until proven otherwise)
       cmd_list_data.any_draw_done = false;
       cmd_list_data.any_dispatch_done = false;
@@ -5204,7 +5215,7 @@ namespace
       cmd_list_data.is_drawing_ui = false;
 
 #if DEVELOPMENT
-      cmd_list_data.display_encoding = DisplayEncodingType::Unknown;
+      cmd_list_data.display_encoding = default_display_encoding;
 
       if (is_finish_command_list)
       {
@@ -5692,7 +5703,7 @@ namespace
 
       cmd_list_data.is_drawing_ui = false;
 #if DEVELOPMENT
-      cmd_list_data.display_encoding = DisplayEncodingType::Unknown;
+      cmd_list_data.display_encoding = default_display_encoding;
 #endif
 
       device_data.has_drawn_main_post_processing_previous = device_data.has_drawn_main_post_processing;

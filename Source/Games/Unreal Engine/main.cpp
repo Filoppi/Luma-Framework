@@ -504,6 +504,11 @@ public:
    {
       GetShaderDefineData(POST_PROCESS_SPACE_TYPE_HASH).SetDefaultValue('0');
 
+#if DEVELOPMENT
+      // Scene rendering is linear until the tonemapper
+      default_display_encoding = DisplayEncodingType::Linear;
+#endif
+
       bool force_dump_tonemap_shaders = false;
       if (reshade::get_config_value(nullptr, NAME, "DumpTonemapShaders", force_dump_tonemap_shaders))
          dump_tonemap_shaders = force_dump_tonemap_shaders;
@@ -2808,12 +2813,6 @@ public:
          // Stop the next frame from doing indirect upgrades until the tonemapper's output
          device_data.primary_command_list_data->enable_chain_indirect_texture_format_upgrades = (uint)ChainTextureFormatUpgradesType::DirectDependencies;
       }
-
-#if DEVELOPMENT
-      // Scene rendering is linear until the tonemapper
-      if (device_data.primary_command_list_data)
-         device_data.primary_command_list_data->display_encoding = DisplayEncodingType::Linear;
-#endif
    }
 
    void CleanExtraSRResources(DeviceData& device_data) override

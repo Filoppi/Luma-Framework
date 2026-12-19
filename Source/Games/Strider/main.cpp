@@ -143,6 +143,11 @@ public:
       };
       shader_defines_data.append_range(game_shader_defines_data);
 
+#if DEVELOPMENT
+      // Until tonemapping the rendering is in gamma 2.0 space ("sqrt()" encoded, even in FP16 textures, and well beyond 1).
+      default_display_encoding = DisplayEncodingType::sRGB; // Just use sRGB as it's the closest approximation for now.
+#endif
+
       luma_settings_cbuffer_index = 13;
       luma_data_cbuffer_index = 12;
 
@@ -328,11 +333,6 @@ public:
    {
       drew_tonemap = false;
       drew_pause_black_bars = false;
-#if DEVELOPMENT
-      // Until tonemapping the rendering is in gamma 2.0 space ("sqrt()" encoded, even in FP16 textures, and well beyond 1).
-      if (device_data.primary_command_list_data)
-         device_data.primary_command_list_data->display_encoding = DisplayEncodingType::sRGB; // Just use sRGB as it's the closest approximation for now.
-#endif
    }
 
    void LoadConfigs() override
