@@ -258,8 +258,7 @@ public:
          if (rtv.get() && rtv.get() != post_process_rtvs[final_post_process_copy_draws] && (size.x != uint(device_data.output_resolution.x + 0.5f) || size.y != uint(device_data.output_resolution.y + 0.5f)))
          {
             D3D11_VIEWPORT viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
-            UINT viewports_num = 1;
-            native_device_context->RSGetViewports(&viewports_num, nullptr);
+            UINT viewports_num = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
             native_device_context->RSGetViewports(&viewports_num, &viewports[0]);
             if (viewports_num == 1)
             {

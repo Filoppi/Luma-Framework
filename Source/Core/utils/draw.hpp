@@ -65,9 +65,7 @@ struct DrawStateStack
          }
          device_context->OMGetBlendState(&state->blend_state, state->blend_factor, &state->blend_sample_mask);
          device_context->IAGetPrimitiveTopology(&state->primitive_topology);
-         device_context->RSGetScissorRects(&state->scissor_rects_num, nullptr); // This will get the number of scissor rects used
          device_context->RSGetScissorRects(&state->scissor_rects_num, &state->scissor_rects[0]);
-         device_context->RSGetViewports(&state->viewports_num, nullptr); // This will get the number of viewports used
          device_context->RSGetViewports(&state->viewports_num, &state->viewports[0]);
          device_context->PSGetShaderResources(0, srv_num, &state->shader_resource_views[0]);
          if (device_context_1)
@@ -324,9 +322,9 @@ struct DrawStateStack
       UINT vs_constant_buffers_first_constant[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT] = {};
       UINT vs_constant_buffers_num_constant[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT] = {};
       D3D11_RECT scissor_rects[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
-      UINT scissor_rects_num = 0;
+      UINT scissor_rects_num = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
       D3D11_VIEWPORT viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
-      UINT viewports_num = 1;
+      UINT viewports_num = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
       com_ptr<ID3D11InputLayout> input_layout;
       com_ptr<ID3D11Buffer> vertex_buffers[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
       UINT vertex_buffer_strides[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT] = {};
@@ -441,11 +439,9 @@ void SetViewportFullscreen(ID3D11DeviceContext* device_context, uint2 size = {})
       {
          UINT scissor_rects_num = 0;
          device_context->RSGetScissorRects(&scissor_rects_num, nullptr);
-         scissor_rects_num = min(scissor_rects_num, UINT(D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE));
          if (scissor_rects_num > 0)
          {
             D3D11_RECT scissor_rects[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
-            device_context->RSGetScissorRects(&scissor_rects_num, scissor_rects);
             for (UINT i = 0; i < scissor_rects_num; ++i)
             {
                scissor_rects[i] = { 0, 0, static_cast<LONG>(size.x), static_cast<LONG>(size.y) };
@@ -456,10 +452,9 @@ void SetViewportFullscreen(ID3D11DeviceContext* device_context, uint2 size = {})
    }
 
    D3D11_VIEWPORT viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
-   UINT viewports_num = 1;
-   device_context->RSGetViewports(&viewports_num, nullptr);
-   ASSERT_ONCE(viewports_num == 1); // Possibly innocuous as long as it's > 0, but we should only ever have one viewport and one RT!
+   UINT viewports_num = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
    device_context->RSGetViewports(&viewports_num, &viewports[0]);
+   ASSERT_ONCE(viewports_num == 1); // Possibly innocuous as long as it's > 0, but we should only ever have one viewport and one RT!
    for (uint32_t i = 0; i < viewports_num; i++)
    {
       viewports[i].Width = size.x;

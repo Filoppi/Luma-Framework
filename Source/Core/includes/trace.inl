@@ -94,11 +94,10 @@ namespace Trace
          const bool show_unused_bound = show_unused_bound_resources || !reflection;
          if (stage == reshade::api::shader_stage::pixel)
          {
-            // The first call gets the number of bound rects/viewports
-            native_device_context->RSGetScissorRects(&trace_draw_call_data.scissor_count, nullptr);
+            trace_draw_call_data.scissor_count = static_cast<UINT>(std::size(trace_draw_call_data.scissor_rects));
             native_device_context->RSGetScissorRects(&trace_draw_call_data.scissor_count, trace_draw_call_data.scissor_rects);
 
-            native_device_context->RSGetViewports(&trace_draw_call_data.viewport_count, nullptr);
+            trace_draw_call_data.viewport_count = static_cast<UINT>(std::size(trace_draw_call_data.viewports));
             native_device_context->RSGetViewports(&trace_draw_call_data.viewport_count, trace_draw_call_data.viewports);
 
             com_ptr<ID3D11RasterizerState> rasterizer_state;

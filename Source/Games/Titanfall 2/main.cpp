@@ -23,8 +23,7 @@ public:
       if ((stages & reshade::api::shader_stage::pixel) != 0 && (first_swapchain_draw_call || test_index == 12 || test_index == 13) && test_index != 14) // Only needed on the first draw call seemengly
       {
          D3D11_VIEWPORT viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
-         UINT viewports_num = 1;
-         native_device_context->RSGetViewports(&viewports_num, nullptr);
+         UINT viewports_num = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
          native_device_context->RSGetViewports(&viewports_num, &viewports[0]);
          if (viewports_num == 1 && viewports[0].Width == device_data.output_resolution.x && viewports[0].Height == device_data.output_resolution.y)
          {
