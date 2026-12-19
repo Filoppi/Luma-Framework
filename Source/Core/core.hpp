@@ -5448,7 +5448,7 @@ namespace
                      Trace::debug_draw_options &= ~(uint32_t)Trace::DebugDrawTextureOptionsMask::LinearToGamma;
                      Trace::debug_draw_options &= ~(uint32_t)Trace::DebugDrawTextureOptionsMask::GammaToLinear;
                      // sRGB views already decode on sampling
-                     if (device_data.debug_draw_texture_display_encoding == DisplayEncodingType::sRGB && !IsLinearFormat(device_data.debug_draw_texture_format))
+                     if (device_data.debug_draw_texture_display_encoding == DisplayEncodingType::sRGB && !IsSRGBFormat(device_data.debug_draw_texture_format))
                      {
                         Trace::debug_draw_options |= (uint32_t)Trace::DebugDrawTextureOptionsMask::GammaToLinear;
                      }
