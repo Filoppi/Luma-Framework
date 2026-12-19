@@ -693,19 +693,24 @@ float4 CombineLUT(float3 encoded)
    float3 output = film;
 
 #if LUMA_UE_VERSION >= 501
-   bool mapOutput = !WorkingColorSpace.bIsSRGB || outputDevice != 0;
-#if LUMA_UE_VERSION >= 508
-   mapOutput = !WorkingColorSpace.bIsSRGB || OutputGamut != 0;
+   // Before 5.8 it'd only skip a useless sRGB->sRGB round trip if we were encoding with the sRGB transfer function, however the more inclusive is about the output gamut (done from 5.8)
+   bool needsOutputGamutConversion = !WorkingColorSpace.bIsSRGB || outputDevice != 0;
+#if LUMA_UE_VERSION >= 508 // Theoretically we should force this path as it fixed a bug but there's a non zero chance some games relied on that broken conversion
+   needsOutputGamutConversion = !WorkingColorSpace.bIsSRGB || OutputGamut != 0;
 #endif
 #elif LUMA_UE_VERSION >= 413
-   bool mapOutput = outputDevice != 0;
+   bool needsOutputGamutConversion = outputDevice != 0;
 #else
-   bool mapOutput = false;
+   bool needsOutputGamutConversion = false;
 #endif
-   if (mapOutput)
+   if (needsOutputGamutConversion)
    {
       float3x3 ap1ToOutput = OutputGamutMatrix();
       output = mul(ap1ToOutput, mul(WorkingToAP1(), film));
+      
+      // Prevent NaNs with negative pow below
+      if (!lumaEnabled)
+         output = max(0, output);
    }
 
    // Preserve extended gamut through gamma-space post effects; final display
