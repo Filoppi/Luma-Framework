@@ -18,6 +18,11 @@ cbuffer cb0 : register(b0)
 #define ENABLE_LUMA 1
 #endif
 
+// TODO: test with this off, it will probably look better (though we'd need to add hue restoration)
+#ifndef ENABLE_LUT_EXTRAPOLATION
+#define ENABLE_LUT_EXTRAPOLATION 1
+#endif
+
 // The no LUT branch of the tonemapper was empty, just a texture copy
 #define HAS_LUT (!_DD377C05)
 // If true, we are using a modern RGB grading lut, otherwise it's a 1D "contrast" LUT (re-applied to each channel)
@@ -110,7 +115,8 @@ void main(
     // The games uses a 32^3 LUTs packed horizontally.
     const float3 tonemappedGradedSceneColorLinear = gamma_to_linear(SampleLUT(lutTexture, s0_s, tonemappedSceneColorGamma, lutSize, true));
     const float4 gradedBlack = lutTexture.Load(int3(0, 0, 0));
-    gradedSceneColorLinear = RestorePostProcessFromBlack(gradedSceneColorLinear, tonemappedSceneColorLinear, tonemappedGradedSceneColorLinear, gamma_to_linear(gradedBlack.rgb));
+    const static float raisedBlacksCorrection = 0.5; // TODO: expose for all usages
+    gradedSceneColorLinear = RestorePostProcessFromBlack(gradedSceneColorLinear, tonemappedSceneColorLinear, tonemappedGradedSceneColorLinear, gamma_to_linear(gradedBlack.rgb), raisedBlacksCorrection);
 
     sceneColor.a = gradedBlack.a; // TODO: expand "SampleLUT" to return float4, instead of using the black sample alpha!!! It's probably unnecessary after tonemapping anyway (the LUT is all 1 on alpha)
   }
@@ -129,6 +135,41 @@ void main(
     xOffset = 0.0;
   }
   
+#if !ENABLE_LUT_EXTRAPOLATION
+
+  // Same as the "HAS_RGB_LUT" path (duplicated for now): tonemap the HDR scene to SDR, run it through the LUT, and re-apply the LUT changes onto the HDR scene
+  if (!vanilla)
+  {
+    float clipShoulderStart = MidGray;
+    float clipHighlightsHardness = 1.0; // 2 would look more similar to clipping but can be too harsh!
+    float3 tonemappedSceneColorLinear = saturate(Reinhard::ReinhardAdvanced(linearSceneColor, clipShoulderStart, FLT_MAX, 1.0, clipHighlightsHardness));
+
+#if 1
+    // Keep some of the hue the LUT gave the "clipped" SDR highlights.
+    static const float hueRestore = 0.333; // Breaks highlights due to clipping
+    static const float chromaRestore = 0.2;
+    gradedSceneColorLinear = RestoreHueAndChrominance(gradedSceneColorLinear, tonemappedSceneColorLinear, hueRestore, chromaRestore);
+#endif
+
+    // One row per channel (rows 0 1 2, out of 4)
+    float3 tonemappedGradedSceneColorGamma;
+#if 1 // Smooth the 8 bit quantization steps of the LUT (each texel is replaced by the average of its neighbors), they cause banding otherwise
+    tonemappedGradedSceneColorGamma = Sample1DLUTWithSmoothing(lutTexture, lutWidth - 1.0, linear_to_gamma(tonemappedSceneColorLinear), 0, 1, 2).rgb;
+#else // Sampled at the texel centers (vanilla used a point sampler without the half texel offset)
+    const float3 lutEncodedInput = (linear_to_gamma(tonemappedSceneColorLinear) * xScale) + xOffset;
+    tonemappedGradedSceneColorGamma.r = lutTexture.SampleLevel(s1_s, float2(lutEncodedInput.r, 0.125), 0).r;
+    tonemappedGradedSceneColorGamma.g = lutTexture.SampleLevel(s1_s, float2(lutEncodedInput.g, 0.375), 0).g;
+    tonemappedGradedSceneColorGamma.b = lutTexture.SampleLevel(s1_s, float2(lutEncodedInput.b, 0.625), 0).b;
+#endif
+    const float3 tonemappedGradedSceneColorLinear = gamma_to_linear(tonemappedGradedSceneColorGamma);
+
+    const float3 gradedBlack = float3(lutTexture.Load(int3(0, 0, 0)).r, lutTexture.Load(int3(0, 1, 0)).g, lutTexture.Load(int3(0, 2, 0)).b); // The first texel is never smoothed
+    const static float raisedBlacksCorrection = 0.5;
+    gradedSceneColorLinear = RestorePostProcessFromBlack(gradedSceneColorLinear, tonemappedSceneColorLinear, tonemappedGradedSceneColorLinear, gamma_to_linear(gradedBlack), raisedBlacksCorrection);
+  }
+
+#else // ENABLE_LUT_EXTRAPOLATION
+
   float3 lutEncodedInput = sceneColor.rgb;
   float3 lutMin = 0.0;
   float3 lutMax = 1.0;
@@ -196,7 +237,7 @@ void main(
     FixColorGradingLUTNegativeLuminance(gradedSceneColorLinear.rgb); // Fix up invalid LUT extrapolation colors (it has no concept of luminance given that it works by channel)
 
     // Fix potentially raised LUT floor
-    float3 blackFloorFixColorLinear = gradedSceneColorLinear - (gradedBlackColorLinear * (1.0 - saturate(gradedSceneColorLinear * 10.0))); // TODO: try to re-do all of this with "RestorePostProcessFromBlack", like in the "HAS_RGB_LUT" branch
+    float3 blackFloorFixColorLinear = gradedSceneColorLinear - (gradedBlackColorLinear * (1.0 - saturate(gradedSceneColorLinear * 10.0)));
     float3 blackFloorFixColorOklab = Oklab::linear_srgb_to_oklab(blackFloorFixColorLinear);
     float3 gradedSceneColorOklab = Oklab::linear_srgb_to_oklab(gradedSceneColorLinear);
     gradedSceneColorOklab.x = lerp(gradedSceneColorOklab.x, blackFloorFixColorOklab.x, 2.0 / 3.0); // Keep the hue and chrominance of the raised/tinted shadow, but restore much of the original shadow level for contrast
@@ -239,6 +280,8 @@ void main(
 
     gradedSceneColorLinear = RestoreHueAndChrominance(gradedSceneColorLinear, gradedMidGreyColorLinear, hueStrength, 0.0);
   }
+
+#endif // !ENABLE_LUT_EXTRAPOLATION
 
 #endif // HAS_RGB_LUT
 
@@ -407,4 +450,6 @@ void main(
   
   o0.xyz = gradedSceneColor;
   o0.w = sceneColor.a;
+  
+  o0 = ApplyFP16StoreRoundingCorrection(o0);
 }
