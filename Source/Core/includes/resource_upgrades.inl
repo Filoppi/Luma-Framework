@@ -298,8 +298,9 @@ std::optional<reshade::api::resource_desc> ResourceUpgradeManager::GetOptionalRe
       {
       case LUTDimensions::_1D:
       {
-         // For 1D, "texture_format_upgrades_lut_size" is the whole width (usually they extend in width)
-         type_and_size_format_filter |= format_filter && desc.type == reshade::api::resource_type::texture_1d && desc.texture.width == texture_format_upgrades_lut_size && desc.texture.height == 1 && desc.texture.depth_or_layers == 1 && desc.texture.levels == 1;
+         // For 1D, "texture_format_upgrades_lut_size" is the whole width (usually they extend in width). We allow arrays too, just in case.
+         // Some games store them in 2D textures 1 pixel tall (e.g. Strider).
+         type_and_size_format_filter |= format_filter && (desc.type == reshade::api::resource_type::texture_1d || desc.type == reshade::api::resource_type::texture_2d) && desc.texture.width == texture_format_upgrades_lut_size && desc.texture.height == 1 && desc.texture.levels == 1;
          break;
       }
       default:
