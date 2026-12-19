@@ -486,7 +486,8 @@ float3 ApplyOutputLevels(float3 color)
 {
 	const float3 OutputLevels = MappingPolynomial.xyz;
 #if ENABLE_LUMA
-	return OutputLevels.x * (color * abs(color)) + OutputLevels.y * color + OutputLevels.z;
+	// Extend the curve linearly past +/-1 so the quadratic term can't reverse HDR highlights.
+	return OutputLevels.x * (color * min(abs(color), 1.0)) + OutputLevels.y * color + OutputLevels.z;
 #else
    return OutputLevels.x * (color * color) + OutputLevels.y * color + OutputLevels.z;
 #endif
