@@ -676,15 +676,22 @@ namespace Trace
       }
 
       // Moves the entries queued on this thread for "native_device_context" into its trace at "index" (the other contexts' are dropped), and returns how many.
-      // Expects the trace mutexes locked.
-      size_t MoveQueued(CommandListData::TraceEntries& trace_draw_calls_data, ID3D11DeviceContext* native_device_context, size_t index = SIZE_MAX)
+      size_t MoveQueued(CommandListData::TraceEntries& trace_draw_calls_data, ID3D11DeviceContext* native_device_context, size_t index = SIZE_MAX, size_t before_last_index = SIZE_MAX, size_t* before_last_count = nullptr)
       {
          const size_t first_index = (std::min)(index, trace_draw_calls_data.size());
+         const size_t first_before_last_index = (std::min)({before_last_index, first_index, trace_draw_calls_data.empty() ? size_t(0) : trace_draw_calls_data.size() - 1});
          std::erase_if(queued_entries, [native_device_context](const TraceDrawCallData& entry)
             { return entry.command_list.get() != native_device_context; });
-         trace_draw_calls_data.insert(trace_draw_calls_data.begin() + first_index, std::make_move_iterator(queued_entries.begin()), std::make_move_iterator(queued_entries.end()));
+         const auto after_begin = std::stable_partition(queued_entries.begin(), queued_entries.end(), [](const TraceDrawCallData& entry)
+            { return entry.custom_before_last; });
+         const size_t moved_before_last = after_begin - queued_entries.begin();
+         // The "before last" ones go first, they are never after "first_index", which then moves along
+         trace_draw_calls_data.insert(trace_draw_calls_data.begin() + first_before_last_index, std::make_move_iterator(queued_entries.begin()), std::make_move_iterator(after_begin));
+         trace_draw_calls_data.insert(trace_draw_calls_data.begin() + first_index + moved_before_last, std::make_move_iterator(after_begin), std::make_move_iterator(queued_entries.end()));
          const size_t count = queued_entries.size();
          queued_entries.clear();
+         if (before_last_count)
+            *before_last_count = moved_before_last;
          return count;
       }
 
@@ -910,7 +917,7 @@ namespace Trace
       secondary_cmd_list_data.trace_draw_calls_data.clear(); // Clear the command list where the data was from (given it was moved to the other one)
    }
 
-   void Marker(ID3D11DeviceContext* native_device_context, const char* name, ID3D11DeviceChild* target)
+   void Marker(ID3D11DeviceContext* native_device_context, const char* name, ID3D11DeviceChild* target, bool before_last)
    {
       if (!running)
          return;
@@ -918,6 +925,7 @@ namespace Trace
       trace_draw_call_data.type = TraceDrawCallData::TraceDrawCallType::Custom;
       trace_draw_call_data.command_list = native_device_context;
       trace_draw_call_data.custom_name = name;
+      trace_draw_call_data.custom_before_last = before_last;
       // Re-use the RTV data for simplicity (this is hardcoded to be read by "TraceDrawCallData::TraceDrawCallType::Custom" in imgui)
       if (com_ptr<ID3D11View> view; target && SUCCEEDED(target->QueryInterface(&view)))
       {
@@ -1298,10 +1306,15 @@ namespace Trace
          else if (entry.pipeline_handle == cmd_list_data.pipeline_state_original_vertex_shader.handle) entry.drawn_origin = Shader::GetShaderOrigin(cmd_list_data, reshade::api::shader_stage::vertex);
          else if (entry.pipeline_handle == cmd_list_data.pipeline_state_original_pixel_shader.handle) entry.drawn_origin = Shader::GetShaderOrigin(cmd_list_data, reshade::api::shader_stage::pixel);
       }
+      // The "before last" entries go before the game draw either way (it's the entry recorded last)
       if (draw_went_through)
-         first += MoveQueued(entries, native_device_context, first);
+         first += MoveQueued(entries, native_device_context, first, first);
       else
-         MoveQueued(entries, native_device_context);
+      {
+         size_t before_last_count = 0;
+         MoveQueued(entries, native_device_context, SIZE_MAX, first, &before_last_count);
+         first += before_last_count;
+      }
    }
 
    GameDraw BeginGameDraw(CommandListData& cmd_list_data, DeviceData& device_data, ID3D11DeviceContext* native_device_context, bool is_dispatch)

@@ -261,6 +261,7 @@ struct TraceDrawCallData
    // Luma passes ("Trace::CustomDraw()"): the stage whose state was recorded (none for markers), and its "native_shaders_definitions" key
    reshade::api::shader_stage custom_stage = reshade::api::shader_stage(0);
    uint32_t custom_shader_hash = 0;
+   bool custom_before_last = false;
 };
 
 // Frame capture entries (DEVELOPMENT only, the calls compile to nothing otherwise), implemented in "trace.inl".
@@ -379,8 +380,10 @@ namespace Trace
    // From a draw callback, the entry goes before the game draw's ones if the draw went through (it ran after), after them otherwise (the pass replaced it).
    void CustomDraw(ID3D11DeviceContext* native_device_context, const char* name, UINT vertex_count);
    void CustomDispatch(ID3D11DeviceContext* native_device_context, const char* name, UINT thread_group_count_x, UINT thread_group_count_y, UINT thread_group_count_z);
-   // An entry with a name (and a target view or resource) only: a phase marker, or a pass without state of its own (e.g. SR)
-   void Marker(ID3D11DeviceContext* native_device_context, const char* name, ID3D11DeviceChild* target = nullptr);
+   // An entry with a name (and a target view or resource) only: a phase marker, or a pass without state of its own (e.g. SR).
+   // With "before_last", it goes before the entry recorded last (e.g. a marker for something Luma did ahead of the game draw being processed):
+   // from a draw callback that's the game draw (all of its entries), whether it went through or not, otherwise the last entry in the trace.
+   void Marker(ID3D11DeviceContext* native_device_context, const char* name, ID3D11DeviceChild* target = nullptr, bool before_last = false);
    // From a draw callback that changed what the game draw binds (e.g. a texture swapped for its own) and lets it draw: records the views, cbuffers
    // and samplers that were added, replaced or unbound on the draw's entries, next to the ones the game bound.
    void UpdateDraw(CommandListData& cmd_list_data, DeviceData& device_data, ID3D11DeviceContext* native_device_context);
@@ -451,7 +454,7 @@ namespace Trace
 #else
    inline void CustomDraw(ID3D11DeviceContext*, const char*, UINT) {}
    inline void CustomDispatch(ID3D11DeviceContext*, const char*, UINT, UINT, UINT) {}
-   inline void Marker(ID3D11DeviceContext*, const char*, ID3D11DeviceChild* = nullptr) {}
+   inline void Marker(ID3D11DeviceContext*, const char*, ID3D11DeviceChild* = nullptr, bool = false) {}
    inline void UpdateDraw(CommandListData&, DeviceData&, ID3D11DeviceContext*) {}
    inline void Annotate(CommandListData&, std::string_view, std::optional<int64_t> = std::nullopt) {}
 #endif

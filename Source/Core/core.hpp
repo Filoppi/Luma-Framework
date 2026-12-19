@@ -5978,7 +5978,7 @@ namespace
                   do_ui = true;
 
 #if DEVELOPMENT
-                  Trace::Marker(native_device_context, "Redirect UI", rtv.get());
+                  Trace::Marker(native_device_context, "Redirect UI", rtv.get(), true);
 #endif
                }
                else if (rtv == ui_texture_rtv_const)
