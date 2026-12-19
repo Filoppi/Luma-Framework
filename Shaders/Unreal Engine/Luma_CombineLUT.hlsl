@@ -726,7 +726,7 @@ float4 CombineLUT(float3 encoded)
       else if (outputDevice == 1)
          output = LinearTo709(output);
       else if (outputDevice == 2)
-         output = pow(0, InverseGamma.z);
+         output = pow(output, InverseGamma.z);
 
       output *= outputSign;
    }
