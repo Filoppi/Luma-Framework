@@ -5447,8 +5447,9 @@ namespace
                   {
                      Trace::debug_draw_options &= ~(uint32_t)Trace::DebugDrawTextureOptionsMask::LinearToGamma;
                      Trace::debug_draw_options &= ~(uint32_t)Trace::DebugDrawTextureOptionsMask::GammaToLinear;
-                     // sRGB views already decode on sampling
-                     if (device_data.debug_draw_texture_display_encoding == DisplayEncodingType::sRGB && !IsSRGBFormat(device_data.debug_draw_texture_format))
+                     // sRGB views already decode on sampling, and if they were upgraded to FLOAT render targets, they would have usually also been written and read as linear,
+                     // so just set it as "DisplayEncodingType::Linear" for these cases, and as sRGB when it wasn't automatically converted through views.
+                     if (device_data.debug_draw_texture_display_encoding == DisplayEncodingType::sRGB)
                      {
                         Trace::debug_draw_options |= (uint32_t)Trace::DebugDrawTextureOptionsMask::GammaToLinear;
                      }
