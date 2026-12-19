@@ -10,7 +10,7 @@
 #   T = min(T, s) + s * ln(max(1 + a * (T / s - 1), 1)) / a (equivalent to the branch in the HLSL version)
 #   rY = bloom * exposure + T
 # Strength "a" 2 and shoulder start "s" 1 are baked in the immediates below ("a / s", "1 - a" and "s * ln(2) / a", as "log" is base 2).
-# The Unreal plugin runs this on the tonemappers it finds, if "ENABLE_HIGHLIGHTS_SOFTENING" is on (always in SDR) (never on other shaders).
+# The Unreal plugin runs this on the tonemappers it finds, if "ENABLE_HIGHLIGHTS_SOFTENING" is on (never on other shaders).
 version: 1
 env:
   enabled: true
