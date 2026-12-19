@@ -470,6 +470,17 @@ float4 main(float4 screen : TEXCOORD0, float4 filterUV : TEXCOORD1, float2 pixel
    bloomTint += Dirt.Sample(DirtSampler, screenUV.zw).rgb * DirtMaskColorAndIntensity;
 #endif
    float3 bloom = Bloom.Sample(BloomSampler, bloomUV).rgb * SceneNormalizationFactor * bloomTint;
+#if ENABLE_HIGHLIGHTS_SOFTENING
+   {
+#if GAME_BULLETSTORM
+      const float exposure = Exposure; // Applied later, in "TonemapAndEncode()"
+#else
+      const float exposure = 1.0;
+#endif
+      if (exposure > 0.0)
+         sceneColor = LumaHDR::SoftenHighlights(sceneColor * exposure) / exposure;
+   }
+#endif // ENABLE_HIGHLIGHTS_SOFTENING
    sceneColor += bloom * bloomWeight;
 #endif // ENABLE_BLOOM
 #endif // GAME_SHADOWS_OF_THE_DAMNED

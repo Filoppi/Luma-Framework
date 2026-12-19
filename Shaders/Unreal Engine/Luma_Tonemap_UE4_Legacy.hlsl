@@ -316,7 +316,23 @@ float4 main(float4 uvAndScreen : TEXCOORD0, float3 exposureAndVignette : TEXCOOR
 #if UE4_HAS(BLOOM)
    float2 dirtUV = uvAndScreen.zw * float2(0.5, -0.5) + 0.5;
    float3 dirt = DirtMask.Sample(DirtSampler, dirtUV).rgb * DirtTintExposure.rgb;
-   sceneColor += BloomTexture.Sample(BloomSampler, uv).rgb * (BloomTint + dirt);
+   float3 bloomColor = BloomTexture.Sample(BloomSampler, uv).rgb * (BloomTint + dirt);
+#if ENABLE_HIGHLIGHTS_SOFTENING
+   {
+      // Exposure is applied after the bloom (see below), and SDR white only means something after it
+#if UE4_VERTEX_EXPOSURE
+      float exposure = exposureAndVignette.x;
+#else
+      float exposure = DirtTintExposure.w;
+#endif
+#if GAME_ETHAN_CARTER_REDUX
+      exposure *= SceneTint.w;
+#endif
+      if (exposure > 0.0)
+         sceneColor = LumaHDR::SoftenHighlights(sceneColor * exposure) / exposure;
+   }
+#endif // ENABLE_HIGHLIGHTS_SOFTENING
+   sceneColor += bloomColor;
 #endif // BLOOM
 
 #if GAME_ETHAN_CARTER_REDUX

@@ -11,6 +11,11 @@
 #include "../../Includes/Reinhard.hlsl"
 #include "../../Includes/Spectre.hlsl"
 
+// Compresses the scene highlights before bloom is added, to reduce segmentation around strong highlights that suddenly end
+#ifndef ENABLE_HIGHLIGHTS_SOFTENING
+#define ENABLE_HIGHLIGHTS_SOFTENING 1
+#endif // ENABLE_HIGHLIGHTS_SOFTENING
+
 namespace LumaHDR
 {
 // Restores part of the SDR curve's hue and chroma on its HDR extension (both in ACES AP1), more the higher the peak is.
@@ -90,6 +95,20 @@ float3 ExtendLinearShoulderHDR(float3 color, float3 tonemappedColor, float slope
    if (encodingGamma != 1.0)
       hdr = linear_to_gamma(hdr, GCT_POSITIVE, encodingGamma);
    return lerp(tonemappedColor, hdr, step(inputPivot, color));
+}
+
+// Compresses the scene highlights (linear, post exposure, 1 being ~SDR white) before bloom is added, to avoid the segmentation (stepped edges) around strong lights:
+// in SDR their cores clipped, so they blended smoothly into their bloom halo, while in HDR they keep going way brighter than the halo.
+// The bloom was generated from the uncompressed scene, so it keeps its full strength.
+// Per channel log curve, "s + s * ln(1 + a * (x / s - 1)) / a" above the shoulder start "s": it starts with a slope of 1 (smooth with the uncompressed values below),
+// and has no max, so the display peak is still reachable (the tonemapper compresses the scene+bloom sum to it later).
+// Strength: ~0 is no compression, 1 maps 4x SDR white to 2.4x and 10x to 3.3x, 2 maps 4x to 2x and 10x to 2.5x. The shoulder start is linear, post exposure, 1 being SDR white.
+//
+// Note: Mirrored in the "UE_HighlightsSoftening" recipe, for the UE 4.8+ tonemappers (that are patched instead of replaced), which has these defaults baked in.
+float3 SoftenHighlights(float3 color, float strength = 2.0, float shoulderStart = 1.0)
+{
+   const float3 compressedColor = shoulderStart + (shoulderStart * log(1.0 + (strength * ((color / shoulderStart) - 1.0))) / strength);
+   return (color > shoulderStart) ? compressedColor : color;
 }
 } // namespace LumaHDR
 

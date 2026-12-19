@@ -88,6 +88,8 @@ namespace
 
    constexpr char early_ue4_log_recipe[] = "PS/UE4_EarlyLogFix.recipe.yml";
    constexpr char post_tonemap_output_clamp_recipe[] = "PS/UE_PostTonemapOutputClamp.recipe.yml";
+   constexpr char highlights_softening_recipe[] = "PS/UE_HighlightsSoftening.recipe.yml";
+   constexpr uint32_t ENABLE_HIGHLIGHTS_SOFTENING_HASH = char_ptr_crc32("ENABLE_HIGHLIGHTS_SOFTENING");
 
 #if LUMA_USE_DXP
    // Loads one of this game's recipes ("Recipes" folder), they are read once and reused (executing them is thread safe)
@@ -162,26 +164,45 @@ namespace
       return scales != 0;
    }
 
-   std::unique_ptr<std::byte[]> PatchEarlyUE4CombinedLUTLog(size_t& size, const std::byte* shader_container, size_t shader_container_size)
+   // Runs the DXP recipes on a combined LUT ("tonemapper" false) or on a tonemapper ("tonemapper" true), in order, each on the output of the previous one.
+   // Returns the patched bytecode (without the container), or nullptr if nothing was patched.
+   std::unique_ptr<std::byte[]> PatchTonemapRecipes(size_t& size, const std::byte* shader_container, size_t shader_container_size, bool tonemapper)
    {
 #if LUMA_USE_DXP
-      if (!HasCombinedLUTUpgrade(UE::CombineLUT::Upgrades::FixEarlyLog) || !shader_container || shader_container_size == 0)
+      if (!shader_container || shader_container_size == 0)
          return nullptr;
 
-      static const std::shared_ptr<const dxp::sm5::Recipe> recipe = LoadGameRecipe(early_ue4_log_recipe);
-      if (!recipe)
-         return nullptr;
-
-      auto report = recipe->Execute(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(shader_container), shader_container_size));
-      if (!report)
+      std::vector<uint8_t> patched_container;
+      const auto execute = [&](const std::shared_ptr<const dxp::sm5::Recipe>& recipe, const char* description)
       {
-         reshade::log::message(reshade::log::level::warning, std::format("UE: Early log LUT fix recipe failed: {}", report.error()).c_str());
-         return nullptr;
+         if (!recipe)
+            return;
+         const std::span<const uint8_t> input = patched_container.empty() ? std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(shader_container), shader_container_size) : std::span<const uint8_t>(patched_container);
+         auto report = recipe->Execute(input);
+         if (!report)
+         {
+            reshade::log::message(reshade::log::level::warning, std::format("UE: {} recipe failed: {}", description, report.error()).c_str());
+            return;
+         }
+         if (report->modified && !report->output_bytes.empty())
+            patched_container = std::move(report->output_bytes);
+      };
+
+      if (!tonemapper && HasCombinedLUTUpgrade(UE::CombineLUT::Upgrades::FixEarlyLog))
+      {
+         static const std::shared_ptr<const dxp::sm5::Recipe> recipe = LoadGameRecipe(early_ue4_log_recipe);
+         execute(recipe, "Early log LUT fix");
       }
-      if (!report->modified || report->output_bytes.empty())
+      // Defined on boot.
+      if (tonemapper && GetShaderDefineData(ENABLE_HIGHLIGHTS_SOFTENING_HASH).editable_data.GetNumericalValue() != 0)
+      {
+         static const std::shared_ptr<const dxp::sm5::Recipe> recipe = LoadGameRecipe(highlights_softening_recipe);
+         execute(recipe, "Highlights softening");
+      }
+      if (patched_container.empty())
          return nullptr;
 
-      const Patch::ByteCodeView view = Patch::FindShaderByteCode(report->output_bytes.data(), report->output_bytes.size());
+      const Patch::ByteCodeView view = Patch::FindShaderByteCode(patched_container.data(), patched_container.size());
       if (!view.valid)
          return nullptr;
       auto new_code = std::make_unique<std::byte[]>(view.bytecode_size);
@@ -528,19 +549,9 @@ public:
          std::vector<ShaderDefineData> game_shader_defines_data = {
             {"ENABLE_LUMA", '1', true, false, "Non Legacy HDR only: Allow disabling the mod's improvements to the game's look", 1},
             {"LEGACY_HDR_TONEMAP_TYPE", '2', true, false, "Legacy UE4+ HDR only:\n0 - Vanilla SDR\n1 - Pumbo AdvancedAutoHDR\n2 - Luma HDR (Vanilla+) (Suggested)\n3 - Raw/Untonemapped", 3},
+            {"ENABLE_HIGHLIGHTS_SOFTENING", '1', true, false, "Fixes visible steps around strong lights that burn through bloom. It will soften the scene highlights before adding bloom to smooth it all (e.g. light bulbs, neons, particles).\nThis problem never appeared in SDR as it'd clip before you could see it.\nOn UE 4.8+, changing this requires a restart.", 1},
          };
          shader_defines_data.append_range(game_shader_defines_data);
-
-         // Keep the saved value when upgrading from the old define name.
-         const size_t define_index = shader_defines_data.size() - 1;
-         const auto config_key = std::format("{}{}Name", define_index < 10 ? "Define#" : "Define", define_index);
-         char saved_name[SHADER_DEFINES_MAX_NAME_LENGTH] = {};
-         size_t saved_name_size = sizeof(saved_name);
-         if (reshade::get_config_value(nullptr, NAME_ADVANCED_SETTINGS.c_str(), config_key.c_str(), saved_name, &saved_name_size) &&
-             std::strcmp(saved_name, "TONEMAP_TYPE") == 0)
-         {
-            reshade::set_config_value(nullptr, NAME_ADVANCED_SETTINGS.c_str(), config_key.c_str(), "LEGACY_HDR_TONEMAP_TYPE");
-         }
       }
 
       native_shaders_definitions.emplace(CompileTimeStringHash("Decode MVs PS"), ShaderDefinition{"Luma_MotionVec_UE4_Decode", reshade::api::pipeline_subobject_type::pixel_shader});
@@ -574,7 +585,7 @@ public:
                // Pick the requested LUT upgrades the engine version supports
                {
                   UE::CombineLUT::Upgrades supported_upgrades = UE::CombineLUT::Upgrades::None;
-                  if (LUMA_USE_DXP && post_process_engine_version.value <= 415) // The LUT decoders and their consumers are patched through DXP (see "PatchEarlyUE4CombinedLUTLog()")
+                  if (LUMA_USE_DXP && post_process_engine_version.value <= 415) // The LUT decoders and their consumers are patched through DXP (see "PatchTonemapRecipes()")
                      supported_upgrades = supported_upgrades | UE::CombineLUT::Upgrades::FixEarlyLog;
                   // Increasing the LUT size (precision) is always supported because we
                   // both override the engine "r.LUT.Size" cvar for the LUT size (available from 4.8), and up to (including) 5.1,
@@ -647,14 +658,15 @@ public:
 #if LUMA_HAS_RECIPE_PROVIDERS
    void OnInitDevice(ID3D11Device* native_device, DeviceData& device_data) override
    {
-      // The early log fix recipe is run by "PatchEarlyUE4CombinedLUTLog()", on the shaders it can pair, never let the generic recipe providers run it on everything
       dxp::PatchOptions options;
       options.SetEnv("enabled", false);
       Patch::SetOptions(device_data, CompileTimeStringHash(early_ue4_log_recipe), std::move(options));
-      // The post tonemap output clamps are only relevant in HDR (see "OnDrawOrDispatchCustomPipeline()")
       dxp::PatchOptions post_tonemap_options;
-      post_tonemap_options.SetEnv("enabled", remove_post_tonemap_output_clamps && enable_hdr);
+      post_tonemap_options.SetEnv("enabled", remove_post_tonemap_output_clamps && enable_hdr); // Filter conditions here as this one is applied globally, not manually
       Patch::SetOptions(device_data, CompileTimeStringHash(post_tonemap_output_clamp_recipe), std::move(post_tonemap_options));
+      dxp::PatchOptions highlights_softening_options;
+      highlights_softening_options.SetEnv("enabled", false);
+      Patch::SetOptions(device_data, CompileTimeStringHash(highlights_softening_recipe), std::move(highlights_softening_options));
    }
 #endif
 
@@ -939,7 +951,7 @@ public:
          }
 
          // Fix the early UE4 log LUT encoding first (it adds instructions), the in-place patches below then run on its output
-         std::unique_ptr<std::byte[]> new_code = PatchEarlyUE4CombinedLUTLog(size, shader_object, shader_object_size);
+         std::unique_ptr<std::byte[]> new_code = PatchTonemapRecipes(size, shader_object, shader_object_size, false);
          const std::byte* source_code = new_code ? new_code.get() : code;
 
          // Don't divide the LUT output by 1.05, the tonemappers were patched to not multiply it back.
@@ -1311,8 +1323,8 @@ public:
          shader_lock.unlock();
          reshade::log::message(reshade::log::level::info, std::format("UE: {} 0x{:08X}", shader_name, shader_hash).c_str());
 
-         // Fix the early UE4 log LUT encoding first (it adds instructions), the in-place patches below then run on its output
-         std::unique_ptr<std::byte[]> new_code = PatchEarlyUE4CombinedLUTLog(size, shader_object, shader_object_size);
+         // Fix the early UE4 log LUT encoding and soften the highlights first (they add instructions), the in-place patches below then run on their output
+         std::unique_ptr<std::byte[]> new_code = PatchTonemapRecipes(size, shader_object, shader_object_size, true);
          const std::byte* source_code = new_code ? new_code.get() : code;
 
          // Always correct the wrong luminance calculations and sRGB encode/decode to not clip near black detail.
