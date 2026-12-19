@@ -9,7 +9,7 @@
 #   T = scene * ColorScale0 * exposure
 #   T = min(T, s) + s * ln(max(1 + a * (T / s - 1), 1)) / a (equivalent to the branch in the HLSL version)
 #   rY = bloom * exposure + T
-# Strength "a" 2 and shoulder start "s" 1 are baked in the immediates below ("a / s", "1 - a" and "s * ln(2) / a", as "log" is base 2).
+# Strength "a" 0.85 and shoulder start "s" 1.35 are baked in the immediates below ("a / s", "1 - a" and "s * ln(2) / a", as "log" is base 2).
 # The Unreal plugin runs this on the tonemappers it finds, if "ENABLE_HIGHLIGHTS_SOFTENING" is on (never on other shaders).
 version: 1
 env:
@@ -78,8 +78,8 @@ steps:
           operands:
             - {type: temp, handle: {name: softening_log}, components: {selection_mode: mask, value: xyzw}}
             - {type: temp, handle: {name: softened_scene}, components: {selection_mode: swizzle, value: xyzw}}
-            - {type: immediate32, immediates_f32: [2.0, 2.0, 2.0, 2.0]}
-            - {type: immediate32, immediates_f32: [-1.0, -1.0, -1.0, -1.0]}
+            - {type: immediate32, immediates_f32: [0.62962963, 0.62962963, 0.62962963, 0.62962963]}
+            - {type: immediate32, immediates_f32: [0.15, 0.15, 0.15, 0.15]}
         - opcode: max
           operands:
             - {type: temp, handle: {name: softening_log}, components: {selection_mode: mask, value: xyzw}}
@@ -93,12 +93,12 @@ steps:
           operands:
             - {type: temp, handle: {name: softened_scene}, components: {selection_mode: mask, value: xyzw}}
             - {type: temp, handle: {name: softened_scene}, components: {selection_mode: swizzle, value: xyzw}}
-            - {type: immediate32, immediates_f32: [1.0, 1.0, 1.0, 1.0]}
+            - {type: immediate32, immediates_f32: [1.35, 1.35, 1.35, 1.35]}
         - opcode: mad
           operands:
             - {type: temp, handle: {name: softened_scene}, components: {selection_mode: mask, value: xyzw}}
             - {type: temp, handle: {name: softening_log}, components: {selection_mode: swizzle, value: xyzw}}
-            - {type: immediate32, immediates_f32: [0.34657359, 0.34657359, 0.34657359, 0.34657359]}
+            - {type: immediate32, immediates_f32: [1.10088082, 1.10088082, 1.10088082, 1.10088082]}
             - {type: temp, handle: {name: softened_scene}, components: {selection_mode: swizzle, value: xyzw}}
         # The exposure wasn't applied to the bloom yet
         - opcode: mad

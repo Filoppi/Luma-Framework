@@ -105,7 +105,7 @@ float3 ExtendLinearShoulderHDR(float3 color, float3 tonemappedColor, float slope
 // Strength: ~0 is no compression, 1 maps 4x SDR white to 2.4x and 10x to 3.3x, 2 maps 4x to 2x and 10x to 2.5x. The shoulder start is linear, post exposure, 1 being SDR white.
 //
 // Note: Mirrored in the "UE_HighlightsSoftening" recipe, for the UE 4.8+ tonemappers (that are patched instead of replaced), which has these defaults baked in.
-float3 SoftenHighlights(float3 color, float strength = 2.0, float shoulderStart = 1.0)
+float3 SoftenHighlights(float3 color, float strength = 0.85, float shoulderStart = 1.35)
 {
    const float3 compressedColor = shoulderStart + (shoulderStart * log(1.0 + (strength * ((color / shoulderStart) - 1.0))) / strength);
    return (color > shoulderStart) ? compressedColor : color;
