@@ -727,6 +727,12 @@ namespace
    }
 }
 
+// Target roughly 1080 AO rows at 4K and 8K, independently of aspect ratio.
+static UINT XeGTAOScale(UINT height)
+{
+   return height >= 4320 ? 4u : height >= 2160 ? 2u : 1u;
+}
+
 // XeGTAO's intermediate textures, kept across frames
 struct XeGTAOPassData
 {
@@ -868,7 +874,7 @@ public:
           scene_desc.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D || scene_desc.Texture2D.MipSlice != 0)
          return false;
 
-      // Skip reflections and partial views. The final pass reads one AO texel per scene pixel.
+      // Skip reflections and partial views. The final pass resolves visibility at scene resolution.
       uint4 depth_size, scene_size;
       DXGI_FORMAT format;
       GetResourceInfo(depth.get(), depth_size, format);
@@ -883,7 +889,8 @@ public:
          return false;
 
       auto& ao = GetGameDeviceData(device_data).xegtao;
-      if (!UpdateXeGTAOResources(device, ao, width, height))
+      const UINT scale = XeGTAOScale(height);
+      if (!UpdateXeGTAOResources(device, ao, (width + scale - 1) / scale, (height + scale - 1) / scale))
          return false;
       if (!ao.apply_blend_state)
       {
@@ -916,8 +923,8 @@ public:
 
       const auto dispatch = [&](ID3D11ComputeShader* cs, const char* name, ID3D11ShaderResourceView* input, ID3D11UnorderedAccessView* const* outputs, UINT count, UINT tile_width, UINT tile_height)
       {
-         const UINT groups_x = (width + tile_width - 1) / tile_width;
-         const UINT groups_y = (height + tile_height - 1) / tile_height;
+         const UINT groups_x = (ao.width + tile_width - 1) / tile_width;
+         const UINT groups_y = (ao.height + tile_height - 1) / tile_height;
          context->CSSetShader(cs, nullptr, 0);
          context->CSSetShaderResources(0, 1, &input);
          context->CSSetUnorderedAccessViews(0, count, outputs, nullptr);
@@ -935,13 +942,18 @@ public:
       ID3D11UnorderedAccessView* const main_uav = ao.main_pass_uav.get();
       ID3D11UnorderedAccessView* const denoise_uav = ao.denoise_pass1_uav.get();
       dispatch(prefilter.get(), "XeGTAO Prefilter Depths", depth.get(), mips, XE_GTAO_DEPTH_MIP_LEVELS, 16, 16);
+      // The main pass measures occluders in scene pixels
+      ID3D11ShaderResourceView* const scene_depth = depth.get();
+      context->CSSetShaderResources(1, 1, &scene_depth);
       dispatch(main_pass.get(), "XeGTAO Main", ao.prefilter_depths_srv.get(), &main_uav, 1, XE_GTAO_NUMTHREADS_X, XE_GTAO_NUMTHREADS_Y);
       dispatch(denoise1.get(), "XeGTAO Denoise 1", ao.main_pass_srv.get(), &denoise_uav, 1, XE_GTAO_NUMTHREADS_X * 2, XE_GTAO_NUMTHREADS_Y);
       // Luma: The remasters have no native AO target. Reuse the main pass texture for the final visibility.
       dispatch(denoise2.get(), "XeGTAO Denoise 2", ao.denoise_pass1_srv.get(), &main_uav, 1, XE_GTAO_NUMTHREADS_X * 2, XE_GTAO_NUMTHREADS_Y);
       compute_state.Restore(context);
 
-      DrawCustomPixelShader(context, device_data.default_depth_stencil_state.get(), ao.apply_blend_state.get(), nullptr, vs.get(), ps.get(),
+      const std::array depth_srvs = { depth.get(), ao.prefilter_depths_srv.get() };
+      context->PSSetShaderResources(1, 2, depth_srvs.data());
+      DrawCustomPixelShader(context, device_data.default_depth_stencil_state.get(), ao.apply_blend_state.get(), sampler, vs.get(), ps.get(),
          ao.main_pass_srv.get(), scene.get(), width, height, false, "XeGTAO Apply");
       graphics_state.Restore(context);
       return true;
@@ -1018,6 +1030,11 @@ public:
          native_shaders_definitions.emplace(CompileTimeStringHash("BS XeGTAO Main Pass CS"), ShaderDefinition{ source, reshade::api::pipeline_subobject_type::compute_shader, nullptr, "main_pass_cs" });
          native_shaders_definitions.emplace(CompileTimeStringHash("BS XeGTAO Denoise Pass 1 CS"), ShaderDefinition{ source, reshade::api::pipeline_subobject_type::compute_shader, nullptr, "denoise_pass_cs", { { "XE_GTAO_FINAL_APPLY", "0" } } });
          native_shaders_definitions.emplace(CompileTimeStringHash("BS XeGTAO Denoise Pass 2 CS"), ShaderDefinition{ source, reshade::api::pipeline_subobject_type::compute_shader, nullptr, "denoise_pass_cs", { { "XE_GTAO_FINAL_APPLY", "1" } } });
+         if (bioshock_game == BioShockGame::BioShock_Infinite)
+         {
+            native_shaders_definitions.emplace(CompileTimeStringHash("BSI XeGTAO Reduced Denoise CS"), ShaderDefinition{ source, reshade::api::pipeline_subobject_type::compute_shader, nullptr, "denoise_pass_cs", { { "XE_GTAO_FINAL_APPLY", "2" } } });
+            native_shaders_definitions.emplace(CompileTimeStringHash("BSI XeGTAO Upsample CS"), ShaderDefinition{ source, reshade::api::pipeline_subobject_type::compute_shader, nullptr, "upsample_cs", { { "XE_GTAO_FINAL_APPLY", "1" } } });
+         }
       }
 
       // Luma bloom
@@ -1490,12 +1507,16 @@ public:
             ID3D11ComputeShader* const cs_prefilter_depths = get_compute_shader(CompileTimeStringHash("BS XeGTAO Prefilter Depths CS"));
             ID3D11ComputeShader* const cs_main_pass = get_compute_shader(CompileTimeStringHash("BS XeGTAO Main Pass CS"));
             ID3D11ComputeShader* const cs_denoise_pass1 = get_compute_shader(CompileTimeStringHash("BS XeGTAO Denoise Pass 1 CS"));
-            ID3D11ComputeShader* const cs_denoise_pass2 = get_compute_shader(CompileTimeStringHash("BS XeGTAO Denoise Pass 2 CS"));
-            const UINT width = UINT(device_data.output_resolution.x);
-            const UINT height = UINT(device_data.output_resolution.y);
+            const UINT output_width = UINT(device_data.output_resolution.x);
+            const UINT output_height = UINT(device_data.output_resolution.y);
+            const UINT scale = XeGTAOScale(output_height);
+            const UINT width = (output_width + scale - 1) / scale;
+            const UINT height = (output_height + scale - 1) / scale;
+            ID3D11ComputeShader* const cs_denoise_pass2 = get_compute_shader(scale > 1 ? CompileTimeStringHash("BSI XeGTAO Reduced Denoise CS") : CompileTimeStringHash("BS XeGTAO Denoise Pass 2 CS"));
+            ID3D11ComputeShader* const cs_upsample = scale > 1 ? get_compute_shader(CompileTimeStringHash("BSI XeGTAO Upsample CS")) : nullptr;
             auto& xegtao = game_device_data.xegtao;
             // The shaders compile asynchronously: until they are ready (or if the textures can't be created), the vanilla AO runs, its denoise passes included
-            if (cs_prefilter_depths && cs_main_pass && cs_denoise_pass1 && cs_denoise_pass2 && device_data.sampler_state_point && UpdateXeGTAOResources(native_device, xegtao, width, height))
+            if (cs_prefilter_depths && cs_main_pass && cs_denoise_pass1 && cs_denoise_pass2 && (scale == 1 || cs_upsample) && device_data.sampler_state_point && UpdateXeGTAOResources(native_device, xegtao, width, height))
             {
                // Original binds:
                // t0 - depth - r32f
@@ -1509,6 +1530,13 @@ public:
                native_device_context->CSGetUnorderedAccessViews(0, 1, uav_original.put());
                ComPtr<ID3D11ShaderResourceView> srv_normal;
                native_device_context->CSGetShaderResources(1, 1, srv_normal.put());
+
+               ComPtr<ID3D11ShaderResourceView> scene_depth, original_srv2;
+               if (scale > 1)
+               {
+                  native_device_context->CSGetShaderResources(0, 1, scene_depth.put());
+                  native_device_context->CSGetShaderResources(2, 1, original_srv2.put());
+               }
 
                // Luma: Clamp the depth taps at screen edges without interpolating across depth discontinuities.
                ComPtr<ID3D11SamplerState> original_sampler;
@@ -1573,7 +1601,11 @@ public:
                //
 
                // Bindings.
-               native_device_context->CSSetUnorderedAccessViews(0, 1, &uav_original, nullptr);
+               // At reduced resolution, reuse the main AO texture and resolve into the game's UAV afterwards.
+               ID3D11ShaderResourceView* const null_srv = nullptr;
+               native_device_context->CSSetShaderResources(0, 1, &null_srv);
+               ID3D11UnorderedAccessView* const denoise_output = scale > 1 ? uav_main_pass : uav_original.get();
+               native_device_context->CSSetUnorderedAccessViews(0, 1, &denoise_output, nullptr);
                native_device_context->CSSetShader(cs_denoise_pass2, nullptr, 0);
                ID3D11ShaderResourceView* const srv_denoise_pass1 = xegtao.denoise_pass1_srv.get();
                native_device_context->CSSetShaderResources(0, 1, &srv_denoise_pass1);
@@ -1582,6 +1614,16 @@ public:
 
                //
 
+               if (scale > 1)
+               {
+                  native_device_context->CSSetUnorderedAccessViews(0, 1, &uav_original, nullptr);
+                  native_device_context->CSSetShader(cs_upsample, nullptr, 0);
+                  const std::array inputs = { srv_main_pass, scene_depth.get(), xegtao.prefilter_depths_srv.get() };
+                  native_device_context->CSSetShaderResources(0, 3, inputs.data());
+                  native_device_context->Dispatch((output_width + 7) / 8, (output_height + 7) / 8, 1);
+                  const std::array restore = { srv_denoise_pass1, srv_normal.get(), original_srv2.get() };
+                  native_device_context->CSSetShaderResources(0, 3, restore.data());
+               }
                native_device_context->CSSetConstantBuffers(1, 1, &original_cb1);
                native_device_context->CSSetSamplers(0, 1, &original_sampler);
 

@@ -84,7 +84,8 @@ cbuffer SceneProjection : register(b1)
 
 //
 
-#define VIEWPORT_PIXEL_SIZE g_f4RTSize.zw
+static float2 aoPixelSize;
+#define VIEWPORT_PIXEL_SIZE aoPixelSize
 
 float2 XeGTAO_GetTanHalfFov()
 {
@@ -126,6 +127,8 @@ float XeGTAO_ScreenSpaceToViewSpaceDepth(const float screenDepth)
     // Optimised version of "-cameraClipNear / (cameraClipFar - projDepth * (cameraClipFar - cameraClipNear)) * cameraClipFar"
     return depthLinearizeMul / (depthLinearizeAdd - screenDepth);
 }
+
+#include "Includes/BioShockAO.hlsl"
 
 // This is also a good place to do non-linear depth conversion for cases where one wants the 'radius' (effectively the threshold between near-field and far-field GI), 
 // is required to be non-linear (i.e. very large outdoors environments).
@@ -170,7 +173,11 @@ void XeGTAO_PrefilterDepths16x16(uint2 dispatchThreadID, uint2 groupThreadID, Te
     // MIP 0
     const uint2 baseCoord = dispatchThreadID;
     const uint2 pixCoord = baseCoord * 2;
-    float4 depths4 = sourceNDCDepth.GatherRed(depthSampler, float2(pixCoord * VIEWPORT_PIXEL_SIZE), int2(1, 1));
+    float4 depths4;
+    depths4.w = sourceNDCDepth.Load(int3(BioShockAODepthCoord(pixCoord, sourceNDCDepth, outDepth0), 0)).x;
+    depths4.z = sourceNDCDepth.Load(int3(BioShockAODepthCoord(pixCoord + uint2(1, 0), sourceNDCDepth, outDepth0), 0)).x;
+    depths4.x = sourceNDCDepth.Load(int3(BioShockAODepthCoord(pixCoord + uint2(0, 1), sourceNDCDepth, outDepth0), 0)).x;
+    depths4.y = sourceNDCDepth.Load(int3(BioShockAODepthCoord(pixCoord + 1, sourceNDCDepth, outDepth0), 0)).x;
     float depth0 = XeGTAO_ClampDepth(XeGTAO_ScreenSpaceToViewSpaceDepth(depths4.w));
     float depth1 = XeGTAO_ClampDepth(XeGTAO_ScreenSpaceToViewSpaceDepth(depths4.z));
     float depth2 = XeGTAO_ClampDepth(XeGTAO_ScreenSpaceToViewSpaceDepth(depths4.x));
@@ -563,7 +570,7 @@ void XeGTAO_AddSample(float ssaoValue, float edgeValue, inout float sum, inout f
 }
 
 void XeGTAO_Denoise(uint2 pixCoordBase, Texture2D sourceAOTermAndEdges, SamplerState texSampler,
-#if XE_GTAO_FINAL_APPLY
+#if XE_GTAO_FINAL_APPLY == 1
 RWTexture2D<unorm float4> outputTexture
 #else
 RWTexture2D<unorm float2> outputTexture
@@ -653,7 +660,9 @@ RWTexture2D<unorm float2> outputTexture
 
         aoTerm[side] = sum / sumWeight;
 
-#if XE_GTAO_FINAL_APPLY
+#if XE_GTAO_FINAL_APPLY == 2 // Luma: Denoise into the reduced R8G8 texture before upsampling.
+        outputTexture[pixCoord] = float2(saturate(aoTerm[side] * XE_GTAO_OCCLUSION_TERM_SCALE), 0.0);
+#elif XE_GTAO_FINAL_APPLY
         outputTexture[pixCoord] = float4(saturate(aoTerm[side] * XE_GTAO_OCCLUSION_TERM_SCALE), 0.0, 0.0, 0.0);
 #else
         outputTexture[pixCoord] = float2(aoTerm[side], side == 0 ? edgesQ0.y : edgesQ1.x);
@@ -677,7 +686,7 @@ RWTexture2D<float> out_working_depth_mip3 : register(u3);
 RWTexture2D<float> out_working_depth_mip4 : register(u4);
 RWTexture2D<unorm float2> ao_term_and_edges : register(u0);
 
-#if XE_GTAO_FINAL_APPLY
+#if XE_GTAO_FINAL_APPLY == 1
 RWTexture2D<unorm float4> final_output : register(u0);
 #else
 RWTexture2D<unorm float2> final_output : register(u0);
@@ -744,9 +753,14 @@ void main_pass_cs(uint2 dtid : SV_DispatchThreadID)
     // tex1 = world-space normal
     // smp = g_samplerPointClamp
 
+    float2 size;
+    tex0.GetDimensions(size.x, size.y);
+    aoPixelSize = rcp(size);
     // Sample and decode normals.
-    const float2 normalizedScreenPos = (dtid + 0.5) * VIEWPORT_PIXEL_SIZE;
-    float3 viewspaceNormal = tex1.SampleLevel(smp, normalizedScreenPos, 0).xyz;
+    uint2 normalSize;
+    tex1.GetDimensions(normalSize.x, normalSize.y);
+    uint scale = uint(round(normalSize.y / size.y));
+    float3 viewspaceNormal = tex1.Load(int3(min(dtid * scale + scale / 2, normalSize - 1), 0)).xyz;
     viewspaceNormal = viewspaceNormal * 2.0 - 1.0;
     viewspaceNormal = normalize(viewspaceNormal);
     viewspaceNormal = mul(WorldToView, viewspaceNormal);
@@ -759,6 +773,19 @@ void denoise_pass_cs(uint2 dtid : SV_DispatchThreadID)
 {
     // tex0 = g_srcWorkingAOTerm and g_srcWorkingEdges, packed
     // smp = g_samplerPointClamp
+    float2 size;
+    tex0.GetDimensions(size.x, size.y);
+    aoPixelSize = rcp(size);
     const uint2 pix_coord_base = dtid * uint2(2, 1); // we're computing 2 horizontal pixels at a time (performance optimization)
     XeGTAO_Denoise(pix_coord_base, tex0, smp, final_output);
 }
+
+#if XE_GTAO_FINAL_APPLY == 1
+Texture2D aoDepth : register(t2);
+
+[numthreads(8, 8, 1)]
+void upsample_cs(uint2 pixel : SV_DispatchThreadID)
+{
+    final_output[pixel] = float4(BioShockUpsampleAO(pixel, tex0, tex1, aoDepth, smp), 0.0, 0.0, 0.0);
+}
+#endif
