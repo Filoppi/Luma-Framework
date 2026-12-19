@@ -482,7 +482,7 @@ float3 linear_to_sRGB_gamma(float3 Color, int ClampType = GCT_DEFAULT)
 // TODO: move these to Math.hlsl? Also merge them with the others that are already there...
 float sqr_mirrored(float x)
 {
-	return sqr(x) * Sign_Fast(x);
+	return x * abs(x);
 }
 float sqrt_mirrored(float x)
 {
@@ -494,7 +494,7 @@ float pow_mirrored(float x, float y)
 }
 float3 sqr_mirrored(float3 x)
 {
-	return sqr(x) * Sign_Fast(x);
+	return x * abs(x);
 }
 float3 sqrt_mirrored(float3 x)
 {
@@ -506,7 +506,7 @@ float3 pow_mirrored(float3 x, float3 y)
 }
 float4 sqr_mirrored(float4 x)
 {
-	return sqr(x) * Sign_Fast(x);
+	return x * abs(x);
 }
 float4 sqrt_mirrored(float4 x)
 {
