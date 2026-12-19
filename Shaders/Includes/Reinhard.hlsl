@@ -43,7 +43,7 @@ namespace Reinhard
     return ColorBelowShoulderStart + (ColorBeyondShoulderStart / (ColorBeyondShoulderStart + Range)) * Range;
   }
   
-  // "ShoulderStrength" is expected to be > 0 or the math breaks. Neutral Reinhard at 1.
+  // "ShoulderStrength" is expected to be > 0 or the math breaks. Neutral Reinhard at 1. Lower means softer highlights (lower in output value)
   // "PeakIn" is the input that maps to "PeakOut" (FLT_MAX for an asymptotic peak), expected to be > "ShoulderStart".
   float3 ReinhardAdvanced(float3 Color, float3 ShoulderStart = MidGray, float3 PeakIn = FLT_MAX, float3 PeakOut = 1.0, float ShoulderStrength = 1.0)
   {
@@ -101,6 +101,21 @@ namespace Reinhard
 
   float3 ReinhardExtended(float3 color, float white_max = 1000.f / ITU_WhiteLevelNits, float peak = 1.f) {
     return ReinhardSimple(color, peak) * (1.f + (peak * color) / (white_max * white_max));
+  }
+
+  // Simple Reinhard ("x / (1 + x)") up to "TangentPoint", then continues along the tangent of the simple Reinhard curve at that point (same value and slope),
+  // compressed to "Peak" by a Reinhard starting from there. Given that Reinhard starts with a slope of 1, the curve is smooth at the tangent point.
+  // With a peak of 1 it's identical to "ReinhardSimple()" everywhere, so this extends an SDR Reinhard to HDR without changing the shadows and mid tones (unlike "ReinhardScalable()", which darkens shadows to keep mid gray).
+  float3 ReinhardExtendedFromTangent(float3 Color, float Peak = 1.0, float TangentPoint = MidGray)
+  {
+    const float TangentOut = ReinhardSimple(TangentPoint);
+    const float TangentSlope = 1.0 / sqr(1.0 + TangentPoint); // Derivative of "x / (1 + x)"
+    const float3 Tangent = TangentOut + ((Color - TangentPoint) * TangentSlope);
+    return (Color <= TangentPoint) ? ReinhardSimple(Color) : ReinhardAdvanced(Tangent, TangentOut, FLT_MAX, Peak);
+  }
+  float ReinhardExtendedFromTangent(float Color, float Peak = 1.0, float TangentPoint = MidGray)
+  {
+    return ReinhardExtendedFromTangent(Color.xxx, Peak, TangentPoint).x;
   }
 
   float ComputeReinhardScale(float channel_max = 1.f, float channel_min = 0.f, float gray_in = MidGray, float gray_out = MidGray) {
