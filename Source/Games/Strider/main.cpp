@@ -90,8 +90,8 @@ namespace
    ShaderHashesList shader_hashes_Copy; // Generic copy. When the game rendered at 16:9, it also drew the final image (with UI) to the swapchain with black bars
    ShaderHashesList shader_hashes_BlackBars;
 
-   bool drew_tonemap = false; // Only one DX11 context/thread in the game
-   bool drew_pause_black_bars = false;
+   std::atomic<bool> drew_tonemap = false; // It's not clear if it's multithreaded on rendering, likely not, but atomic won't hurt
+   std::atomic<bool> drew_pause_black_bars = false;
 
    // User settings:
 

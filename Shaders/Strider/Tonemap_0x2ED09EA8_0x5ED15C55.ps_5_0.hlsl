@@ -96,7 +96,7 @@ void main(
   if (!vanilla)
   {
     const float blackCrushFixStrength = 0.4; // How much near black shadows get boosted by (e.g. 0.75 is +75%, ~0.8 stops), fading out to no boost at mid gray
-    sceneColor += blackCrushFixStrength * sceneColor * sqr(1.0 - saturate(sceneColor / MidGray));
+    sceneColor += blackCrushFixStrength * sceneColor * sqr(1.0 - saturate(sceneColor / 0.1));
   }
 #endif // ENABLE_BLACKS_CRUSH_FIX
 
