@@ -269,6 +269,7 @@ float3 FilmicToneMapLuma(float3 color, float peak, float blue, float curveAmount
 {
    float3 original = color;
    // Fade in blue correction from black to full strength when the brightest channel reaches mid gray.
+   // TODO: "max3" has a corner where two channels cross, causing a tiny C1 discontinuity (slope kink) in dark hue gradients. A smooth max (e.g. an 8-norm) would fix it.
    const float smoothedBlue = blue * smoothstep(0.0, MidGray, max3(color));
    float2 correction = lerp(1.0, float2(0.9386393778, 0.8307941329), smoothedBlue);
    float2 inverse = 1.0 / correction;
