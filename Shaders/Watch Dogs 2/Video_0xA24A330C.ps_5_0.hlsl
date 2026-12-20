@@ -1,4 +1,4 @@
-#include "../Includes/Common.hlsl"
+#include "Includes/Common.hlsl"
 
 cbuffer Primitive : register(b0)
 {
@@ -21,7 +21,7 @@ cbuffer Primitive : register(b0)
 }
 
 SamplerState Video_s : register(s0);
-Texture2D<float4> Primitive__DiffuseSampler0__TexObj__ : register(t0);
+Texture2D<float4> Primitive__DiffuseSampler0__TexObj__ : register(t0); // 3 video layers packed into a larger area
 
 void main(
   linear centroid float4 v0 : TEXCOORD0,
@@ -43,7 +43,7 @@ void main(
   r0.y = Primitive__DiffuseSampler0__TexObj__.Sample(Video_s, r1.zw).w;
   r0.z = Primitive__DiffuseSampler0__TexObj__.Sample(Video_s, r1.xy).w;
 
-#if 0 // Luma: fix videos being wrongfully interpreted as BT.601 // TODO: fix
+#if 0 // Luma: fix videos being wrongfully interpreted as BT.601 // TODO: fix?
   r0.xyz = YUVtoRGB(r0.x, r0.z, r0.y, DVS1 * 4);
 #else
   r1.xyz = float3(0,-0.391448975,2.01782227) * r0.yyy;

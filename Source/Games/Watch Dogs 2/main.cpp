@@ -14,9 +14,75 @@
 #include "..\..\Core\core.hpp"
 #include "includes\shader_patches.h"
 #include "includes\hooks.hpp"
+#include <map>
 #include <safetyhook.hpp>
 #include "includes\hooks.cpp"
 #include "includes\stretchy_buffer.hpp"
+
+// Each stage can retain sampler bindings across draws and partial updates. Only undo
+// bias actually introduced by Luma, preserving the game's own bias and filter choices.
+struct ReflectionSamplers
+{
+   using Corrections = std::array<float, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT>;
+   std::mutex mutex;
+   std::map<Corrections, ComPtr<ID3D11Buffer>> buffers;
+
+   void Bind(ID3D11Device* device, ID3D11DeviceContext* context, const DeviceData& device_data, uint32_t slots, bool compute)
+   {
+      Corrections corrections = {};
+      for (uint32_t slot = 0; slots; ++slot, slots >>= 1)
+      {
+         if (!(slots & 1))
+            continue;
+
+         ComPtr<ID3D11SamplerState> bound;
+         if (compute)
+            context->CSGetSamplers(slot, 1, bound.put());
+         else
+            context->PSGetSamplers(slot, 1, bound.put());
+         if (!bound)
+            continue;
+
+         // A negative bias alone doesn't identify a replacement. Match the actual state, including
+         // samplers left bound across a change in the SR setting.
+         std::shared_lock lock(s_mutex_samplers);
+         for (const auto& [original, replacements] : device_data.custom_sampler_by_original_sampler)
+         {
+            const auto match = std::find_if(replacements.begin(), replacements.end(), [&](const auto& entry) { return entry.second.get() == bound.get(); });
+            if (match == replacements.end())
+               continue;
+
+            D3D11_SAMPLER_DESC source, replacement;
+            reinterpret_cast<ID3D11SamplerState*>(original)->GetDesc(&source);
+            bound->GetDesc(&replacement);
+            corrections[slot] = max(source.MipLODBias - replacement.MipLODBias, 0.f);
+            break;
+         }
+      }
+
+      // Immutable buffers can be bound on several deferred contexts without sharing mapped data.
+      ID3D11Buffer* cb = nullptr;
+      {
+         std::lock_guard lock(mutex);
+         auto& buffer = buffers[corrections];
+         if (!buffer)
+         {
+            D3D11_BUFFER_DESC desc = {};
+            desc.ByteWidth = sizeof(corrections);
+            desc.Usage = D3D11_USAGE_IMMUTABLE;
+            desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+            D3D11_SUBRESOURCE_DATA data = { corrections.data() };
+            if (FAILED(device->CreateBuffer(&desc, &data, buffer.put())))
+               return;
+         }
+         cb = buffer.get();
+      }
+      if (compute)
+         context->CSSetConstantBuffers(reflection_bias_slot, 1, &cb);
+      else
+         context->PSSetConstantBuffers(reflection_bias_slot, 1, &cb);
+   }
+};
 
 struct PreviousSkinCache
 {
@@ -143,6 +209,8 @@ namespace
 
 struct GameDeviceDataWatchDogs2 final : public GameDeviceData
 {
+   ReflectionSamplers reflection_samplers;
+
    // resources used to identify the deferred context used for scene drawing
    std::atomic<ID3D11CommandList*> remainder_command_list;
    std::atomic<ID3D11DeviceContext*> draw_device_context = nullptr;
@@ -211,6 +279,28 @@ struct GameDeviceDataWatchDogs2 final : public GameDeviceData
 
 class WatchDogs2 final : public Game
 {
+   std::shared_mutex reflection_slots_mutex;
+   std::unordered_map<uint32_t, uint32_t> reflection_slots;
+
+   std::unique_ptr<std::byte[]> PatchReflections(uint32_t hash, const std::byte* code, size_t& size, const std::byte* shader_object, size_t shader_object_size)
+   {
+      uint32_t slots = 0;
+      auto patched = PatchReflectionMipBias(code, size, shader_object, shader_object_size, slots);
+      if (patched)
+      {
+         const std::unique_lock lock(reflection_slots_mutex);
+         reflection_slots[hash] = slots;
+      }
+      return patched;
+   }
+
+   uint32_t GetReflectionSlots(uint32_t hash)
+   {
+      const std::shared_lock lock(reflection_slots_mutex);
+      const auto it = reflection_slots.find(hash);
+      return it != reflection_slots.end() ? it->second : 0;
+   }
+
    static GameDeviceDataWatchDogs2& GetGameDeviceData(DeviceData& device_data)
    {
       return *static_cast<GameDeviceDataWatchDogs2*>(device_data.game);
@@ -224,6 +314,12 @@ class WatchDogs2 final : public Game
 public:
    void OnInit(bool async) override
    {
+      // ReShade inits the addon once per device the game creates, without unloading this dll, and nothing here needs to run twice:
+      // the game's shader defines would be added again every time (the hooks and the maps below were already safe)
+      static bool initialized = false;
+      if (std::exchange(initialized, true))
+         return;
+
       HMODULE engine_module = nullptr;
       while (!engine_module)
       {
@@ -368,10 +464,16 @@ public:
          {{"ZERO_TIME_DELTA", "1"}}});
 
       std::vector<ShaderDefineData> game_shader_defines_data = {
-         {"ENABLE_DITHER", '0', true, false, "Allows disabling the game's 8 bit dithering effect (luma disables it by default as it's all HDR)"},
+         {"ENABLE_LUMA", '1', true, false, "Allows disabling the mod's improvements to the game's look", 1},
+         {"HIGH_QUALITY_LUT", '2', true, false, "How the color grading LUT is extended for HDR\n0 - Blend with the untonemapped color above mid grey\n1 - Continue the LUT above mid grey with the slope of its grey diagonal\n2 - Extract the grading from the LUT and re-apply it on the HDR extended ACES tonemapper (best)", 2},
+         {"REDUCE_RAISED_BLACKS", '1', true, false, "Reduces the raised blacks the color grading added", 1},
+         {"IMPROVE_SDR_TONEMAPPING", '1', true, false, "Improves the tonemapping in SDR too", 1},
+         {"ENABLE_HIGHLIGHTS_SOFTENING", '1', true, false, "Fixes visible steps around strong lights that burn through bloom. It will soften the scene highlights before adding bloom to smooth it all (e.g. light bulbs, neons, particles).\nThis problem never appeared in SDR as it'd clip before you could see it.", 1},
+         {"ENABLE_DITHER", '0', true, false, "Allows disabling the game's 8 bit dithering effect (luma disables it by default as it's all HDR)", 1},
+         {"HDR_ENABLED", HDR_ENABLED ? '1' : '0', true, true, "", 1},
       };
       shader_defines_data.append_range(game_shader_defines_data);
-      GetShaderDefineData(POST_PROCESS_SPACE_TYPE_HASH).SetDefaultValue('1'); // Game was all linear, rendering is R16G16B16A16_FLOAT and post processing + UI is R8G8B8A8_UNORM_SRGB or B8G8R8A8_UNORM_SRGB.
+      GetShaderDefineData(POST_PROCESS_SPACE_TYPE_HASH).SetDefaultValue(HDR_ENABLED ? '0' : '1'); // Game was all linear, rendering is R16G16B16A16_FLOAT and post processing ends with a store on a R8G8B8A8_UNORM_SRGB swapchain, but the final screen UI used a R8G8B8A8_UNORM view of it (writing in gamma space).
       GetShaderDefineData(GAMMA_CORRECTION_TYPE_HASH).SetDefaultValue('0'); // Game seemengly looks better (less crush, less unnatural shadow) in sRGB than 2.2
       GetShaderDefineData(UI_DRAW_TYPE_HASH).SetDefaultValue('2');
    }
@@ -394,6 +496,13 @@ public:
    void OnCreateDevice(ID3D11Device* native_device, DeviceData& device_data) override
    {
       device_data.game = new GameDeviceDataWatchDogs2;
+   }
+
+   // "GameDeviceData" has no virtual destructor, so delete it as our type, or its resources (e.g. the skinning buffers) would leak with every device the game destroys
+   void OnDestroyDeviceData(DeviceData& device_data) override
+   {
+      delete static_cast<GameDeviceDataWatchDogs2*>(device_data.game);
+      device_data.game = nullptr;
    }
    
    void OnInitDevice(ID3D11Device* native_device, DeviceData& device_data) override
@@ -554,6 +663,14 @@ public:
          return new_code;
       }
       
+      if (type == reshade::api::pipeline_subobject_type::pixel_shader)
+      {
+#if HDR_ENABLED
+         if (auto decal = PatchDecalOutputs(code, size, shader_hash))
+            return decal;
+#endif
+         return PatchReflections(static_cast<uint32_t>(shader_hash), code, size, shader_object, shader_object_size);
+      }
       if (type != reshade::api::pipeline_subobject_type::compute_shader)
          return nullptr;
 
@@ -562,9 +679,7 @@ public:
       // This compute shader was unsafe, it was reading and writing to the same coordinates of the same resources, from different threads at the same time, hence it needs some barriers to be added
       // Credits to Nukem, Blisto, doitsujin and pendingchaos for helping figure it out.
       if (shader_hash != 0x28BA3808)
-      {
-         return new_code;
-      }
+         return PatchReflections(static_cast<uint32_t>(shader_hash), code, size, shader_object, shader_object_size);
 
       std::vector<uint8_t> appended_patch;
       std::vector<const std::byte*> appended_patches_addresses;
@@ -948,12 +1063,24 @@ public:
          }
       }
    }
-   
+
    DrawOrDispatchOverrideType OnDrawOrDispatch(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, reshade::api::shader_stage stages, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, bool is_custom_pass, bool& updated_cbuffers, std::function<void()>* original_draw_dispatch_func) override
    {
-#if HDR_ENABLED
+      // Decals are also patched in place, but don't use the reflection bias buffer.
+      const bool compute = (stages & reshade::api::shader_stage::compute) != 0;
+      const auto hash = compute ? original_shader_hashes.compute_shaders[0] : original_shader_hashes.pixel_shaders[0];
+      if (const uint32_t slots = GetReflectionSlots(static_cast<uint32_t>(hash)))
+         GetGameDeviceData(device_data).reflection_samplers.Bind(native_device, native_device_context, device_data, slots, compute);
+
+#if 0 // Useless for now
       // Make sure the swapchain copy shader always and only targets the swapchain RT, otherwise we'd need to branch in it!
-      if (is_custom_pass && (stages & reshade::api::shader_stage::compute) != 0 && original_shader_hashes.Contains(shader_hashes_ColorGradingLUT))
+      if ((stages & reshade::api::shader_stage::pixel) != 0 && original_shader_hashes.Contains(shader_hashes_UI_excluded))
+      {
+         device_data.has_drawn_main_post_processing = true;
+      }
+#endif
+
+      if (is_custom_pass && compute && original_shader_hashes.Contains(shader_hashes_ColorGradingLUT))
       {
          // We need access to a linear sampler in the customized version of this CS, so add it (and make sure it's not overlapping with any other used slot, so we don't pollute the state)
          ID3D11SamplerState* const sampler_state_linear = device_data.sampler_state_linear.get();
@@ -961,8 +1088,7 @@ public:
 
          return DrawOrDispatchOverrideType::None;
       }
-#endif
-      
+
 #if DEVELOPMENT
       if (!wd2_debug_info.reset)
       {
@@ -970,7 +1096,7 @@ public:
       }
 #endif
       
-      if ((stages & reshade::api::shader_stage::compute) != 0 && original_shader_hashes.Contains(shader_hashes_TemporalFiltering))
+      if (compute && original_shader_hashes.Contains(shader_hashes_TemporalFiltering))
       {
          static bool has_sent_tf_warning = false;
          if (!has_sent_tf_warning && MessageBoxA(NULL, "Temporal Filtering is broken in Watch Dogs 2 depending on your GPU, Luma suggests against using it.", "Temporal Filtering detected", MB_OK | MB_SETFOREGROUND) == IDOK)
@@ -1075,6 +1201,10 @@ public:
                // split the command list since DLSS must be executed on an immediate context
                if (native_device_context->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED)
                {
+#if DEVELOPMENT
+                  if (Trace::running)
+                     Trace::Annotate(cmd_list_data, std::format("{} scheduled", SR::GetTypeName(device_data.sr_type)));
+#endif
                   native_device_context->FinishCommandList(TRUE, game_device_data.partial_command_list.put());
                   game_device_data.draw_device_context = native_device_context;
                }
@@ -1201,6 +1331,21 @@ public:
          auto* sr_instance_data = device_data.GetSRInstanceData();
          {
             SR::SettingsData settings_data;
+            // TODO: LUMA_SUPER_RESOLUTION_PLACEMENT - when SR output is larger than the render resolution:
+            // 1 (before DoF and bloom): keep depth, CoC, DoF and bloom at their original sizes initially.
+            // - 907F3877 reads depth pixels and writes half-res CoC. Dispatch for the depth size and de-jitter in render pixels.
+            //   B55CC9CA and 5B8316FB dilate by five CoC texels per axis. Adjust the radius if CoC is resized.
+            // - 5B8316FB/85F9562B: check SourceSize.xy against the DoF target for directional blur. 6722EA49 uses UVs.
+            //   E6F5A362/FCABAF90 load rows 2*y and 2*y+1. Remap them if the source layout changes.
+            // - Revisit DoF downsampling and the 4x/2x taps in E352C914 when reading the larger scene.
+            //   63E141D3/0FF52D23 use pixel loads and need matching bloom input and output sizes.
+            // - If resizing bloom, update TexturesSizes.zw and the blur radius per mip. Dispatch 6E60FCE7 with
+            //   (ceil(W/80), H) and E516A8A8 with (W, ceil(H/80)). Set TargetSizes.xy for each E1396EE9/0C305BEB merge.
+            // - Exposure (2241D06C/8DB8E769): keep render-res input or update ViewportSize, the 32x32 tile counts,
+            //   the tile texture and both dispatches.
+            // 1 and 2 (before tonemapping): bind the resolved scene separately. Motion blur reuses the original scene target.
+            // - Remap pixel loads for render-res MSAA depth, PostFxMask and motion blur. Sample stable DoF and bloom by UV
+            //   without reapplying jitter. Check the camera filter and sharpening pixel steps against the output size.
             settings_data.output_width = g_perFrame.RenderResolutionInt.x;
             settings_data.output_height = g_perFrame.RenderResolutionInt.y;
             settings_data.render_width = g_perFrame.RenderResolutionInt.x;
@@ -1382,6 +1527,11 @@ public:
             native_device_context->GetDevice(native_device.put());
             
             DrawSR(device_data, game_device_data, cmd_list_data, native_device.get(), native_device_context.get());
+#if DEVELOPMENT
+            // The SR wrapper queues its marker on the immediate context, outside the normal draw callbacks.
+            if (Trace::running)
+               Trace::FlushQueued(&cmd_list_data, native_device_context.get());
+#endif
          }
       }
       
@@ -1406,6 +1556,7 @@ public:
    
    void OnPresent(ID3D11Device* native_device, DeviceData& device_data) override
    {
+      device_data.has_drawn_main_post_processing = false;
       auto& game_device_data = GetGameDeviceData(device_data);
       
 #if DEVELOPMENT
@@ -1667,6 +1818,7 @@ public:
       ImGui::Text("Credits:"
          "\n\nMain:"
          "\nPumbo"
+         "\nMiru"
 
          "\n\nThird Party:"
          "\nReShade"
@@ -1685,8 +1837,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 
       luma_settings_cbuffer_index = 12; // 13 is used
       luma_data_cbuffer_index = 11;
-      
+
       enable_samplers_upgrade = true;
+      // Modding SMAA 2TX is the only way because it's the only one that has jitters and no MSAA. "Temporal Filtering" forces MSAA on and doesn't have jitters. The other temporal MSAA is a mess too.
       sr_game_tooltip = "To use DLSS or FSR, turn off MSAA and select \"SMAA T2x\" in the game's graphics settings.\n";
       
 #if !HDR_ENABLED && !DEVELOPMENT && !TEST // HDR needs it for the paper white scaling and UI composition
@@ -1696,9 +1849,14 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 #if HDR_ENABLED
       swapchain_format_upgrade_type = TextureFormatUpgradesType::AllowedEnabled;
       swapchain_upgrade_type = SwapchainUpgradeType::scRGB;
+#if 0 // TODO: optionally re-enable when it's ready (remember UI_DRAW_TYPE_HASH)
+      enable_ui_separation = true;
+      ui_separation_format = DXGI_FORMAT_R8G8B8A8_UNORM; // It draws all in gamma space // TODO: use FP16?
+      shader_hashes_UI_excluded.pixel_shaders = { 0x57A47ED1, 0x5E003A74 }; // Exclude swapchain copy
+#endif
       texture_format_upgrades_type = TextureFormatUpgradesType::AllowedEnabled;
       texture_upgrade_formats = {
-#if 0 // TODO: needed?
+#if 0 // Likely not needed, we manually upgrade all the necessary passes through hashes
             reshade::api::format::r8g8b8a8_unorm,
             reshade::api::format::r8g8b8a8_unorm_srgb,
             reshade::api::format::r8g8b8a8_typeless,
@@ -1722,132 +1880,147 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       };
       //texture_format_upgrades_2d_size_filters = 0 | (uint32_t)TextureFormatUpgrades2DSizeFilters::SwapchainResolution | (uint32_t)TextureFormatUpgrades2DSizeFilters::SwapchainAspectRatio;
       texture_format_upgrades_2d_size_filters = (uint32_t)TextureFormatUpgrades2DSizeFilters::None;
-      //enable_indirect_texture_format_upgrades = true; // Makes the game crash when we copy textures on the CPU in "OnMapTextureRegion" // TODOFT
+      //enable_indirect_texture_format_upgrades = true; // Game uses a lot of textures so direct upgrades are best if possible, for memory // Makes the game crash when we copy textures on the CPU in "OnMapTextureRegion" // TODO: crash is likely fixed
       enable_chain_indirect_texture_format_upgrades = ChainTextureFormatUpgradesType::DirectDependencies;
 
+      // TODO: do this with live patches instead? It wouldn't be so hard. They take ages to compile on boot. Though we have now alleviated that.
+      // All the tonemapper permutations ("Tonemap_0x########"), each sets its own defines in the shader.
+      // The MSAA and temporal filtering (MSAA based) ones can be disabled below, they then run the vanilla code (still on upgraded render targets).
       redirected_shader_hashes["Tonemap"] =
       {
-         "00166EC5", "002DDAD6", "0075D3F4", "017A9B2A", "0200BDFE", "02E41CE9", "02F094CB", "02FD4AA6",
-         "030A2FA9", "038BE478", "03A12AAB", "03B7BC01", "03E03D40", "03FA6301", "041D48E1", "04C656B8",
-         "0519FB06", "0528EB3B", "064D448E", "065566CA", "0695C9F3", "06EAC0BD", "07922DE6", "07B4D501",
-         "07C68BAB", "0861D30F", "0896F7F8", "089949C5", "08E5CA64", "091837D8", "096CB589", "09B4A85E",
-         "09BF9C0A", "0A00152B", "0A7D2AB7", "0A8E9097", "0B185AFA", "0B630951", "0B7384D3", "0C8EEAB9",
-         "0C996516", "0E091048", "0E6FE4F8", "0EADF19E", "0EBBB96C", "0ED69EDC", "0EEF32EC", "0EF70926",
-         "0F5E770A", "0F6EB0AD", "0F99333A", "0FA7F0E5", "0FAEC112", "0FE01901", "0FF4F1ED", "10E4417D",
-         "10E507D5", "10FA30C8", "1134482C", "11A31483", "11C6AE59", "1270D0EC", "132A6BBE", "135A8E70",
-         "13818B98", "13F264EA", "1433C52D", "14C26848", "14E13F7D", "15322E92", "15C6A8D4", "16087D38",
-         "1633F212", "16563BE3", "165D5247", "16BA0BF6", "16BF1A61", "16E3B94E", "16EA86CB", "170AF810",
-         "17B73BDC", "17C3707F", "190D1576", "19141C14", "1926EC15", "192ECEE7", "198494A4", "19C430BE",
-         "19D7CF1F", "1A8B6A6C", "1A905255", "1ABC798F", "1B299087", "1BCB05EB", "1C10FFC5", "1C77312D",
-         "1C8E3671", "1C9A11B7", "1CAE6D6F", "1CF44462", "1D310329", "1D9385D2", "1E29C65E", "1E77374D",
-         "1EE96834", "1F0750AD", "1F36C62E", "1FC08EA7", "200FF810", "20636423", "206FEFBD", "2081F85B",
-         "210F3282", "21464FC7", "2153513B", "21BE688D", "223C86C0", "22A015EA", "22DE5B73", "22F010EB",
-         "2301D084", "239DCF18", "24300CBA", "249C0675", "24E53A3C", "24EEEC52", "24F4E6CA", "2528310D",
-         "257974BB", "263EBE86", "26678367", "26B3EB9E", "26C4B57E", "26E4F570", "273BEBB3", "2782EEA2",
-         "28497125", "28578820", "288527B5", "29298218", "2964AE39", "2AB99423", "2B409D68", "2B7D66D0",
-         "2B8EE3F5", "2BBB9C63", "2BBBDCFA", "2C16D1AE", "2C9CEEFF", "2CB4C9E3", "2CE838FA", "2D11F827",
-         "2D2FB973", "2D6436EA", "2D80E5D3", "2D9B6252", "2DA2CF57", "2DB69A54", "2DCFD276", "2DD26138",
-         "2E186317", "2E498038", "2E86DD9C", "2EE637BE", "2F01BFBC", "2F1EAFF0", "2F1F6B3D", "2F3B4B59",
-         "2F5C4BDA", "2F76B38D", "2FAD0D44", "2FB1B910", "2FF5E26B", "30017FA4", "3019534B", "308FCEBF",
-         "30ED371C", "30FC8C3C", "31C21F04", "31E456F8", "31ED3B95", "320E8956", "3249C3A9", "327F3A60",
-         "32ADFFD3", "32E9149D", "330489FE", "3367E970", "3384DF05", "33882B4C", "339BB448", "33B14E08",
-         "33C529CC", "33E3C280", "33ED7D32", "33FE4D77", "346D3948", "34A06AA9", "34CE70DD", "34DAD421",
-         "354A7E5F", "357BC8C5", "362F4D68", "36A13D8C", "36F1CDEE", "378C35C7", "37B49E7E", "37B87F90",
-         "37DD2885", "37FD6ABF", "38079733", "385FBB01", "388C79F4", "38A2D388", "3939FB77", "39FA8DE2",
-         "3AE2F5ED", "3B3B6E9B", "3B576C70", "3C1F7155", "3C86D11F", "3D7314CC", "3DCDACC7", "3DE1B86A",
-         "3E01C3BA", "3E1383CA", "3E2A3B24", "3EC82042", "3F2D1B72", "3F624F3E", "3F8613D3", "3FFE167F",
-         "40CCF3D1", "40DD49E4", "4100D989", "413BBC18", "414CC31F", "4199CFDF", "421A5C7B", "42E96240",
-         "42F44FD0", "437B2DB3", "43DC6044", "442E59E0", "4438D303", "44499784", "4508351C", "451297DC",
-         "459869E3", "4598B0C8", "45A61BDF", "460D60D1", "46742EA8", "475CB1D1", "4814C282", "48FC62D6",
-         "4907D52B", "498BD2A9", "499CF747", "4A429984", "4A5206E0", "4AA19CBF", "4AB83BD8", "4BC78905",
-         "4C0788C3", "4C0DDF26", "4C1074E1", "4C3BF5BB", "4C9E7BBC", "4CF300C1", "4D8F8DA5", "4E32D074",
-         "4EABEB5A", "4EAE3394", "4EC092A8", "4EC926F6", "4EF631AB", "4F1932A4", "4FF468C1", "50392035",
-         "5050319B", "5067A542", "5147D8D2", "5148B293", "5216D0E0", "522241EC", "52DB42C3", "532942B9",
-         "53294A07", "53954C87", "5398C03D", "53DE1099", "53F01C81", "53F6891F", "54586C38", "549A3003",
-         "549FC784", "54B10D87", "54DD1BD6", "5520BC5F", "55B2833F", "55D17AE8", "5679FD1F", "56BF2D35",
-         "56C5B6A5", "56DDBE85", "57246D80", "57BD9854", "57C31245", "582E2ED4", "58338409", "58A00486",
-         "58A893E8", "58AC098B", "58B06E68", "59056720", "5914077D", "59273E0B", "595AC111", "59AD2E52",
-         "59B4C442", "59C80031", "5A0CF2A0", "5A10B5A7", "5A3CDFFF", "5A55F2E2", "5A777967", "5AF0C0B5",
-         "5B182E1C", "5B5D77BE", "5B787E3B", "5B7CC729", "5BE9226D", "5BE961AA", "5C2DA465", "5C73A23F",
-         "5DB399F8", "5DDFCB0D", "5DE360D2", "5E94E593", "5EB252E7", "5F3B0080", "5F4999A8", "5FF2E7F8",
-         "60324BF8", "60590F45", "609CB845", "60ECD50D", "610771CB", "61A99971", "61C81568", "61CCD51F",
-         "61E3FD2A", "62254CE8", "6253C887", "625DFF3E", "629E2AB3", "62BD170A", "62F0F435", "62F1E972",
-         "63855BD4", "63A7EA33", "63BDD8F9", "63C2EDC9", "641B03CC", "644201AA", "644ECD25", "6466E325",
-         "64783C77", "648FC4D2", "64B2AED1", "65640879", "6590529C", "661A3C69", "661CAAC4", "66D7CB66",
-         "66DBADCD", "674F1E67", "67A4CC5E", "67A672D7", "67ABF499", "67E762F8", "67FF14D4", "685F0C60",
-         "6878C4E4", "691AE5AF", "695D6A80", "698AF283", "69CBCA59", "69F2232D", "6A9A095D", "6AB30FD8",
-         "6B0B0390", "6BAD786C", "6BF5AA12", "6C3294CA", "6C476C59", "6C81B7FB", "6CDF0AD7", "6CF317F9",
-         "6D7EC5CE", "6E4B5A43", "6E593726", "6E84836C", "6EC40ABC", "6EC90375", "6ECC46E4", "6F8050C1",
-         "6FDA9348", "6FE4CF54", "702426E9", "7122B6DD", "727A3BB9", "72819F5D", "72F594E9", "7311FD7B",
-         "7324F134", "73F4D011", "744CFE88", "74BAF00D", "74BF10E3", "74D14F27", "74DC4947", "7532B09A",
-         "7562BBE5", "757DEA89", "75CD3931", "7603382E", "764BB859", "7686B443", "76B7A4D1", "77581ECD",
-         "77768C34", "787019FE", "78933D6D", "791B2FBE", "7963F526", "798898F5", "7989B903", "7989F181",
-         "79B049F4", "79B1B510", "79CE51FC", "7A6A7BDA", "7AABEF53", "7AB06739", "7AB663FF", "7AC7E9F9",
-         "7ACF0E03", "7AD05FC8", "7AD7B19D", "7AF55E6A", "7AFB968A", "7B1C8206", "7B1E21EA", "7B2F0940",
-         "7B463403", "7B60986B", "7BA49843", "7BAD7360", "7C03DB8E", "7C1589E2", "7C31AFDC", "7CC4595D",
-         "7DD7073F", "7DFB9957", "7DFFAE69", "7E3BFECB", "7E5A26C9", "7E5F4EC2", "7F0DFB4C", "7F122A7D",
-         "7FA3B0CF", "7FD78E79", "801480A8", "8044D4C7", "80951CF5", "80A2235E", "80DEFAB8", "80DFAD26",
-         "81432B87", "81780EFD", "81AF01BF", "81B45E42", "820BCA19", "828E5C3B", "835FA477", "83D9001B",
-         "83F1EE4B", "83F717AA", "841EC27F", "85527DDB", "8568C39A", "85CA46A7", "85CDC472", "8679BC03",
-         "86C09AA9", "87186E3D", "874DD237", "87709CC2", "87FDF8CA", "88203488", "883CF8F5", "8864E1C1",
-         "888A947F", "899258E9", "89C9669D", "89DFB535", "8A939482", "8AF251AE", "8BD2DE97", "8BE41B48",
-         "8BEE8304", "8BF5A957", "8D0D1543", "8D22ED31", "8D69D40C", "8D759656", "8DBCCB81", "8E02548B",
-         "8E15CDD5", "8E8E6262", "8EB1FC57", "8EE17F46", "8F03ABFD", "9002EE40", "90269BEA", "908CA16F",
-         "90965D46", "90B5CC55", "91D06051", "91EEF65F", "922A2D86", "929AE84C", "92B5A34D", "937C46AE",
-         "93800105", "938CC13C", "939575D9", "93D4E37A", "93DF3D95", "93E168FF", "94028D02", "9485BC3F",
-         "94975C30", "954ACC09", "9555E6AE", "956648F8", "95DF8D51", "96D7F4B9", "96DFF01E", "97C35800",
-         "97E04450", "9825C5B3", "98B49722", "9908416A", "994C190D", "9969DF0D", "997A8E39", "9984F1E4",
-         "99C275A7", "9A25A226", "9A569F00", "9A5D5459", "9B14E063", "9B88E2FD", "9B9331D9", "9BA37E5A",
-         "9BA82216", "9BB88F13", "9BB99C72", "9C56CE87", "9C80254F", "9DA8A75F", "9E072E34", "9E3AD8B5",
-         "9E5D4E6A", "9EE69C97", "9EF981BC", "9F1201F3", "9F16A8A7", "A01B0B0D", "A07488DD", "A0C368E6",
-         "A0D7ECF2", "A0EFA384", "A0EFCD86", "A1798B9E", "A190FE2E", "A1A32D4F", "A1C93EBE", "A1D6F4B5",
-         "A1ED4C88", "A2660925", "A2B4F721", "A2B92ED5", "A2BB1113", "A2BD189C", "A2DE01A0", "A2E27B3A",
-         "A30F6659", "A32F9863", "A44DB5EE", "A4537C74", "A48219CB", "A49D1FE8", "A4D4EA43", "A5568F64",
-         "A55F7CC1", "A57C9FDE", "A5A88A0E", "A5CF0162", "A628ECA0", "A6370A54", "A66B117A", "A66F4632",
-         "A6BC8A6F", "A75185C7", "A78BBE77", "A78BCA1D", "A7B57A76", "A7E23006", "A7E86E7D", "A9084770",
-         "A92E76F8", "A990B922", "A9ED840E", "AA3B30C0", "AA8FB49A", "AA961E3F", "AB9A0990", "AC4BFB7B",
-         "AC957C34", "AD6E5AAF", "ADC6C18C", "ADDFA430", "AE1EA3AD", "AE3CDA80", "AE920A40", "AF234778",
-         "AF6B0860", "AFFDE978", "B01CF5A0", "B027405F", "B0A06829", "B0ACA490", "B0FA05B5", "B11E3D2F",
-         "B138505A", "B13AB71A", "B1436F94", "B14B2FD9", "B153A07B", "B19A05D3", "B29F2A49", "B3C762E5",
-         "B42D5713", "B445F8A7", "B4F3E8B3", "B50D5A32", "B51A88AD", "B52ADD74", "B61A4EEC", "B652BF52",
-         "B65E31C0", "B6AC5FAC", "B6F6B018", "B6F8C32B", "B7774C7E", "B784A905", "B7C3926E", "B7E024E5",
-         "B7F6EE5C", "B87AA635", "B885866A", "B95418CC", "B969B7BC", "B9742BB7", "B9CB3492", "B9D2C253",
-         "BADF0F1F", "BB13FC07", "BB8C6785", "BBA1D753", "BBA315CA", "BBB295ED", "BC115D67", "BC2FEE22",
-         "BD543E13", "BDAFCB06", "BDD4A11F", "BEB5A049", "BEBDE54C", "BF2D1510", "C01F94E8", "C08017F9",
-         "C0A96F69", "C12A4E7F", "C157DDA5", "C1887C13", "C1E5FBB5", "C328F654", "C335947E", "C3511E29",
-         "C3599A67", "C35F9AC4", "C389C24C", "C3F75361", "C44EDAFD", "C47D1BD0", "C671A589", "C6B618DF",
-         "C6EB379B", "C72F8EC0", "C7D6C56D", "C80B11E7", "C84A4ADA", "C8593F8B", "C8651827", "C9139B11",
-         "C94A0E28", "C96E4FB5", "C98BCCA0", "C99BD7BA", "C9C150F1", "C9F11E91", "CA20F27C", "CA2881BD",
-         "CA727B4F", "CB62E9D8", "CBBD9F86", "CBD8FAC5", "CBE5F623", "CC4BD28C", "CC801244", "CC803C6C",
-         "CC8B83DE", "CCB19A12", "CCB60306", "CCBFEBC6", "CD25A16F", "CD4366FA", "CD75440C", "CDD2BB0B",
-         "CEDF83CA", "CF047CEF", "CF1266D9", "CF284D21", "CF65AE92", "CFBD793B", "CFF48287", "D11D9181",
-         "D1330E5D", "D146F8FF", "D158AD04", "D1B2E040", "D20997C3", "D248F99B", "D24E52D8", "D26702A2",
-         "D2778D0D", "D2911DA6", "D2A46898", "D323CDCD", "D328DC2E", "D363CBC7", "D36727FB", "D3DB384D",
-         "D3F41864", "D457EA1B", "D46EE74D", "D5319C81", "D5758B67", "D580DFBC", "D5D20A6F", "D5EB08E3",
-         "D6709016", "D683AEAB", "D69F5FAF", "D6B4598A", "D6BCEED2", "D6D054FE", "D6E6F479", "D70BE797",
-         "D72CB96D", "D8272ADD", "D8A0DF23", "D8CCE44E", "D8ED0F94", "D91C88BA", "D932834C", "D9409FFA",
-         "D94D1298", "D99BA85E", "D9A3B329", "D9C2C05A", "DA991B24", "DAD120A7", "DB672C06", "DB88CAF4",
-         "DBC646A1", "DBE5E23D", "DC78B31F", "DC7C5AB3", "DC980D4C", "DD081278", "DD70BECC", "DD7452E0",
-         "DD8FB133", "DDFF754A", "DE11B0F8", "DE87FF96", "DF0157A2", "DF42DE8E", "DF679D48", "DF6CEB97",
-         "DFD693CE", "E04FF21B", "E0543C2F", "E07854CF", "E0B2B4BF", "E0C4045F", "E0DB0F67", "E0EA6A10",
-         "E102A32E", "E10C5B14", "E132D8A2", "E1ED5C9A", "E1F5F54F", "E206E9C1", "E2115839", "E274E502",
-         "E280287D", "E2931FF9", "E29B55D1", "E2A14110", "E2CEAE63", "E2D468D2", "E306091E", "E34F3AEF",
-         "E3A789E2", "E404DE0D", "E44E2B83", "E4677205", "E487CB3C", "E4C240E5", "E4D9E9C1", "E4DE87A5",
-         "E548D194", "E5555FC9", "E5AD0870", "E5B9BC12", "E5CE9B68", "E5EB472F", "E6057E0E", "E6179AC8",
-         "E6C9E584", "E6D25D52", "E7197B2F", "E742BEF8", "E7950AC6", "E8595270", "E8DF1505", "E933C854",
-         "E9418F2B", "E957F998", "E9C23AF2", "E9C963FA", "E9D9D62D", "EA44678B", "EA63EF53", "EA7989C9",
-         "EA7FA4E5", "EAB07095", "EB525269", "EB56E379", "EB80707D", "EBB440AA", "EC37F3F4", "EC7795EF",
-         "ECAB844A", "ED32FDEB", "ED37AD68", "ED59D664", "ED7612B1", "ED97A59F", "EDABE6E5", "EDF50843",
-         "EDF80076", "EDFA5DD6", "EE820F6C", "EEDA760B", "EEF81806", "EF3165DD", "EF425C9C", "EF4AFC8D",
-         "EF8F7E31", "EF900B33", "EFF72A27", "F0392B8B", "F067A538", "F0849A87", "F094E9C1", "F0B31C1F",
-         "F0CD3991", "F174B63F", "F18C3D63", "F1FAC39E", "F246D466", "F286FC0D", "F315224C", "F3BBED45",
-         "F3FE5BB7", "F403A82B", "F42A6DD6", "F4915049", "F4A82327", "F4DA9662", "F4DF02E4", "F516B42E",
-         "F588060A", "F5EFB78B", "F65B90A9", "F6B809D4", "F6F1E372", "F6F9E810", "F6FF1D51", "F70B37E2",
-         "F72AE12F", "F788E066", "F7D3EE32", "F7E2A1E5", "F7E7B012", "F80ED43F", "F83F0BC3", "F89BFCC3",
-         "F8C7E937", "F8F80BAC", "F99F5E9F", "F9AA6324", "F9FDC3C3", "FA1BEFDE", "FA8E9FFA", "FA935106",
-         "FA9D0DA3", "FAA17DE1", "FAE59C0F", "FB56669D", "FB5761F1", "FBEE1292", "FBFACA16", "FC09A000",
-         "FC423E58", "FC80B32C", "FD0A5DDC", "FD89DFAD", "FE06283C", "FE65E656", "FE829657", "FF610CE2",
+         "017A9B2A", "02E41CE9", "02FD4AA6", "030A2FA9", "03A12AAB", "03FA6301", "041D48E1", "065566CA",
+         "0896F7F8", "089949C5", "091837D8", "096CB589", "09B4A85E", "0A8E9097", "0B185AFA", "0B630951",
+         "0E091048", "0F5E770A", "0FAEC112", "0FE01901", "10E507D5", "10FA30C8", "1134482C", "11A31483",
+         "11C6AE59", "132A6BBE", "135A8E70", "13818B98", "1433C52D", "14E13F7D", "15C6A8D4", "16087D38",
+         "16BA0BF6", "170AF810", "1926EC15", "19D7CF1F", "1A905255", "1ABC798F", "1BCB05EB", "1C9A11B7",
+         "1CF44462", "1D310329", "1D9385D2", "1E77374D", "1EE96834", "1F36C62E", "200FF810", "206FEFBD",
+         "2081F85B", "22A015EA", "2301D084", "239DCF18", "24E53A3C", "24F4E6CA", "26678367", "26B3EB9E",
+         "26E4F570", "288527B5", "2B7D66D0", "2BBB9C63", "2BBBDCFA", "2C16D1AE", "2CE838FA", "2D6436EA",
+         "2F3B4B59", "2FB1B910", "2FF5E26B", "30FC8C3C", "31C21F04", "320E8956", "32E9149D", "33C529CC",
+         "33FE4D77", "34CE70DD", "354A7E5F", "357BC8C5", "37B49E7E", "3DE1B86A", "3E01C3BA", "3F624F3E",
+         "414CC31F", "42E96240", "437B2DB3", "43DC6044", "442E59E0", "4438D303", "451297DC", "45A61BDF",
+         "4814C282", "4AA19CBF", "4AB83BD8", "4C1074E1", "4C9E7BBC", "4CF300C1", "4EABEB5A", "4EC926F6",
+         "5050319B", "5147D8D2", "5148B293", "5216D0E0", "52DB42C3", "549A3003", "55B2833F", "55D17AE8",
+         "56BF2D35", "57BD9854", "58338409", "58AC098B", "58B06E68", "5914077D", "59B4C442", "5A10B5A7",
+         "5A3CDFFF", "5B182E1C", "5C73A23F", "5DB399F8", "5DE360D2", "5EB252E7", "5FF2E7F8", "61C81568",
+         "6253C887", "625DFF3E", "62BD170A", "62F0F435", "62F1E972", "63A7EA33", "6466E325", "648FC4D2",
+         "661A3C69", "661CAAC4", "66D7CB66", "67ABF499", "67FF14D4", "6878C4E4", "691AE5AF", "695D6A80",
+         "6A9A095D", "6AB30FD8", "6B0B0390", "6C476C59", "6CF317F9", "6E593726", "6EC90375", "72819F5D",
+         "744CFE88", "74DC4947", "7562BBE5", "764BB859", "7686B443", "76B7A4D1", "791B2FBE", "7989F181",
+         "79B1B510", "7AB663FF", "7ACF0E03", "7AD05FC8", "7AD7B19D", "7B1C8206", "7B60986B", "7BA49843",
+         "7C03DB8E", "7DD7073F", "7E3BFECB", "7E5F4EC2", "81432B87", "81780EFD", "81B45E42", "83D9001B",
+         "86C09AA9", "874DD237", "883CF8F5", "8864E1C1", "899258E9", "89C9669D", "8BEE8304", "8BF5A957",
+         "8D759656", "8E02548B", "8EB1FC57", "8EE17F46", "90269BEA", "90B5CC55", "91EEF65F", "929AE84C",
+         "92B5A34D", "937C46AE", "93D4E37A", "93DF3D95", "93E168FF", "9555E6AE", "96D7F4B9", "99C275A7",
+         "9A569F00", "9A5D5459", "9B9331D9", "9BA37E5A", "9BA82216", "9C80254F", "9EE69C97", "9EF981BC",
+         "A07488DD", "A0EFCD86", "A190FE2E", "A1C93EBE", "A1D6F4B5", "A2660925", "A2BB1113", "A32F9863",
+         "A48219CB", "A49D1FE8", "A4D4EA43", "A5568F64", "A5A88A0E", "A66F4632", "A7E23006", "A9ED840E",
+         "AA8FB49A", "AA961E3F", "AC957C34", "AF234778", "AF6B0860", "AFFDE978", "B027405F", "B0FA05B5",
+         "B11E3D2F", "B42D5713", "B4F3E8B3", "B61A4EEC", "B6F6B018", "B7774C7E", "B7F6EE5C", "B87AA635",
+         "B885866A", "B9742BB7", "BB13FC07", "BBB295ED", "BDAFCB06", "C328F654", "C3511E29", "C3599A67",
+         "C3F75361", "C47D1BD0", "C6EB379B", "C84A4ADA", "C8651827", "C94A0E28", "C98BCCA0", "CA20F27C",
+         "CA727B4F", "CBD8FAC5", "CC4BD28C", "CC801244", "CD4366FA", "CD75440C", "CDD2BB0B", "CFBD793B",
+         "D1B2E040", "D20997C3", "D2A46898", "D323CDCD", "D6B4598A", "D70BE797", "D91C88BA", "D94D1298",
+         "DC7C5AB3", "DC980D4C", "DD081278", "DD7452E0", "DDFF754A", "DF0157A2", "DF42DE8E", "E04FF21B",
+         "E07854CF", "E0C4045F", "E0EA6A10", "E206E9C1", "E2115839", "E2931FF9", "E2D468D2", "E3A789E2",
+         "E404DE0D", "E4677205", "E487CB3C", "E5CE9B68", "E6179AC8", "E6C9E584", "E7950AC6", "E957F998",
+         "E9C23AF2", "E9D9D62D", "EA63EF53", "EA7989C9", "EB80707D", "EBB440AA", "ECAB844A", "ED32FDEB",
+         "EDABE6E5", "EDF50843", "EF3165DD", "EF4AFC8D", "EF8F7E31", "EFF72A27", "F067A538", "F094E9C1",
+         "F42A6DD6", "F588060A", "F6B809D4", "F72AE12F", "F788E066", "F7D3EE32", "F89BFCC3", "F8C7E937",
+         "F99F5E9F", "FA1BEFDE", "FA8E9FFA", "FC09A000", "FC423E58", "FD0A5DDC", "FD89DFAD", "FE829657",
       };
+      const std::unordered_set<std::string> tonemap_msaa_hashes =
+      {
+         "03E03D40", "04C656B8", "0519FB06", "064D448E", "0695C9F3", "07B4D501", "07C68BAB", "0861D30F",
+         "0A00152B", "0B7384D3", "0E6FE4F8", "0EBBB96C", "0EEF32EC", "0F99333A", "0FF4F1ED", "10E4417D",
+         "1270D0EC", "14C26848", "165D5247", "198494A4", "19C430BE", "1B299087", "1C77312D", "1CAE6D6F",
+         "1F0750AD", "20636423", "21464FC7", "21BE688D", "22DE5B73", "22F010EB", "24300CBA", "263EBE86",
+         "26C4B57E", "2782EEA2", "29298218", "2964AE39", "2AB99423", "2B409D68", "2B8EE3F5", "2D11F827",
+         "2D2FB973", "2D80E5D3", "2D9B6252", "2DB69A54", "2DCFD276", "2E186317", "2E498038", "2F01BFBC",
+         "2F76B38D", "308FCEBF", "32ADFFD3", "3384DF05", "33E3C280", "346D3948", "34A06AA9", "362F4D68",
+         "378C35C7", "37B87F90", "37DD2885", "38079733", "385FBB01", "388C79F4", "3939FB77", "3C1F7155",
+         "3D7314CC", "3DCDACC7", "3E1383CA", "3F8613D3", "4199CFDF", "421A5C7B", "42F44FD0", "4508351C",
+         "459869E3", "460D60D1", "46742EA8", "475CB1D1", "4907D52B", "498BD2A9", "4A429984", "4A5206E0",
+         "4BC78905", "4EC092A8", "4F1932A4", "4FF468C1", "50392035", "522241EC", "532942B9", "5398C03D",
+         "53DE1099", "53F01C81", "53F6891F", "54586C38", "54B10D87", "54DD1BD6", "5679FD1F", "56DDBE85",
+         "57246D80", "582E2ED4", "58A00486", "5A55F2E2", "5A777967", "5AF0C0B5", "5B7CC729", "5BE9226D",
+         "5BE961AA", "5C2DA465", "5E94E593", "5F3B0080", "5F4999A8", "60324BF8", "60590F45", "609CB845",
+         "610771CB", "61A99971", "62254CE8", "63BDD8F9", "63C2EDC9", "641B03CC", "644201AA", "64783C77",
+         "65640879", "6590529C", "67A672D7", "685F0C60", "69CBCA59", "69F2232D", "6C81B7FB", "6E84836C",
+         "6F8050C1", "6FDA9348", "6FE4CF54", "727A3BB9", "7324F134", "73F4D011", "74BF10E3", "74D14F27",
+         "757DEA89", "75CD3931", "77581ECD", "78933D6D", "7963F526", "79CE51FC", "7AABEF53", "7AB06739",
+         "7AF55E6A", "7B1E21EA", "7B2F0940", "7CC4595D", "7DFB9957", "7DFFAE69", "7E5A26C9", "7FA3B0CF",
+         "7FD78E79", "801480A8", "8044D4C7", "80DFAD26", "81AF01BF", "820BCA19", "835FA477", "83F717AA",
+         "841EC27F", "85527DDB", "8568C39A", "8679BC03", "87186E3D", "87FDF8CA", "88203488", "888A947F",
+         "89DFB535", "8AF251AE", "8BD2DE97", "8BE41B48", "8D69D40C", "8E15CDD5", "8F03ABFD", "90965D46",
+         "93800105", "94028D02", "94975C30", "956648F8", "96DFF01E", "97C35800", "98B49722", "9908416A",
+         "994C190D", "997A8E39", "9BB99C72", "9DA8A75F", "9E5D4E6A", "9F1201F3", "A0C368E6", "A0D7ECF2",
+         "A0EFA384", "A1A32D4F", "A1ED4C88", "A2B4F721", "A2B92ED5", "A2BD189C", "A2E27B3A", "A30F6659",
+         "A44DB5EE", "A4537C74", "A55F7CC1", "A5CF0162", "A66B117A", "A6BC8A6F", "A75185C7", "A7B57A76",
+         "A7E86E7D", "AA3B30C0", "AD6E5AAF", "ADC6C18C", "ADDFA430", "AE3CDA80", "B01CF5A0", "B0A06829",
+         "B138505A", "B3C762E5", "B445F8A7", "B50D5A32", "B652BF52", "B65E31C0", "B6AC5FAC", "B6F8C32B",
+         "B95418CC", "B9CB3492", "BBA1D753", "BBA315CA", "BC115D67", "BD543E13", "BDD4A11F", "BEB5A049",
+         "BEBDE54C", "C0A96F69", "C157DDA5", "C1887C13", "C35F9AC4", "C671A589", "C7D6C56D", "C96E4FB5",
+         "C99BD7BA", "C9C150F1", "C9F11E91", "CBBD9F86", "CCB60306", "CEDF83CA", "CF1266D9", "D11D9181",
+         "D1330E5D", "D158AD04", "D248F99B", "D363CBC7", "D5319C81", "D5758B67", "D580DFBC", "D5D20A6F",
+         "D6709016", "D683AEAB", "D69F5FAF", "D72CB96D", "D8272ADD", "D932834C", "D99BA85E", "D9A3B329",
+         "D9C2C05A", "DAD120A7", "DBE5E23D", "DD70BECC", "DD8FB133", "DE87FF96", "DF6CEB97", "DFD693CE",
+         "E0B2B4BF", "E0DB0F67", "E102A32E", "E10C5B14", "E1F5F54F", "E274E502", "E280287D", "E2A14110",
+         "E306091E", "E34F3AEF", "E44E2B83", "E4C240E5", "E4D9E9C1", "E548D194", "E5B9BC12", "E5EB472F",
+         "E6D25D52", "E742BEF8", "E933C854", "E9418F2B", "EAB07095", "EC7795EF", "ED97A59F", "EDFA5DD6",
+         "EE820F6C", "EEDA760B", "EEF81806", "F0392B8B", "F0B31C1F", "F174B63F", "F18C3D63", "F246D466",
+         "F3BBED45", "F4A82327", "F4DF02E4", "F516B42E", "F6F9E810", "F6FF1D51", "F80ED43F", "F8F80BAC",
+         "FAA17DE1", "FAE59C0F", "FB5761F1", "FBEE1292", "FBFACA16", "FC80B32C", "FE06283C", "FE65E656",
+      };
+      const std::unordered_set<std::string> tonemap_temporal_filtering_hashes =
+      {
+         "00166EC5", "002DDAD6", "0075D3F4", "0200BDFE", "02F094CB", "038BE478", "03B7BC01", "0528EB3B",
+         "06EAC0BD", "07922DE6", "08E5CA64", "09BF9C0A", "0A7D2AB7", "0C8EEAB9", "0C996516", "0EADF19E",
+         "0ED69EDC", "0EF70926", "0F6EB0AD", "0FA7F0E5", "13F264EA", "15322E92", "1633F212", "16563BE3",
+         "16BF1A61", "16E3B94E", "16EA86CB", "17B73BDC", "17C3707F", "190D1576", "19141C14", "192ECEE7",
+         "1A8B6A6C", "1C10FFC5", "1C8E3671", "1E29C65E", "1FC08EA7", "210F3282", "2153513B", "223C86C0",
+         "249C0675", "24EEEC52", "2528310D", "257974BB", "273BEBB3", "28497125", "28578820", "2C9CEEFF",
+         "2CB4C9E3", "2DA2CF57", "2DD26138", "2E86DD9C", "2EE637BE", "2F1EAFF0", "2F1F6B3D", "2F5C4BDA",
+         "2FAD0D44", "30017FA4", "3019534B", "30ED371C", "31E456F8", "31ED3B95", "3249C3A9", "327F3A60",
+         "330489FE", "3367E970", "33882B4C", "339BB448", "33B14E08", "33ED7D32", "34DAD421", "36A13D8C",
+         "36F1CDEE", "37FD6ABF", "38A2D388", "39FA8DE2", "3AE2F5ED", "3B3B6E9B", "3B576C70", "3C86D11F",
+         "3E2A3B24", "3EC82042", "3F2D1B72", "3FFE167F", "40CCF3D1", "40DD49E4", "4100D989", "413BBC18",
+         "44499784", "4598B0C8", "48FC62D6", "499CF747", "4C0788C3", "4C0DDF26", "4C3BF5BB", "4D8F8DA5",
+         "4E32D074", "4EAE3394", "4EF631AB", "5067A542", "53294A07", "53954C87", "549FC784", "5520BC5F",
+         "56C5B6A5", "57C31245", "58A893E8", "59056720", "59273E0B", "595AC111", "59AD2E52", "59C80031",
+         "5A0CF2A0", "5B5D77BE", "5B787E3B", "5DDFCB0D", "60ECD50D", "61CCD51F", "61E3FD2A", "629E2AB3",
+         "63855BD4", "644ECD25", "64B2AED1", "66DBADCD", "674F1E67", "67A4CC5E", "67E762F8", "698AF283",
+         "6BAD786C", "6BF5AA12", "6C3294CA", "6CDF0AD7", "6D7EC5CE", "6E4B5A43", "6EC40ABC", "6ECC46E4",
+         "702426E9", "7122B6DD", "72F594E9", "7311FD7B", "74BAF00D", "7532B09A", "7603382E", "77768C34",
+         "787019FE", "798898F5", "7989B903", "79B049F4", "7A6A7BDA", "7AC7E9F9", "7AFB968A", "7B463403",
+         "7BAD7360", "7C1589E2", "7C31AFDC", "7F0DFB4C", "7F122A7D", "80951CF5", "80A2235E", "80DEFAB8",
+         "828E5C3B", "83F1EE4B", "85CA46A7", "85CDC472", "87709CC2", "8A939482", "8D0D1543", "8D22ED31",
+         "8DBCCB81", "8E8E6262", "9002EE40", "908CA16F", "91D06051", "922A2D86", "938CC13C", "939575D9",
+         "9485BC3F", "954ACC09", "95DF8D51", "97E04450", "9825C5B3", "9969DF0D", "9984F1E4", "9A25A226",
+         "9B14E063", "9B88E2FD", "9BB88F13", "9C56CE87", "9E072E34", "9E3AD8B5", "9F16A8A7", "A01B0B0D",
+         "A1798B9E", "A2DE01A0", "A57C9FDE", "A628ECA0", "A6370A54", "A78BBE77", "A78BCA1D", "A9084770",
+         "A92E76F8", "A990B922", "AB9A0990", "AC4BFB7B", "AE1EA3AD", "AE920A40", "B0ACA490", "B13AB71A",
+         "B1436F94", "B14B2FD9", "B153A07B", "B19A05D3", "B29F2A49", "B51A88AD", "B52ADD74", "B784A905",
+         "B7C3926E", "B7E024E5", "B969B7BC", "B9D2C253", "BADF0F1F", "BB8C6785", "BC2FEE22", "BF2D1510",
+         "C01F94E8", "C08017F9", "C12A4E7F", "C1E5FBB5", "C335947E", "C389C24C", "C44EDAFD", "C6B618DF",
+         "C72F8EC0", "C80B11E7", "C8593F8B", "C9139B11", "CA2881BD", "CB62E9D8", "CBE5F623", "CC803C6C",
+         "CC8B83DE", "CCB19A12", "CCBFEBC6", "CD25A16F", "CF047CEF", "CF284D21", "CF65AE92", "CFF48287",
+         "D146F8FF", "D24E52D8", "D26702A2", "D2778D0D", "D2911DA6", "D328DC2E", "D36727FB", "D3DB384D",
+         "D3F41864", "D457EA1B", "D46EE74D", "D5EB08E3", "D6BCEED2", "D6D054FE", "D6E6F479", "D8A0DF23",
+         "D8CCE44E", "D8ED0F94", "D9409FFA", "DA991B24", "DB672C06", "DB88CAF4", "DBC646A1", "DC78B31F",
+         "DE11B0F8", "DF679D48", "E0543C2F", "E132D8A2", "E1ED5C9A", "E29B55D1", "E2CEAE63", "E4DE87A5",
+         "E5555FC9", "E5AD0870", "E6057E0E", "E7197B2F", "E8595270", "E8DF1505", "E9C963FA", "EA44678B",
+         "EA7FA4E5", "EB525269", "EB56E379", "EC37F3F4", "ED37AD68", "ED59D664", "ED7612B1", "EDF80076",
+         "EF425C9C", "EF900B33", "F0849A87", "F0CD3991", "F1FAC39E", "F286FC0D", "F315224C", "F3FE5BB7",
+         "F403A82B", "F4915049", "F4DA9662", "F5EFB78B", "F65B90A9", "F6F1E372", "F70B37E2", "F7E2A1E5",
+         "F7E7B012", "F83F0BC3", "F9AA6324", "F9FDC3C3", "FA935106", "FA9D0DA3", "FB56669D", "FF610CE2",
+      };
+#if 0 // MSAA permutations. MSAA looks bad and isn't really compatibile with Luma anyway, so for now we disable it, it saves us startup times (from all the tonemapper shaders compilations, especially on first boot)
+      redirected_shader_hashes["Tonemap"].insert(tonemap_msaa_hashes.begin(), tonemap_msaa_hashes.end());
+#endif
+#if 0 // Temporal filtering permutations. This type of TAA is broken anyway so it's not worth wasting compilation time on).
+      redirected_shader_hashes["Tonemap"].insert(tonemap_temporal_filtering_hashes.begin(), tonemap_temporal_filtering_hashes.end());
+#endif
 #if DEVELOPMENT && 0
       // The eye tracker luminance weights debug view permutations, skip compiling them outside of debugging, they aren't needed
       redirected_shader_hashes["Tonemap"].insert(
@@ -1921,15 +2094,25 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
          {0x35B62AAF, {{0}, {}}}, // Upscale (Temporal Filtering)
          {0x6C8FE673, {{0}, {}}}, // FXAA
          {0x5554278D, {{0}, {}}}, // SMAA
+         {0x50FCE30F, {{0}, {}}}, // SMAA T2x
+         {0x148F93C7, {{0}, {}}}, // SMAA T2x without motion vectors
          {0x8ADB0AAD, {{0}, {}}}, // PostFX
          {0x65D9186F, {{0}, {}}}, // PostFX
          {0x5EA57AF3, {{0}, {}}}, // PostFX
          {0xF584A327, {{0}, {}}}, // PostFX
+         {0x86C2B514, {{0}, {}}}, // PostFX
          {0x84DB2096, {{0}, {}}}, // Blur UI
       };
       for (const auto& tonemap_hash : redirected_shader_hashes["Tonemap"])
       {
          auto_texture_format_upgrade_shader_hashes[Shader::Hash_StrToNum(tonemap_hash)] = {{0}, {}};
+      }
+      for (const auto& tonemap_hashes : {&tonemap_msaa_hashes, &tonemap_temporal_filtering_hashes})
+      {
+         for (const auto& tonemap_hash : *tonemap_hashes)
+         {
+            auto_texture_format_upgrade_shader_hashes[Shader::Hash_StrToNum(tonemap_hash)] = {{0}, {}};
+         }
       }
 #endif
       texture_format_upgrades_lut_size = 32;
@@ -2038,6 +2221,12 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
          0xDA6D8AA0, // temporal filtering version
       };
 
+#if !DEVELOPMENT
+      // Merged into "AmbientOcclusionVolume_0x570E07E7_0xC43EE4EC"
+      old_shader_file_names.emplace("AmbientOcclusionVolume_0x570E07E7.ps_5_0.hlsl");
+      old_shader_file_names.emplace("AmbientOcclusionVolume_0xC43EE4EC.ps_5_0.hlsl");
+#endif
+
 #if DEVELOPMENT
       forced_shader_names.emplace(Shader::Hash_StrToNum("74F79E89"), "Clean to Black");
       forced_shader_names.emplace(Shader::Hash_StrToNum("4B06125F"), "Clean to Black");
@@ -2047,8 +2236,11 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       forced_shader_names.emplace(Shader::Hash_StrToNum("B9DD88BE"), "SMAA Weights Detection");
       forced_shader_names.emplace(Shader::Hash_StrToNum("1445F2D0"), "SMAA Weights Detection + Temporal Reprojection");
       forced_shader_names.emplace(Shader::Hash_StrToNum("5554278D"), "SMAA");
-      forced_shader_names.emplace(Shader::Hash_StrToNum("29C5D2F6"), "Temporal Accumulation");
-      forced_shader_names.emplace(Shader::Hash_StrToNum("4053E8B2"), "Temporal Accumulation Resolve");
+      forced_shader_names.emplace(Shader::Hash_StrToNum("C8873B8F"), "Water Grid Vector Map");
+      forced_shader_names.emplace(Shader::Hash_StrToNum("57A47ED1"), "Swapchain Copy");
+      forced_shader_names.emplace(Shader::Hash_StrToNum("5E003A74"), "Swapchain Copy (Bilinear Upscale)");
+      forced_shader_names.emplace(Shader::Hash_StrToNum("29C5D2F6"), "Deferred FX AA Temporal Accumulation");
+      forced_shader_names.emplace(Shader::Hash_StrToNum("4053E8B2"), "Deferred FX AA Copy (Alpha 0.5)");
 #endif
 
       game = new WatchDogs2();

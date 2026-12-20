@@ -161,6 +161,9 @@ __int64 __fastcall Hooked_CDeferredFxAntialiasRendererPrepare(__int64 a1, uintpt
             
             g_perFrame.ViewRotProjectionMatrix = ComputeViewRotProjectionPureMatrix();
          
+            // TODO: CurrJitters sometimes stays constant while the scene projection keeps jittering. Check whether
+            // m_lastCurrentCamera.m_jitter is already stale here. Compare it with the projection offset for the same
+            // viewport and render frame, then trace g_perFrame.CurrJitters through the LumaData upload and DrawSR.
             float2 jitter = {0.0, 0.0};
             jitter.x = m_viewportPrivateData->m_motionBlur.m_lastCurrentCamera.m_jitter[0] * (float)m_viewportPrivateData->m_viewportSize[0];
             jitter.y = m_viewportPrivateData->m_motionBlur.m_lastCurrentCamera.m_jitter[1] * (float)m_viewportPrivateData->m_viewportSize[1];

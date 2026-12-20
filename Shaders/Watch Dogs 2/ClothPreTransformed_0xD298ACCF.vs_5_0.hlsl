@@ -149,12 +149,6 @@ cbuffer PreviousSkinCache : register(b9)
 
 ByteAddressBuffer CachedSkinVertices : register(t1);
 
-
-
-// 3Dmigoto declarations
-#define cmp -
-
-
 void main(
   float4 v0 : position0,
   int4 v1 : texcoord2,
@@ -163,19 +157,16 @@ void main(
   float4 v4 : texcoord1,
   float4 v5 : texcoord0,
   uint vertexID : SV_VertexID,
-  out float4 o0 : TEXCOORD0,
-  out float4 o1 : TEXCOORD1,
-  out float4 o2 : TEXCOORD2,
-  out float4 o3 : TEXCOORD3,
-  out float4 o4 : TEXCOORD4,
+  out float3 o0 : TEXCOORD0,
+  out float3 o1 : TEXCOORD1,
+  out float3 o2 : TEXCOORD2,
+  out float3 o3 : TEXCOORD3,
+  out float3 o4 : TEXCOORD4,
   out float4 o5 : TEXCOORD5,
   out float4 o6 : TEXCOORD6,
   out float4 o7 : SV_Position0)
 {
   float4 r0,r1,r2,r3;
-  uint4 bitmask, uiDest;
-  float4 fDest;
-
   r0.xyz = v3.zyx * float3(2,2,2) + float3(-1,-1,-1);
   o0.x = dot(r0.xyz, WorldMatrix._m00_m10_m20);
   o0.y = dot(r0.xyz, WorldMatrix._m01_m11_m21);
@@ -241,5 +232,4 @@ void main(
   r0.xyzw = DetailUVTiling1.xyzw * r0.xyzw;
   o6.zw = r0.xy + r0.zw;
   o6.xy = r1.xy + r1.zw;
-  return;
 }

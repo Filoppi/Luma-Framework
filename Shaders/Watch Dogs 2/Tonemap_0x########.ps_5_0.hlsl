@@ -1,4 +1,6 @@
-#include "../Includes/Common.hlsl"
+#include "Includes/Common.hlsl"
+#include "Includes/HillACES.hlsl"
+#include "Includes/ColorGradingLUTEncoding.hlsl"
 
 // The final scene post process pass: DoF composition, bloom, lens dirt, tonemapping (HDR color grading LUT or ACES), vignette, film grain and dithering.
 // The game has 1440 permutations of it, all listed below (the hash list is in c++).
@@ -1079,18 +1081,6 @@ Texture2D<float4> HDRLighting__PostFxMaskTexture__TexObj__ : register(T_POST_FX_
 Texture3D<float4> HDRLighting__ColorRemapHDRTexture : register(T_LUT);
 #endif
 
-static float LUTSize = 32.0;
-static float LUTMax = LUTSize - 1.0;
-
-float3 EncodeLUTInput(float3 color)
-{
-  return saturate(log2(abs(color)) * 0.0632478595 + 0.690302372); // LUT Log encoding (Abs+Saturate because it's free) (negative values are probably not supported)
-}
-float3 DecodeLUTInput(float3 color)
-{
-  return exp2((color - 0.690302372) / 0.0632478595); // LUT Log decoding (this decodes the LUT input back, not necessarily the LUT output, which might be linear already)
-}
-
 // Corrects transfer function encoded LUT coordinates to return more accurate LUT colors for LUTs that have an encoded input but linear output.
 // Assuming a 2 pixels 1D LUT, the first point would map 0 to 0 and the second point 1 to 1.
 // Now, if the LUT was meant to be sampled in gamma 2.2 space (as it should, otherwise the point distribution would all be focused on highlights),
@@ -1108,56 +1098,14 @@ float3 AdjustLUTCoordinatesForLinearOutputLUT(const float3 encodedLUTCoordinates
 {
   float3 previousEncodedLUTCoordinates = floor(encodedLUTCoordinates * LUTMax) / LUTMax;
   float3 nextEncodedLUTCoordinates = ceil(encodedLUTCoordinates * LUTMax) / LUTMax;
-  float3 previousLinearLUTCoordinates = DecodeLUTInput(previousEncodedLUTCoordinates);
-  float3 linearLUTCoordinates = DecodeLUTInput(encodedLUTCoordinates);
-  float3 nextLinearLUTCoordinates = DecodeLUTInput(nextEncodedLUTCoordinates);
+  float3 previousLinearLUTCoordinates = DecodeBlendedLUTInput(previousEncodedLUTCoordinates);
+  float3 linearLUTCoordinates = DecodeBlendedLUTInput(encodedLUTCoordinates);
+  float3 nextLinearLUTCoordinates = DecodeBlendedLUTInput(nextEncodedLUTCoordinates);
   // Every step size is different as it depends on where we are within the transfer function range.
   const float3 stepSize = nextLinearLUTCoordinates - previousLinearLUTCoordinates;
   // If "stepSize" is zero (due to the LUT pixel coords being exactly an integer), whether alpha is zero or one won't matter as "previousEncodedLUTCoordinates" and "nextEncodedLUTCoordinates" will be identical.
   const float3 blendAlpha = safeDivision(linearLUTCoordinates - previousLinearLUTCoordinates, stepSize, 1);
   return lerp(previousEncodedLUTCoordinates, nextEncodedLUTCoordinates, blendAlpha);
-}
-
-// From Stephen Hill
-// Luma: optionally extends the curve for HDR. That happens in the space the curve works in (between the two matrices), where it's purely per channel,
-// so every channel switches to the extension exactly where its own curve reaches mid gray, without steps.
-float3 ACESFittedAP1(float3 color, bool extendForHDR = false)
-{
-  // sRGB => XYZ => D65_2_D60 => AP1 => RRT_SAT
-  const float3x3 ACESInputMat = {
-    { 0.59719, 0.35458, 0.04823 },
-    { 0.07600, 0.90834, 0.01566 },
-    { 0.02840, 0.13383, 0.83777 }
-  };
-
-  // ODT_SAT => XYZ => D60_2_D65 => sRGB
-  const float3x3 ACESOutputMat = {
-    { 1.60475, -0.53108, -0.07367 },
-    { -0.10208, 1.10813, -0.00605 },
-    { -0.00327, -0.07276, 1.07602 }
-  };
-
-  color = mul(ACESInputMat, color);
-
-  float3 a = color * (color + 0.0245786) - 0.000090537;
-  float3 b = color * (0.983729 * color + 0.4329510) + 0.238081;
-  float3 curveColor = a / b;
-
-  if (extendForHDR)
-  {
-    // Continue the curve beyond mid gray with its tangent at output mid gray (the display mapping happens later, in the swapchain copy).
-    // The input here went through the game's 0.822 pow, which the line undoes, so highlights keep growing linearly with the scene light.
-    // Grey stays grey through the matrices, so these were found numerically on the grey curve.
-    const float midGrayIn = 0.263146682; // Curve input mapped to mid gray (with the pow)
-    const float linearMidGrayIn = 0.197167459; // Same, without the pow
-    const float midGraySlope = 0.991893682; // Curve slope at mid gray, against the input without the pow
-    float3 extendedColor = MidGray + (pow(abs(color), 1.0 / 0.822222173) - linearMidGrayIn) * midGraySlope;
-    curveColor = color >= midGrayIn ? extendedColor : curveColor;
-  }
-
-  color = mul(ACESOutputMat, curveColor);
-
-  return color;
 }
 
 // Wang integer hash
@@ -1222,6 +1170,7 @@ void main(
   float2 blueUV = saturate(uv);
 #if CHROMATIC_ABERRATION
   // Horizontal shift of red and blue in opposite directions (green stays)
+  // TODO: After super resolution, use the resolved scene texel size for chromatic aberration and MPEG offsets. See "LUMA_SUPER_RESOLUTION_PLACEMENT".
   float2 redBlueShift = ChromaticAberationStrength * ViewportSize.z * float2(8.0, -8.0);
 #if LENS_DISTORTION
   float2 lensOffset = uv - preLensDistortionUV;
@@ -1314,16 +1263,35 @@ void main(
   r0.x = r0.x * r0.x;
   float dof = saturate(r0.x * BokehParams.z + -0.5);
 
-  float4 dofSample = HDREffects__ColorAndMaskTexture__TexObj__.Sample(ColorClamp_s, altUV).xyzw;
+  float2 postFXJitterUV = 0.0;
+#if ENABLE_LUMA // TODO: Remove re-jittering once TAA always runs before tonemapping. See "LUMA_SUPER_RESOLUTION_PLACEMENT". I'm not sure whether this makes sense here right now.
+  // Only the native SMAA T2x path still has jittered scene color at composition.
+  if (LUMA_SUPER_RESOLUTION_PLACEMENT == 0 || LumaSettings.SRType == 0)
+    postFXJitterUV = GetSceneJitterPixels() * ViewportSize.zw;
+#endif
+  float4 dofSample = HDREffects__ColorAndMaskTexture__TexObj__.Sample(ColorClamp_s, altUV - postFXJitterUV).xyzw;
   float3 dofColor = dofSample.rgb;
   float dofIntensity = min(1, max(dofSample.w, dof));
-  float4 bloomSample = HDRLighting__BloomMap__TexObj__.Sample(ColorClamp_s, altUV).xyzw;
+  float4 bloomSample = HDRLighting__BloomMap__TexObj__.Sample(ColorClamp_s, altUV - postFXJitterUV).xyzw;
   float3 bloomColor = bloomSample.rgb;
 
   float3 postProcessedColor = lerp(sceneColor, dofColor, dofIntensity);
+#if ENABLE_LUMA && ENABLE_HIGHLIGHTS_SOFTENING
+  // Luma: compress the scene highlights before adding bloom, to avoid the stepped edges around strong lights (in SDR their cores clipped and blended into the bloom halo,
+  // while with the highlights extension they keep going way brighter than it). The bloom was generated from the uncompressed scene, so it keeps its full strength.
+  // Per channel log curve, starting with a slope of 1 at the shoulder and without a max, so the peak is still reachable.
+  // The shoulder is set where the game's ACES had already compressed most of the range (it returns ~0.88 at 4), unlike Unreal's tonemapper (1.35).
+  if (LumaSettings.DisplayMode == 1 || ImproveSDRTonemapping)
+  {
+    const float strength = 0.85;
+    const float shoulderStart = 4.0;
+    float3 compressedColor = shoulderStart + (shoulderStart * log(1.0 + (strength * ((postProcessedColor / shoulderStart) - 1.0))) / strength);
+    postProcessedColor = postProcessedColor > shoulderStart ? compressedColor : postProcessedColor;
+  }
+#endif // ENABLE_LUMA && ENABLE_HIGHLIGHTS_SOFTENING
   bloomColor = max(0.0, bloomColor); // Clamp bloom negative colors just in case they had happened, they'd be trash
   postProcessedColor += bloomColor;
-#if 1 // Luma: disabled? // TODO!!!
+#if 1 // Luma: disable? // TODO!!!
   // Pre tonemap bloom
   postProcessedColor /= bloomSample.w + 1.0;
 #endif
@@ -1340,9 +1308,9 @@ void main(
 #if LENS_DIRT_ADDITIVE
   lensDirtColor += HDRLighting__LensDirtTexture2__TexObj__.Sample(HDRLighting__LensDirtTexture2__SampObj___s, altUV).rgb * LensParams1.y;
 #endif // LENS_DIRT_ADDITIVE
-  float4 lensDirtBloomSample = HDRLighting__LensDirtBloomSource__TexObj__.Sample(ColorClamp_s, uv).xyzw;
+  float4 lensDirtBloomSample = HDRLighting__LensDirtBloomSource__TexObj__.Sample(ColorClamp_s, uv - postFXJitterUV).xyzw;
   float3 lensDirtFinalColor = lensDirtBloomSample.rgb / (lensDirtBloomSample.w + 1.0);
-  lensDirtFinalColor = max(0.0, lensDirtFinalColor); // Luma: disabled? // TODO!!!
+  lensDirtFinalColor = max(0.0, lensDirtFinalColor); // Luma: disable? // TODO!!!
   postProcessedColor += lensDirtFinalColor * lensDirtColor;
 #endif // LENS_DIRT
 
@@ -1352,36 +1320,38 @@ void main(
 
 #if COLOR_GRADING_TONEMAP_LUT
 
-  float3 lutCoords = EncodeLUTInput(postProcessedColor);
-#if 1 // Luma: LUT is now linear, so skew coordinates!
+  float3 lutCoords = EncodeBlendedLUTInput(postProcessedColor); // Luma: the vanilla encoding, unless the LUT was generated with a range starting from 0
+#if ENABLE_LUMA // Luma: LUT is now linear in output, so skew the input coordinates to be more continuous!
   lutCoords = AdjustLUTCoordinatesForLinearOutputLUT(lutCoords);
-#endif
+#endif // ENABLE_LUMA
   lutCoords = lutCoords * (1.0 - (1.0 / LUTSize)) + (0.5 / LUTSize); // Acknowledge half texel offset
   tonemappedColor = HDRLighting__ColorRemapHDRTexture.SampleLevel(ColorClamp2D_s, lutCoords, 0).rgb; // Log in, linear out
 #if 0 // Luma: optionally changed LUT output encoidng to Log instead of linear...
   tonemappedColor = DecodeLUTInput(tonemappedColor);
 #endif
-#if 1 // Luma: restore any color the LUT log encoding clipped away! It's actually quite a lot near black.
+#if ENABLE_LUMA // Luma: restore any color the LUT log encoding clipped away! It's actually quite a lot near black.
   bool unclipLUT = true;
   bool skipLUT = false;
-#if DEVELOPMENT
+#if DEVELOPMENT && 0
   unclipLUT = DVS5 <= 0.0;
   skipLUT = DVS5 >= 0.5;
 #endif
-  if (LumaSettings.DisplayMode == 1 && unclipLUT) // TODO: test in a dark scene
+#if REDUCE_RAISED_BLACKS && HIGH_QUALITY_LUT != 2 // This is already always done in mode 2
+  if (unclipLUT) // TODO: test in a dark scene
   {
     float lutClippingPoint = DecodeLUTInput(0.0).x;
-    tonemappedColor += min(postProcessedColor, lutClippingPoint); // Note: If the LUT inverted colors, or did a fade to black, though that doesn't usually happen
+    tonemappedColor += min(postProcessedColor, lutClippingPoint); // Note: If the LUT inverted colors, or did a fade to black, this could break, though that doesn't usually happen
   }
+#endif // REDUCE_RAISED_BLACKS
   if (skipLUT) // Test
     tonemappedColor = postProcessedColor;
-#endif
+#endif // ENABLE_LUMA
 
 #else // ACES fitted
 
   postProcessedColor = pow(abs(postProcessedColor), 0.822222173) * sign(postProcessedColor); // Luma: fixed abs() not restoring sign later. I think this is ACES dim room emulation or something
   // Luma: in HDR, keep the vanilla curve below mid gray and continue it beyond that with its tangent there, like the HDR color grading LUT does
-  tonemappedColor = ACESFittedAP1(postProcessedColor, LumaSettings.DisplayMode == 1);
+  tonemappedColor = ACESFittedAP1(postProcessedColor, LumaSettings.DisplayMode == 1 || ImproveSDRTonemapping, LumaSettings.DisplayMode == 1 || ImproveSDRTonemapping);
 
 #if 0 // Luma: disabled saturate
   tonemappedColor = saturate(tonemappedColor);
@@ -1421,7 +1391,7 @@ void main(
 #endif // FILM_GRAIN
 
 #if ENABLE_DITHER
-  tonemappedColor = linear_to_sRGB_gamma(tonemappedColor, GCT_MIRROR); // Luma: fixed negative values support (they were doing abs...) // TODO: do in gamma 2.2 space if necessary? Probably not!
+  tonemappedColor = linear_to_sRGB_gamma(tonemappedColor, GCT_MIRROR); // Luma: fixed negative values support (they were doing abs...) // TODO: do in gamma 2.2 space if the display is decoding with gamma 2.2. See "GAMMA_CORRECTION_TYPE_HASH".
   int2 noiseCoords = GlobalNoiseSampler2DSquareSize.x * frac(GlobalNoiseSampler2DSquareSize.y * v1.xy);
   int ditherBitDepth = 8;
 #if 1 // Luma: remove excessive noise
@@ -1432,13 +1402,19 @@ void main(
 #endif // ENABLE_DITHER
 
 #if EYE_TRACKER_DEBUG
-  // Show the luminance weights around the eye tracker gaze, over the red channel of the image
+  // Show the luminance weights around the eye tracker gaze, over the red channel of the image. See "LUMA_SUPER_RESOLUTION_PLACEMENT".
+  // TODO: Normalize SV_Position by the output size when super resolution runs before tonemapping.
   float2 gazeWeightsCoords = ((v1.xy * ViewportSize.zw - EyeTrackerGazePosition) * EyeTrackerLumScaleRcp + 0.5) * SensorWeightsTextureSize;
   float gazeWeight = saturate(AverageLuminanceToTile__SensorWeightsTexture__TexObj__.Load(int3(gazeWeightsCoords, 0)).r - 0.75) * 4.0;
   tonemappedColor = tonemappedColor.r * gazeWeight;
 #endif // EYE_TRACKER_DEBUG
 
   o0.rgb = tonemappedColor;
+  // TODO: After super resolution, map unwarped output pixels to render-resolution mask texels before Load. See "LUMA_SUPER_RESOLUTION_PLACEMENT".
   // Flipped alpha mask
   o0.w = saturate(1.0 - HDRLighting__PostFxMaskTexture__TexObj__.Load(int3(pixelCoords, 0)).w); // Luma: add saturate to emulate original UNORM behaviour
+
+#if HDR_ENABLED
+  o0.rgb = ApplyFP16StoreRoundingCorrection(o0.rgb);
+#endif
 }

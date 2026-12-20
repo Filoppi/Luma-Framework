@@ -80,7 +80,6 @@ Texture2D<float4> sourcePostFXMaskTexture :  register(t2);
 
 SamplerState s_depthSampler : register(s0);
 
-
 struct SPixelOutput
 {
     float2 color : SV_Target0;

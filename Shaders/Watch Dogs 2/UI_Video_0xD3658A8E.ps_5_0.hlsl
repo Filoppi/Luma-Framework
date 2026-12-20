@@ -1,3 +1,5 @@
+#include "Includes/Common.hlsl"
+
 cbuffer Viewport : register(b0)
 {
   float4 CameraNearPlaneSize : packoffset(c0);
@@ -108,17 +110,20 @@ void main(
   r1.xyzw = min(VideoTextureUnpack[7].xyzw, r1.xyzw);
   r0.y = FireUiPrimitive__DiffuseSampler0__TexObj__.Sample(Video_s, r1.zw).w;
   r0.z = FireUiPrimitive__DiffuseSampler0__TexObj__.Sample(Video_s, r1.xy).w;
-  r1.xyz = float3(0,-0.391448975,2.01782227) * r0.yyy; // TODO: fix wrong video color space and wrong luminance formula
+  r1.xyz = float3(0,-0.391448975,2.01782227) * r0.yyy; // TODO: fix wrong video color space? Or is it expected to be wrong to get mirrored back to Rec.709 correctly?
   r0.yzw = r0.z * float3(1.59579468,-0.813476563,0) + r1.xyz;
   r0.xyz = r0.x * float3(1.16412354,1.16412354,1.16412354) + r0.yzw;
   r0.xyz = float3(-0.87065506,0.529705048,-1.08166885) + r0.xyz;
-  //r0.xyz = max(float3(0,0,0), r0.xyz); // Luma: disabled
-  r1.xyz = v0.xyz * r0.xyz;
-  r0.w = dot(r1.xyz, float3(0.298999995,0.587000012,0.114));
-  r0.xyz = v0.xyz * r0.xyz + -r0.w;
-  r0.xyz = DesaturationFactor * r0.xyz + r0.w;
+#if 0 // Luma: fixed negative values support
+  r0.xyz = max(float3(0,0,0), r0.xyz);
+#endif
+  r0.xyz *= v0.xyz;
+  r0.w = GetLuminance(r0.xyz); // Luma: fixed BT.601 luminance
+  r0.xyz = lerp(r0.www, r0.xyz, DesaturationFactor);
   r0.xyz = ExposureScale * r0.xyz;
-  //r0.xyz = clamp(r0.xyz, 0.0, 64512.0); // Luma: disabled
+#if 1 // Luma: fixed negative values support
+  r0.xyz = clamp(r0.xyz, 0.0, 64512.0);
+#endif
   r0.xyz = pow(abs(r0.xyz), GammaBrightnessContrastParams.x) * sign(r0.xyz); // Luma: fixed negative values support
   o0.xyz = r0.xyz * GammaBrightnessContrastParams.y + GammaBrightnessContrastParams.z;
   o0.w = v0.w;

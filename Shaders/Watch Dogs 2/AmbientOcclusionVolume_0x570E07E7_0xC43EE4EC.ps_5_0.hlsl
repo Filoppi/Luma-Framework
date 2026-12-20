@@ -1,4 +1,8 @@
-// ---- Created with 3Dmigoto v1.3.16 on Thu Apr 16 12:01:25 2026
+#if _C43EE4EC
+#define MSAA 1
+#else
+#define MSAA 0
+#endif
 
 cbuffer Viewport : register(b0)
 {
@@ -32,7 +36,6 @@ cbuffer Viewport : register(b0)
     float view;
     float oneOverView;
   } CameraDistances : packoffset(c67);
-
 
   struct
   {
@@ -75,14 +78,14 @@ cbuffer Viewport : register(b0)
 }
 
 SamplerState AmbientOcclusionVolume__AmbientOcclusionTexure__SampObj___s : register(s0);
+#if MSAA
+Texture2DMS<float> Viewport__DepthVPSamplerMS : register(t0);
+Texture2DMS<float4> Viewport__GBufferNormalTextureMS : register(t1);
+#else
 Texture2D<float4> Viewport__DepthVPSampler__TexObj__ : register(t0);
 Texture2D<float4> Viewport__GBufferNormalTexture__TexObj__ : register(t1);
+#endif
 Texture2D<float4> AmbientOcclusionVolume__AmbientOcclusionTexure__TexObj__ : register(t2);
-
-
-// 3Dmigoto declarations
-#define cmp -
-
 
 void main(
   linear centroid float4 v0 : TEXCOORD0,
@@ -92,16 +95,20 @@ void main(
   linear centroid float4 v4 : TEXCOORD4,
   linear centroid float2 v5 : TEXCOORD5,
   float4 v6 : SV_Position0,
+#if MSAA
+  uint v7 : SV_SampleIndex0,
+#endif
   out float4 o0 : SV_Target0)
 {
   float4 r0,r1,r2;
-  uint4 bitmask, uiDest;
-  float4 fDest;
-
-  r0.xy = (int2)v6.xy;
-  r0.zw = float2(0,0);
-  r1.xyz = Viewport__GBufferNormalTexture__TexObj__.Load(r0.xyz).xyz;
-  r0.x = Viewport__DepthVPSampler__TexObj__.Load(r0.xyw).x;
+  int2 pixelCoords = v6.xy;
+#if MSAA
+  r1.xyz = Viewport__GBufferNormalTextureMS.Load(pixelCoords, v7).xyz;
+  r0.x = Viewport__DepthVPSamplerMS.Load(pixelCoords, v7).x;
+#else
+  r1.xyz = Viewport__GBufferNormalTexture__TexObj__.Load(int3(pixelCoords, 0)).xyz;
+  r0.x = Viewport__DepthVPSampler__TexObj__.Load(int3(pixelCoords, 0)).x;
+#endif
   r2.x = dot(r1.xyz, ViewMatrix._m00_m10_m20);
   r2.y = dot(r1.xyz, ViewMatrix._m01_m11_m21);
   r2.z = dot(r1.xyz, ViewMatrix._m02_m12_m22);
@@ -142,6 +149,5 @@ void main(
   r0.x = v4.w * r0.x;
   r0.x = saturate(min(v3.w, r0.x));
   r0.x = v5.x + -r0.x;
-  o0.xyzw = saturate(float4(1,1,1,1) + r0.xxxx);
-  return;
+  o0.xyzw = saturate(1.0 + r0.x); // Luma: added saturate to emulate the original UNORM render target
 }

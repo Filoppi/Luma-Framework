@@ -352,6 +352,169 @@ struct OutputWriteEntry
    uint32_t instruction_offset;
 };
 
+#if !OFFLINE_PATCHER
+static bool IsDecalShader(uint64_t shader_hash)
+{
+   static constexpr uint32_t hashes[] = {
+      0x994DBC11, 0xC0F70AF2, 0x81934371, 0x5C2C0115, 0xEA57B63F, 0xE7495A11, 0x86D8C5DA, // Generic
+      0xA908ACE3, // Single-target primitive in the decal batch
+      0x86E8FC1E, 0x05499FB0, // Water decals
+      0x445E52E2, 0xF1924C83, 0xC376D548, // Impact decals
+   };
+   return std::ranges::contains(hashes, shader_hash);
+}
+
+// FP16 albedo keeps values above 1, but negative RGB and out-of-range blend weights break decals.
+static std::unique_ptr<std::byte[]> PatchDecalOutputs(const std::byte* code, size_t& size, uint64_t shader_hash)
+{
+   if (!IsDecalShader(shader_hash))
+      return nullptr;
+
+   // TODO: Check RT3's blend state and lighting consumers. These decals write black with either zero or albedo alpha.
+   constexpr bool clamp_decal_rt3 = true;
+   const auto* words = reinterpret_cast<const uint32_t*>(code);
+   const size_t count = size / sizeof(uint32_t);
+   constexpr uint32_t ret = ENCODE_D3D10_SB_OPCODE_TYPE(D3D10_SB_OPCODE_RET) | ENCODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(1);
+   if (!code || !count || size % sizeof(uint32_t) || words[count - 1] != ret)
+      return nullptr;
+
+   // Redirect output writes to temps. Reading o# back can crash WARP, and modifying the source would also
+   // change other targets (e.g. C376D548 reuses the raw albedo alpha for RT2).
+   std::vector<uint32_t> patched(words, words + count - 1);
+   uint32_t* temp_count = nullptr;
+   uint32_t masks[2] = {};
+   for (size_t i = 0; i < patched.size();)
+   {
+      auto* inst = patched.data() + i;
+      const auto op = DECODE_D3D10_SB_OPCODE_TYPE(inst[0]);
+      const size_t len = DECODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(inst[0]);
+      if (!len || len > patched.size() - i)
+         return nullptr;
+      if (op == D3D10_SB_OPCODE_DCL_TEMPS && len == 2)
+         temp_count = &inst[1];
+      else if ((op == D3D10_SB_OPCODE_MOV || op == D3D10_SB_OPCODE_MUL || op == D3D10_SB_OPCODE_MAD) && len >= 3
+         && DECODE_D3D10_SB_OPERAND_TYPE(inst[1]) == D3D10_SB_OPERAND_TYPE_OUTPUT && (inst[2] == 0 || (clamp_decal_rt3 && inst[2] == 3)))
+      {
+         if (!temp_count)
+            return nullptr;
+         const uint32_t slot = inst[2] == 3 ? 1 : 0;
+         masks[slot] |= DECODE_D3D10_SB_OPERAND_4_COMPONENT_MASK(inst[1]);
+         inst[1] &= ~D3D10_SB_OPERAND_TYPE_MASK; // OUTPUT -> TEMP, preserving the write mask
+         inst[2] = *temp_count + slot;
+      }
+      i += len;
+   }
+   if (!temp_count || masks[0] != D3D10_SB_OPERAND_4_COMPONENT_MASK_ALL || (masks[1] && masks[1] != D3D10_SB_OPERAND_4_COMPONENT_MASK_ALL))
+      return nullptr;
+
+   const uint32_t temp = *temp_count;
+   *temp_count += masks[1] ? 2 : 1;
+   const auto clamp_output = [&](uint32_t rt, uint32_t src)
+   {
+      patched.insert(patched.end(), {0x07000034, 0x00102072, rt, 0x00100246, src, 0x00004001, 0}); // max o#.xyz, r#.xyzx, l(0)
+      const auto alpha = ShaderPatching::GetMovInstruction(D3D10_SB_OPERAND_TYPE_OUTPUT, rt, D3D10_SB_OPERAND_TYPE_TEMP, src, true);
+      patched.insert(patched.end(), alpha.begin(), alpha.end());
+   };
+   clamp_output(0, temp);
+   if (masks[1])
+      clamp_output(3, temp + 1);
+   patched.push_back(ret);
+
+   size = patched.size() * sizeof(uint32_t);
+   auto result = std::make_unique<std::byte[]>(size);
+   std::memcpy(result.get(), patched.data(), size);
+   return result;
+}
+
+constexpr uint32_t reflection_bias_slot = 10; // WD2 uses b0-b7 in PS and CS. Luma uses b11 and b12.
+
+// ColorWrap and ColorClamp also sample material textures in the same draw. D3D11 adds
+// the sampler bias even to SampleLevel, so compensate only the reflection LODs.
+static std::unique_ptr<std::byte[]> PatchReflectionMipBias(const std::byte* code, size_t& size, const std::byte* shader_object, size_t shader_object_size, uint32_t& sampler_mask)
+{
+   if (!code || !shader_object || !Shader::d3d_reflect)
+      return nullptr;
+
+   static constexpr const char* reflection_textures[] = {
+      "Viewport__DynamicCubeMapReflectionTextureArray",
+      "Viewport__SkyParaboloidTexture",
+      "SSR__SSRTexture__TexObj__",
+      "ReflectionFiltering__CubeTexture"
+   };
+   const std::string_view container(reinterpret_cast<const char*>(shader_object), shader_object_size);
+   ComPtr<ID3D11ShaderReflection> reflection;
+   bool slots[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
+   bool found = false;
+   for (const char* name : reflection_textures)
+   {
+      if (container.find(name) == std::string_view::npos)
+         continue;
+      if (!reflection && FAILED(Shader::d3d_reflect(shader_object, shader_object_size, IID_ID3D11ShaderReflection, reinterpret_cast<void**>(reflection.put()))))
+         return nullptr;
+
+      D3D11_SHADER_INPUT_BIND_DESC binding = {};
+      if (SUCCEEDED(reflection->GetResourceBindingDescByName(name, &binding)) && binding.Type == D3D_SIT_TEXTURE && binding.BindPoint < std::size(slots))
+      {
+         slots[binding.BindPoint] = true;
+         found = true;
+      }
+   }
+   if (!found)
+      return nullptr;
+
+   const auto* words = reinterpret_cast<const uint32_t*>(code);
+   const size_t count = size / sizeof(uint32_t);
+   std::vector<uint32_t> patched;
+   patched.reserve(count + 32);
+   uint32_t temp = UINT32_MAX;
+   bool changed = false;
+   for (size_t i = 0; i < count;)
+   {
+      const auto* inst = words + i;
+      const auto op = DECODE_D3D10_SB_OPCODE_TYPE(inst[0]);
+      const size_t len = op == D3D10_SB_OPCODE_CUSTOMDATA && i + 1 < count ? inst[1] : DECODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(inst[0]);
+      if (!len || len > count - i)
+         return nullptr;
+
+      if (op == D3D10_SB_OPCODE_DCL_CONSTANT_BUFFER && len >= 3 && inst[2] == reflection_bias_slot)
+         return nullptr;
+
+      if (op == D3D10_SB_OPCODE_DCL_TEMPS && len == 2)
+      {
+         temp = inst[1];
+         patched.insert(patched.end(), {0x04000059, 0x00208e46, reflection_bias_slot, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT / 4}); // dcl_constantbuffer
+         patched.insert(patched.end(), {inst[0], temp + 1});
+      }
+      // WD2 SM5 sample_l ends in t#, s#, and a scalar temp or literal LOD.
+      else if (op == D3D10_SB_OPCODE_SAMPLE_L && len == 13 && (inst[7] & 0xfffff000) == 0x00107000 && inst[9] == 0x00106000
+         && inst[8] < std::size(slots) && slots[inst[8]] && ((inst[11] & ~0x30u) == 0x0010000a || inst[11] == 0x00004001))
+      {
+         if (temp == UINT32_MAX || inst[10] >= D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT)
+            return nullptr;
+         // add rTemp.x, lod, cb10[sampler / 4].component
+         const uint32_t sampler = inst[10];
+         sampler_mask |= 1u << sampler;
+         const uint32_t component = 0x0020800a | ((sampler % 4) << 4);
+         patched.insert(patched.end(), {0x08000000, 0x00100012, temp, inst[11], inst[12], component, reflection_bias_slot, sampler / 4});
+         patched.insert(patched.end(), inst, inst + 11);
+         patched.insert(patched.end(), {0x0010000a, temp});
+         changed = true;
+      }
+      else
+         patched.insert(patched.end(), inst, inst + len);
+
+      i += len;
+   }
+   if (!changed)
+      return nullptr;
+
+   size = patched.size() * sizeof(uint32_t);
+   auto result = std::make_unique<std::byte[]>(size);
+   std::memcpy(result.get(), patched.data(), size);
+   return result;
+}
+#endif
+
 bool PatchVertexShader(std::vector<std::byte>& shader_code)
 {
    DXBCHeader* dxbc_header = (DXBCHeader*)&shader_code[0];

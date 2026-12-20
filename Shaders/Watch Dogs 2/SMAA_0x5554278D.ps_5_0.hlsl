@@ -12,6 +12,7 @@ Texture2D<float4> PostFxSMAA__ColorTexture__TexObj__ : register(t1);
 
 #define cmp
 
+// SMAA composition. Linear in and out.
 void main(
   linear centroid float2 v0 : TEXCOORD0,
   float4 v1 : SV_Position0,
@@ -39,7 +40,6 @@ void main(
     r1.xyzw = r2.xyzw * r1.xyzw + v0.xyxy;
     r2.xyzw = PostFxSMAA__ColorTexture__TexObj__.SampleLevel(ColorClamp2D_s, r1.xy, 0).xyzw;
     r1.xyzw = PostFxSMAA__ColorTexture__TexObj__.SampleLevel(ColorClamp2D_s, r1.zw, 0).xyzw;
-    r1.xyzw = r1.xyzw * r0.y;
-    o0.xyzw = r0.x * r2.xyzw + r1.xyzw;
+    o0.xyzw = lerp(r1.xyzw, r2.xyzw, r0.x);
   }
 }

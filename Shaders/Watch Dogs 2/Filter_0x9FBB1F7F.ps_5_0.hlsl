@@ -1,3 +1,9 @@
+#include "Includes/Common.hlsl"
+
+#ifndef LUMA_ENABLED
+#define LUMA_ENABLED ENABLE_LUMA
+#endif
+
 cbuffer Viewport : register(b0)
 {
   float4 CameraNearPlaneSize : packoffset(c0);
@@ -95,6 +101,7 @@ Texture2D<float4> PostFxGeneric__TextureSampler1Point__TexObj__ : register(t2);
 
 #define cmp
 
+// Draws scanlines and chromatic aberration and lens distortion
 void main(
   linear centroid float2 v0 : TEXCOORD0,
   float4 v1 : SV_Position0,
@@ -122,28 +129,42 @@ void main(
     r0.w = r1.x + r0.w;
     r1.x = PostFxGeneric__PostFxMaskTexturePoint__TexObj__.Sample(PostFxGeneric__PostFxMaskTexturePoint__SampObj___s, r0.yz).x;
     r0.w = r1.x + r0.w;
-    r0.w = cmp(r0.w >= 0.100000001);
-    r0.w = r0.w ? 1.000000 : 0;
+    r0.w = cmp(r0.w >= 0.1);
+    r0.w = r0.w ? 1.0 : 0;
     r0.yz = -v0.xy + r0.yz;
     r0.yz = r0.ww * r0.yz + v0.xy;
   } else {
     r0.yz = v0.xy;
     r0.w = 0;
   }
+#if LUMA_ENABLED
+  // TODO: Use the output aspect ratio for scanlines and lens distortion if super resolution changes it. See "LUMA_SUPER_RESOLUTION_PLACEMENT".
+  // Keep the scanline pattern at its 1080p size or they'd become tiny in 4k.
+  r1.xy = r0.yz * ViewportSize.xy * (1080.0 / ViewportSize.y);
+#else
   r1.xy = r0.yz / ViewportSize.zw;
+#endif
   r1.xy = float2(0.5,0.25) * r1.xy;
   r1.xy = frac(r1.xy);
-  r1.xy = float2(2,0.200000003) * r1.xy;
+  r1.xy = float2(2,0.2) * r1.xy;
   r1.x = floor(r1.x);
   r0.yz = r0.yz * float2(2,2) + float2(-1,-1);
   r1.z = saturate(Intensity);
+#if LUMA_ENABLED
+  // Fit the lens to a 16:9 frame around the viewport. Keep the sampling UVs in screen space.
+  float relativeAspectRatio = (ViewportSize.x / ViewportSize.y) / (16.0 / 9.0);
+  float2 lensPosition = r0.yz * (float2(relativeAspectRatio, 1.0) / max(relativeAspectRatio, 1.0));
+  r1.w = lensPosition.x * lensPosition.x + r1.z;
+  r1.w = lensPosition.y * lensPosition.y + r1.w;
+#else
   r1.w = r0.y * r0.y + r1.z;
   r1.w = r0.z * r0.z + r1.w;
-  r2.x = cmp(1.99000001 < r1.w);
-  r1.w = r2.x ? 1.99000001 : r1.w;
-  r2.xy = float2(2,1.95000005) + -r1.ww;
-  r2.z = cmp(0.00999999978 < r2.x);
-  r2.yw = float2(8.81664467,1.10000002) * r2.xy;
+#endif
+  r2.x = cmp(1.99 < r1.w);
+  r1.w = r2.x ? 1.99 : r1.w;
+  r2.xy = float2(2,1.95) + -r1.ww;
+  r2.z = cmp(0.01 < r2.x);
+  r2.yw = float2(8.81664467,1.1) * r2.xy;
   r2.y = 1 / r2.y;
   r2.y = r2.z ? r2.y : 0;
   r2.y = -1 + r2.y;
@@ -152,8 +173,8 @@ void main(
   r2.y = r2.y * r2.z + 1;
   r0.yz = r2.yy * r0.yz;
   r2.yz = r0.yz * float2(0.5,0.5) + float2(0.5,0.5);
-  r2.x = cmp(r2.x < 0.00999999978);
-  r2.x = r2.x ? -0.0550000034 : r2.w;
+  r2.x = cmp(r2.x < 0.01);
+  r2.x = r2.x ? -0.055 : r2.w;
   r1.z = 1 + -r1.z;
   r1.z = r1.z * r1.z;
   r1.z = r1.z * r1.z;
@@ -163,29 +184,35 @@ void main(
   r1.z = r1.z * r2.w + r2.x;
   r0.yz = -abs(r0.yz) * abs(r0.yz) + float2(1,1);
   r0.y = saturate(r0.y * r0.z);
+  // TODO: After super resolution, use the output texel width for the RGB split. See "LUMA_SUPER_RESOLUTION_PLACEMENT".
   r0.z = ViewportSize.z * r1.w;
   r3.x = 2 * r0.z;
   r3.yw = float2(0,0);
   r0.w = 1 + -r0.w;
   r2.xw = -r3.xy * r0.ww + r2.yz;
+  // Chromatic aberration
   r4.x = PostFxGeneric__SrcSamplerLinear__TexObj__.Sample(PostFxGeneric__SrcSamplerLinear__SampObj___s, r2.xw).x;
   r4.y = PostFxGeneric__SrcSamplerLinear__TexObj__.Sample(PostFxGeneric__SrcSamplerLinear__SampObj___s, r2.yz).y;
   r0.z = r0.z * r0.w;
   r3.z = 4 * r0.z;
   r0.zw = r3.zw + r2.yz;
   r4.z = PostFxGeneric__SrcSamplerLinear__TexObj__.Sample(PostFxGeneric__SrcSamplerLinear__SampObj___s, r0.zw).z;
-  r0.x = r0.x * 0.100000001 + 0.949999988;
+  r0.x = r0.x * 0.1 + 0.95;
   r2.xyz = r4.xyz * r0.xxx;
-  r0.z = dot(r2.xyz, float3(0.300000012,0.109999999,0.589999974));
+  r0.z = GetLuminance(r2.xyz); // Luma: fix BT.601 luminance
   r3.xyzw = saturate(Color.wxyz);
   r0.xzw = -r4.xyz * r0.xxx + r0.zzz;
   r0.xzw = r3.xxx * r0.xzw + r2.xyz;
   r0.xzw = r0.xzw * r3.yzw;
-  r1.x = r1.x * 0.200000003 + 0.800000012;
-  r1.x = r1.y * r1.x + 0.800000012;
+  r1.x = r1.x * 0.2 + 0.8;
+  r1.x = r1.y * r1.x + 0.8;
   r0.xzw = r1.xxx * r0.xzw;
-  r0.y = r0.y * 0.720000029 + 0.400000006;
+  r0.y = r0.y * 0.72 + 0.4;
   r0.xyz = r0.xzw * r0.yyy;
-  o0.xyz = (r0.xyz * r1.zzz); // Luma: removed unnecessary saturate()
+#if 1 // Luma: removed unnecessary saturate()
+  o0.xyz = r0.xyz * max(0.0, r1.z); // Prevent a negative scale (can happen) from turning RGB to negative
+#else
+  o0.xyz = saturate(r0.xyz * r1.z);
+#endif
   o0.w = 1;
 }
