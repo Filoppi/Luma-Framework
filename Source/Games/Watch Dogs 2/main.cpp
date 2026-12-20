@@ -10,7 +10,7 @@
 #define DISABLE_SWAPCHAIN_FLIP_MODEL 1
 
 #define LUMA_PATCH_BYTECODE_SYNC 1
-#define LUMA_PATCH_SYNC_MODE_CLONE DEVELOPMENT // Allows unloading the inline patched shaders in development
+#define LUMA_PATCH_SYNC_MODE_CLONE DEVELOPMENT
 
 #include "..\..\Core\core.hpp"
 #include "includes\shader_patches.h"
@@ -360,8 +360,7 @@ public:
          0x48, 0x81, 0xEC, WILDCARD, WILDCARD, WILDCARD, WILDCARD,
          0x48, 0x8B, 0xB5,
       };
-      
-      
+
       results = System::ScanMemoryForPattern(
          reinterpret_cast<std::byte*>(engine_module),
          section_size,
@@ -494,9 +493,9 @@ public:
       {
          if (shader_hashes_ClothPreTransformed.Contains(shader_hash, reshade::api::shader_stage::vertex))
             return nullptr;
-         
+
          std::unique_ptr<std::byte[]> new_code = nullptr;
-         
+
          using namespace System;
          static const std::vector<System::BytePattern> pattern = {
             0x36, 0x00, 0x00, 0x05, 0x82, 0x00, 0x10, 0x00, ANY, ANY, ANY, ANY, 0x01, 0x40, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3F,  //mov r1.w, l(1.000000)
@@ -523,23 +522,23 @@ public:
             static_cast<uint8_t>(luma_data_cbuffer_index), 0x00, 0x00, 0x00, //cb11
             static_cast<uint8_t>(luma_data_cb_prev_camera_register), 0x00, 0x00, 0x00, //[12] (GameData.PreviousCameraPosition)
          };
-         
+
          std::vector<uint8_t> appended_patch_cb = {
             0x59, 0x00, 0x00, 0x04, 0x46, 0x8E, 0x20, 0x00,
             static_cast<uint8_t>(luma_data_cbuffer_index), 0x00, 0x00, 0x00,
             static_cast<uint8_t>(luma_data_cb_registers_count), 0x00, 0x00, 0x00, //dcl_constantbuffer cb11[17], immediateIndexed
          };
-         
+
          std::vector<std::byte*> matches;
          matches = ScanMemoryForPattern(reinterpret_cast<const std::byte*>(code), size, pattern , true);
-         
+
          if (!matches.empty())
          {
             {
                //const std::unique_lock lock(materials_mutex);
                //shader_hashes_Materials.vertex_shaders.emplace(uint32_t(shader_hash));
             }
-            
+
             reshade::log::message(reshade::log::level::info, "Found motion vector shader.");
             std::byte* match_address = matches[0];
             instruction_operand_register.u = *reinterpret_cast<uint32_t*>(match_address+8);
@@ -548,13 +547,12 @@ public:
                appended_patch[8 + i]  = static_cast<uint8_t>(instruction_operand_register.b[i]);
                appended_patch[16 + i] = static_cast<uint8_t>(instruction_operand_register.b[i]);
             }
-            
+
             new_code = std::make_unique<std::byte[]>(size + appended_patch.size() + appended_patch_cb.size());
-            
-         
+
             std::vector<std::byte*> matches_cb;
             matches_cb = ScanMemoryForPattern(reinterpret_cast<const std::byte*>(code), size, dcl_cb_pattern , true);
-            
+
             if (!matches_cb.empty())
             {
                size_t insert_pos_cb = matches_cb[0] - code;
@@ -562,9 +560,9 @@ public:
                std::memcpy(new_code.get(), code, insert_pos_cb);
                // Insert the patch
                std::memcpy(new_code.get() + insert_pos_cb, appended_patch_cb.data(), appended_patch_cb.size());
-               
+
                size_t new_base = appended_patch_cb.size() + insert_pos_cb;
-               
+
                size_t insert_pos = match_address - code;
                // Copy everything from pattern cb to pattern
                std::memcpy(new_code.get() + new_base, code + insert_pos_cb, insert_pos - insert_pos_cb);
@@ -585,15 +583,15 @@ public:
                   static_cast<uint8_t>(luma_data_cbuffer_index), 0x00, 0x00, 0x00,   // cb11
                   static_cast<uint8_t>(luma_data_cb_prev_vrp_register + 3), 0x00, 0x00, 0x00
                };
-               
+
                std::memcpy(new_code.get() + appended_patch_cb.size() + insert_pos + appended_patch.size() + 44, cb_prev_vrp_row_0, 8);
                std::memcpy(new_code.get() + appended_patch_cb.size() + insert_pos + appended_patch.size() + 76, cb_prev_vrp_row_1, 8);
                std::memcpy(new_code.get() + appended_patch_cb.size() + insert_pos + appended_patch.size() + 108, cb_prev_vrp_row_3, 8);
-               
+
                size += appended_patch.size() + appended_patch_cb.size();
             }
          }
-         
+
          return new_code;
       }
       
@@ -715,7 +713,7 @@ public:
       sampler_desc.BorderColor[3] = 0.0f;
       sampler_desc.MinLOD = 0.0f;
       sampler_desc.MaxLOD = D3D11_FLOAT32_MAX;
-      
+
       hr = native_device->CreateSamplerState(&sampler_desc, game_device_data.depth_sampler.put());
       if (FAILED(hr))
       {
@@ -724,7 +722,7 @@ public:
          reshade::log::message(reshade::log::level::info, s.str().c_str());
          return false;
       }
-      
+
       if (!game_device_data.depth_stencil_state.get())
       {
          CD3D11_DEPTH_STENCIL_DESC ds_desc(D3D11_DEFAULT);
@@ -742,7 +740,7 @@ public:
       }
       return true;
    }
-   
+
    static bool CreateMVResources(ID3D11Device* native_device, GameDeviceDataWatchDogs2& game_device_data)
    {
       if (game_device_data.decoded_motion_vectors.get())
@@ -2026,7 +2024,6 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       });
 #endif
 
-#if 1
       // Upgrade post process textures only, the rest is not needed, it damages performance and potentially causes artifacts
       auto_texture_format_upgrade_shader_hashes = {
          {0x35B62AAF, {{0}, {}}}, // Upscale (Temporal Filtering)
@@ -2052,7 +2049,6 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             auto_texture_format_upgrade_shader_hashes[Shader::Hash_StrToNum(tonemap_hash)] = {{0}, {}};
          }
       }
-#endif
       texture_format_upgrades_lut_size = 32;
       texture_format_upgrades_lut_dimensions = LUTDimensions::_3D;
       
@@ -2160,9 +2156,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       };
 
 #if !DEVELOPMENT
-      // Merged into "AmbientOcclusionVolume_0x570E07E7_0xC43EE4EC"
       old_shader_file_names.emplace("AmbientOcclusionVolume_0x570E07E7.ps_5_0.hlsl");
       old_shader_file_names.emplace("AmbientOcclusionVolume_0xC43EE4EC.ps_5_0.hlsl");
+      old_shader_file_names.emplace("Bloom_Merge_0x0C305BEB_0xE1396EE9.ps_5_0.hlsl.ps_5_0.hlsl");
 #endif
 
 #if DEVELOPMENT
