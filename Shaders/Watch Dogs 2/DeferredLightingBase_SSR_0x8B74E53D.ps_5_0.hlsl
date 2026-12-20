@@ -1,12 +1,7 @@
 #include "Includes/Common.hlsl"
 
 // Deferred base lighting, including sun shadows, probes, SSR and environment reflections.
-// The file replacement bypasses the SampleLevel edits in PatchReflectionMipBias.
-// b10 holds the bias to undo per sampler, with ColorClamp in s2 and ColorWrap in s3.
-cbuffer ReflectionSamplers : register(b10)
-{
-  float4 ReflectionMipBiasCorrection[4];
-}
+// The file replacement bypasses the SampleLevel edits in PatchReflectionMipBias, so it undoes the samplers mip bias Luma added itself (the same for ColorClamp and ColorWrap).
 
 #define cmp
 #define asfloatbits(value) asfloat((asuint(value) * 3u) * 0xaaaaaaabu)
@@ -222,7 +217,7 @@ void main(
   // Both camera projections use the current jitter, so it cancels in the motion vector.
   // SSRDownscale stores stable color. Remove the hit's jitter only when reading that history.
   float2 ssrJitterUV = ProjectionMatrix._m20_m21 * float2(-0.5, 0.5);
-  float2 reflectionMipBias = ReflectionMipBiasCorrection[0].zw;
+  float2 reflectionMipBias = LumaSettings.GameSettings.TextureMipLODBiasCorrection;
 #else
   float2 ssrJitterUV = 0.0;
   float2 reflectionMipBias = 0.0;

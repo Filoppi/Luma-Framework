@@ -1280,11 +1280,11 @@ void main(
   // Luma: compress the scene highlights before adding bloom, to avoid the stepped edges around strong lights (in SDR their cores clipped and blended into the bloom halo,
   // while with the highlights extension they keep going way brighter than it). The bloom was generated from the uncompressed scene, so it keeps its full strength.
   // Per channel log curve, starting with a slope of 1 at the shoulder and without a max, so the peak is still reachable.
-  // The shoulder is set where the game's ACES had already compressed most of the range (it returns ~0.88 at 4), unlike Unreal's tonemapper (1.35).
-  if (LumaSettings.DisplayMode == 1 || ImproveSDRTonemapping)
+  // The shoulder is set in the game's ACES upper range (it returns ~0.78 at 2), as higher than Unreal's tonemapper (1.35), with a stronger compression (4 > 3.2, 16 > 5.3, 30 > 6.1).
+  if (DoLumaTonemapping)
   {
-    const float strength = 0.85;
-    const float shoulderStart = 4.0;
+    const float strength = 1.5;
+    const float shoulderStart = 2.0;
     float3 compressedColor = shoulderStart + (shoulderStart * log(1.0 + (strength * ((postProcessedColor / shoulderStart) - 1.0))) / strength);
     postProcessedColor = postProcessedColor > shoulderStart ? compressedColor : postProcessedColor;
   }
@@ -1321,7 +1321,7 @@ void main(
 #if COLOR_GRADING_TONEMAP_LUT
 
   float3 lutCoords = EncodeBlendedLUTInput(postProcessedColor); // Luma: the vanilla encoding, unless the LUT was generated with a range starting from 0
-#if ENABLE_LUMA // Luma: LUT is now linear in output, so skew the input coordinates to be more continuous!
+#if ENABLE_LUMA // Luma: LUT is now linear in output, so skew the input coordinates to be more continuous! Do it for any "HIGH_QUALITY_LUT", no reason not to.
   lutCoords = AdjustLUTCoordinatesForLinearOutputLUT(lutCoords);
 #endif // ENABLE_LUMA
   lutCoords = lutCoords * (1.0 - (1.0 / LUTSize)) + (0.5 / LUTSize); // Acknowledge half texel offset
@@ -1351,7 +1351,7 @@ void main(
 
   postProcessedColor = pow(abs(postProcessedColor), 0.822222173) * sign(postProcessedColor); // Luma: fixed abs() not restoring sign later. I think this is ACES dim room emulation or something
   // Luma: in HDR, keep the vanilla curve below mid gray and continue it beyond that with its tangent there, like the HDR color grading LUT does
-  tonemappedColor = ACESFittedAP1(postProcessedColor, LumaSettings.DisplayMode == 1 || ImproveSDRTonemapping, LumaSettings.DisplayMode == 1 || ImproveSDRTonemapping);
+  tonemappedColor = ACESFittedAP1(postProcessedColor, DoLumaTonemapping, DoLumaTonemapping);
 
 #if 0 // Luma: disabled saturate
   tonemappedColor = saturate(tonemappedColor);

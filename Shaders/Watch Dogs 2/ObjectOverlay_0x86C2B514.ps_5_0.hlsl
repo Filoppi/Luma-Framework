@@ -200,7 +200,7 @@ void main(
   [branch] if (frac(radius) > 0.0)
     outline = lerp(outline, GetOutline(v0, center, ceil(radius)), frac(radius));
 
-  if (LumaSettings.DisplayMode == 1 || ImproveSDRTonemapping) // If we have HDR enabled, make this slightly brighter given we haven't tonemapped yet.
+  if (DoLumaTonemapping) // If we have HDR enabled, make this slightly brighter given we haven't tonemapped yet.
   {
     outline *= 1.25; // Note: random value. We could likely find the right value to achieve good visibility with inverse tonemap but whatever
   }

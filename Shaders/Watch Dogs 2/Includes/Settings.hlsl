@@ -47,10 +47,16 @@
 #define IMPROVE_SDR_TONEMAPPING 1
 #endif
 
-#if IMPROVE_SDR_TONEMAPPING
+#if IMPROVE_SDR_TONEMAPPING && HDR_ENABLED
 static const bool ImproveSDRTonemapping = true;
 #else
 static const bool ImproveSDRTonemapping = false;
+#endif
+
+#if IMPROVE_SDR_TONEMAPPING && HDR_ENABLED
+static const bool DoLumaTonemapping = LumaSettings.DisplayMode == 1 || ImproveSDRTonemapping;
+#else
+static const bool DoLumaTonemapping = false;
 #endif
 
 #endif // SRC_GAME_SETTINGS_HLSL

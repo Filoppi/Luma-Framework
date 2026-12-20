@@ -39,7 +39,7 @@ void main(
     float4 sceneColor = BlurProcess__DiffuseSampler__TexObj__.Sample(BlurProcess__DiffuseSampler__SampObj___s, uv).xyzw;
     // Tonemap to SDR before blurring (unless we already had), in every iteration, otherwise post blurring could end up below below 1, but still overly bright for the vanilla UI visibility design
     // We do it by luminance otherwise hues behind the UI would shift too much
-    if (LumaSettings.DisplayMode == 1 || ImproveSDRTonemapping)
+    if (DoLumaTonemapping)
     {
       sceneColor.rgb = RestoreLuminance(sceneColor.rgb, Reinhard::ReinhardAdvanced(GetLuminance(sceneColor.rgb), MidGray, FLT_MAX, 1.0).x, true);
     }

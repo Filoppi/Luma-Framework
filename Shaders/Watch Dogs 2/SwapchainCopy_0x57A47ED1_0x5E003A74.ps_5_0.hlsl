@@ -32,10 +32,10 @@ void main(
 
   // Luma: display mapping. Do it here because it's the "final" shader before UI, after AA etc.
   const float peakWhite = LumaSettings.PeakWhiteNits / LumaSettings.GamePaperWhiteNits;
-#if 1
+#if HDR_ENABLED && 1
   // Per channel in AP1 (the space the game's tonemapper worked in), from mid gray (the tonemapper and the color grading LUT leave the highlights untonemapped beyond it),
   // then gamut mapped (in Oklab) to the output gamut, as the AP1 colors can be beyond it, and the conversion can push channels beyond the peak.
-  if (LumaSettings.DisplayMode == 1 || ImproveSDRTonemapping)
+  if (DoLumaTonemapping)
   {
     float3 colorAP1 = BT709_To_AP1(o0.rgb);
 #if ACES_BLUE_CORRECTION
@@ -57,7 +57,7 @@ void main(
     else
       o0.rgb = Oklab::gamut_map(AP1_To_BT709(colorAP1), Oklab::gamut_bt709, peakWhite, 0.05, 1.0);
   }
-#else
+#elif HDR_ENABLED
   // Per channel in BT.2020, from mid gray (the tonemapper and the color grading LUT leave the highlights untonemapped beyond it).
   if (LumaSettings.DisplayMode == 1) // TODO: should we do it in BT.2020??? Blue->Purple? Fixed above...!
   {

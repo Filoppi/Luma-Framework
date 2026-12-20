@@ -10,6 +10,7 @@
 #define DISABLE_SWAPCHAIN_FLIP_MODEL 1
 
 #define LUMA_PATCH_BYTECODE_SYNC 1
+#define LUMA_PATCH_SYNC_MODE_CLONE DEVELOPMENT // Allows unloading the inline patched shaders in development
 
 #include "..\..\Core\core.hpp"
 #include "includes\shader_patches.h"
@@ -18,71 +19,6 @@
 #include <safetyhook.hpp>
 #include "includes\hooks.cpp"
 #include "includes\stretchy_buffer.hpp"
-
-// Each stage can retain sampler bindings across draws and partial updates. Only undo
-// bias actually introduced by Luma, preserving the game's own bias and filter choices.
-struct ReflectionSamplers
-{
-   using Corrections = std::array<float, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT>;
-   std::mutex mutex;
-   std::map<Corrections, ComPtr<ID3D11Buffer>> buffers;
-
-   void Bind(ID3D11Device* device, ID3D11DeviceContext* context, const DeviceData& device_data, uint32_t slots, bool compute)
-   {
-      Corrections corrections = {};
-      for (uint32_t slot = 0; slots; ++slot, slots >>= 1)
-      {
-         if (!(slots & 1))
-            continue;
-
-         ComPtr<ID3D11SamplerState> bound;
-         if (compute)
-            context->CSGetSamplers(slot, 1, bound.put());
-         else
-            context->PSGetSamplers(slot, 1, bound.put());
-         if (!bound)
-            continue;
-
-         // A negative bias alone doesn't identify a replacement. Match the actual state, including
-         // samplers left bound across a change in the SR setting.
-         std::shared_lock lock(s_mutex_samplers);
-         for (const auto& [original, replacements] : device_data.custom_sampler_by_original_sampler)
-         {
-            const auto match = std::find_if(replacements.begin(), replacements.end(), [&](const auto& entry) { return entry.second.get() == bound.get(); });
-            if (match == replacements.end())
-               continue;
-
-            D3D11_SAMPLER_DESC source, replacement;
-            reinterpret_cast<ID3D11SamplerState*>(original)->GetDesc(&source);
-            bound->GetDesc(&replacement);
-            corrections[slot] = max(source.MipLODBias - replacement.MipLODBias, 0.f);
-            break;
-         }
-      }
-
-      // Immutable buffers can be bound on several deferred contexts without sharing mapped data.
-      ID3D11Buffer* cb = nullptr;
-      {
-         std::lock_guard lock(mutex);
-         auto& buffer = buffers[corrections];
-         if (!buffer)
-         {
-            D3D11_BUFFER_DESC desc = {};
-            desc.ByteWidth = sizeof(corrections);
-            desc.Usage = D3D11_USAGE_IMMUTABLE;
-            desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-            D3D11_SUBRESOURCE_DATA data = { corrections.data() };
-            if (FAILED(device->CreateBuffer(&desc, &data, buffer.put())))
-               return;
-         }
-         cb = buffer.get();
-      }
-      if (compute)
-         context->CSSetConstantBuffers(reflection_bias_slot, 1, &cb);
-      else
-         context->PSSetConstantBuffers(reflection_bias_slot, 1, &cb);
-   }
-};
 
 struct PreviousSkinCache
 {
@@ -209,7 +145,6 @@ namespace
 
 struct GameDeviceDataWatchDogs2 final : public GameDeviceData
 {
-   ReflectionSamplers reflection_samplers;
 
    // resources used to identify the deferred context used for scene drawing
    std::atomic<ID3D11CommandList*> remainder_command_list;
@@ -279,26 +214,25 @@ struct GameDeviceDataWatchDogs2 final : public GameDeviceData
 
 class WatchDogs2 final : public Game
 {
-   std::shared_mutex reflection_slots_mutex;
-   std::unordered_map<uint32_t, uint32_t> reflection_slots;
+   // The shaders whose reflections sampling was patched to read the mip bias correction from Luma's settings cbuffer
+   std::shared_mutex reflection_shaders_mutex;
+   std::unordered_set<uint32_t> reflection_shaders;
 
    std::unique_ptr<std::byte[]> PatchReflections(uint32_t hash, const std::byte* code, size_t& size, const std::byte* shader_object, size_t shader_object_size)
    {
-      uint32_t slots = 0;
-      auto patched = PatchReflectionMipBias(code, size, shader_object, shader_object_size, slots);
+      auto patched = PatchReflectionMipBias(code, size, shader_object, shader_object_size);
       if (patched)
       {
-         const std::unique_lock lock(reflection_slots_mutex);
-         reflection_slots[hash] = slots;
+         const std::unique_lock lock(reflection_shaders_mutex);
+         reflection_shaders.insert(hash);
       }
       return patched;
    }
 
-   uint32_t GetReflectionSlots(uint32_t hash)
+   bool IsReflectionShader(uint32_t hash)
    {
-      const std::shared_lock lock(reflection_slots_mutex);
-      const auto it = reflection_slots.find(hash);
-      return it != reflection_slots.end() ? it->second : 0;
+      const std::shared_lock lock(reflection_shaders_mutex);
+      return reflection_shaders.contains(hash);
    }
 
    static GameDeviceDataWatchDogs2& GetGameDeviceData(DeviceData& device_data)
@@ -1066,11 +1000,12 @@ public:
 
    DrawOrDispatchOverrideType OnDrawOrDispatch(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, reshade::api::shader_stage stages, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, bool is_custom_pass, bool& updated_cbuffers, std::function<void()>* original_draw_dispatch_func) override
    {
-      // Decals are also patched in place, but don't use the reflection bias buffer.
+      // The patched reflections sampling reads its mip bias correction from Luma's settings cbuffer.
+      // Bind it on the context this draw runs on (it might be a new deferred command list, that doesn't have it yet). Decals are also patched in place, but don't need it.
       const bool compute = (stages & reshade::api::shader_stage::compute) != 0;
       const auto hash = compute ? original_shader_hashes.compute_shaders[0] : original_shader_hashes.pixel_shaders[0];
-      if (const uint32_t slots = GetReflectionSlots(static_cast<uint32_t>(hash)))
-         GetGameDeviceData(device_data).reflection_samplers.Bind(native_device, native_device_context, device_data, slots, compute);
+      if (IsReflectionShader(static_cast<uint32_t>(hash)))
+         SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, compute ? reshade::api::shader_stage::compute : reshade::api::shader_stage::pixel, LumaConstantBufferType::LumaSettings);
 
 #if 0 // Useless for now
       // Make sure the swapchain copy shader always and only targets the swapchain RT, otherwise we'd need to branch in it!
@@ -1605,6 +1540,9 @@ public:
             device_data.texture_mip_lod_bias_offset = 0.0f;
          }
       }
+
+      // The opposite of the mip bias Luma added to the (anisotropic) samplers, to undo it on the reflections
+      cb_luma_global_settings.GameSettings.TextureMipLODBiasCorrection = -device_data.texture_mip_lod_bias_offset;
 
       // release all resources from the game we got this frame
       game_device_data.partial_command_list.reset();
