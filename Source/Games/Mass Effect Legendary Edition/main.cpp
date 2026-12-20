@@ -4099,13 +4099,9 @@ public:
          ReleaseGTAOScratch(&gd);
       }
       // Luma bloom off: DrawBloom's mip chains go (rebuilt at its next draw)
-      if (!g_bloom_enable && draw_bloom_mips.last_nmips != -1)
+      if (!g_bloom_enable && device_data.bloom.mip_count != 0)
       {
-         ResetCOMArray(draw_bloom_mips.rtv_mips_x);
-         ResetCOMArray(draw_bloom_mips.srv_mips_x);
-         ResetCOMArray(draw_bloom_mips.rtv_mips_y);
-         ResetCOMArray(draw_bloom_mips.srv_mips_y);
-         draw_bloom_mips.last_nmips = -1;
+         device_data.bloom = {};
       }
       // The pooled constant copies only the pool holds (superseded, no object keeps them) are free for the next ones, as many as the
       // last frame asked for: a burst between two presents (loading screens) would keep its peak otherwise. Without motion vectors, none.
