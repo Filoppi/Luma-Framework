@@ -19,6 +19,9 @@ namespace
    ShaderHashesList pixel_shader_hashes_BSI_BloomPrefilter;
    ShaderHashesList pixel_shader_hashes_BSI_LUTBuilder;
    ShaderHashesList pixel_shader_hashes_Tonemap;
+#if DEVELOPMENT || TEST
+   ShaderHashesList pixel_shader_hashes_UnhandledTonemap;
+#endif
    ShaderHashesList pixel_shader_hashes_AA;
    ShaderHashesList pixel_shader_hashes_depth_copy;
    ShaderHashesList pixel_shader_hashes_depth_input;
@@ -1438,6 +1441,10 @@ public:
    {
       auto& game_device_data = GetGameDeviceData(device_data);
 
+#if DEVELOPMENT || TEST
+      ASSERT_ONCE_MSG(!original_shader_hashes.Contains(pixel_shader_hashes_UnhandledTonemap), "An unhandled tone map permutation was drawn, dump and add it");
+#endif
+
       // Shaders patched in place (e.g. fog) read the Luma settings, but only custom passes set them, so set them on the first draw of each frame.
       // The game doesn't use their slot, so they stay bound for the following draws.
       if (!game_device_data.set_luma_settings_cbuffer && cmd_list_data.is_primary)
@@ -2070,6 +2077,18 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       {
          pixel_shader_hashes_Bloom.pixel_shaders = { 0x7B7BEAFE, 0x79056D59, 0x7254CDB5, 0x36BF9602 };
          pixel_shader_hashes_Tonemap.pixel_shaders = { 0xD374DAEE };
+#if DEVELOPMENT || TEST
+         // The other tone map permutations in the shader cache (auto exposure, tone control map and other flags). No level seems to enable them.
+         pixel_shader_hashes_UnhandledTonemap.pixel_shaders = {
+            0x0039E7F5, 0x05CC4C0A, 0x0AEA0412, 0x0DCC0EB6, 0x169C78ED, 0x1BC2264A, 0x1C5BF52D, 0x1F0066FD,
+            0x1F7AAEFD, 0x20807A42, 0x2588D65C, 0x27C49D90, 0x2CD04015, 0x2DE60F60, 0x2FD272F3, 0x30189B9A,
+            0x38F991F2, 0x4010A1AC, 0x43C0E391, 0x45C6BF67, 0x46926794, 0x46AEC737, 0x46F476A1, 0x49401620,
+            0x4F2FB2C8, 0x59168F32, 0x5A4685FB, 0x5ECCC243, 0x6870D76E, 0x6BB5B59C, 0x770A05F8, 0x7C5E0A10,
+            0x7E629D35, 0x7F691F5A, 0x8050D6FA, 0x80FDD49A, 0x8DE144DB, 0x8EECF5C0, 0x915E9D60, 0x99EEC86F,
+            0xA9D3A7B9, 0xB11FEAB5, 0xB486CE5D, 0xB4A6F90B, 0xB4CF1EBD, 0xBC0A76B2, 0xBCB48FD3, 0xCDA9BF3D,
+            0xCF3FC875, 0xD38178A2, 0xDE6CE098, 0xDEEF716C, 0xE3D5519B, 0xE47EC5B0, 0xEA1C7935, 0xECC0DFAC,
+            0xED029474, 0xEDA26480, 0xF44F24FF, 0xF48F8081, 0xF4F15E74, 0xF8DFB07C, 0xFF907F2C };
+#endif
          pixel_shader_hashes_depth_input.pixel_shaders = { 0x94BA1D5C };
          shader_hashes_Fog.pixel_shaders.emplace(std::stoul("7E57A0FD", nullptr, 16));
       }
