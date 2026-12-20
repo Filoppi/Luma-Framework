@@ -348,6 +348,8 @@ float OutputMaxLuminance;
 #if LUMA_UE_VERSION >= 419
 #if LUMA_UE_GEARBOX_OAK
 uint4 GearboxHDRParameters; // c66 is unused by Luma. Blue Correction and Expand Gamut start at c67.
+#elif GAME_GTA_TRILOGY && LUMA_UE_VERSION == 426
+float2 ReservedHDROutputParameters; // GTA uses c66.xy for native HDR peak and white roll-off.
 #endif
 float BlueCorrection;
 float ExpandGamut;

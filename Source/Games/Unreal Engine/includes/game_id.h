@@ -23,6 +23,7 @@ namespace UE
    constexpr uint32_t GAME_BULLETSTORM = 11;
    constexpr uint32_t GAME_SIFU = 12;
    constexpr uint32_t GAME_WHAT_REMAINS_OF_EDITH_FINCH = 13;
+   constexpr uint32_t GAME_GTA_TRILOGY = 14;
 
    struct GameInfo
    {
@@ -62,6 +63,7 @@ namespace UE
       {{L"StormGame-Win64-Shipping.exe"}, GameInfo{"Bulletstorm: Full Clip Edition", UE_GAME_ID(GAME_BULLETSTORM), 300}},
       {{L"Sifu-Win64-Shipping.exe", L"Sifu-WinGDK-Shipping.exe", L"Sifu.exe"}, GameInfo{"Sifu", UE_GAME_ID(GAME_SIFU)}},
       {{L"FinchGame-Win64-Shipping.exe", L"FinchGame.exe"}, GameInfo{"What Remains of Edith Finch", UE_GAME_ID(GAME_WHAT_REMAINS_OF_EDITH_FINCH)}},
+      {{L"LibertyCity.exe", L"ViceCity.exe", L"SanAndreas.exe"}, GameInfo{"Grand Theft Auto: The Trilogy - The Definitive Edition", UE_GAME_ID(GAME_GTA_TRILOGY), 426, true}},
    };
 
    inline constexpr GameInfo generic_game_info = GameInfo{"Generic Unreal Engine Game", UE_GAME_ID(GAME_UNREAL_ENGINE_GENERIC)};
