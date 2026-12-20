@@ -1,4 +1,8 @@
+#define LUT_SIZE 32
+#define LUT_3D 1
+
 #include "Includes/Common.hlsl"
+#include "../Includes/ColorGradingLUT.hlsl"
 #include "Includes/HillACES.hlsl"
 #include "Includes/ColorGradingLUTEncoding.hlsl"
 
@@ -1321,11 +1325,13 @@ void main(
 #if COLOR_GRADING_TONEMAP_LUT
 
   float3 lutCoords = EncodeBlendedLUTInput(postProcessedColor); // Luma: the vanilla encoding, unless the LUT was generated with a range starting from 0
-#if ENABLE_LUMA // Luma: LUT is now linear in output, so skew the input coordinates to be more continuous! Do it for any "HIGH_QUALITY_LUT", no reason not to.
-  lutCoords = AdjustLUTCoordinatesForLinearOutputLUT(lutCoords);
-#endif // ENABLE_LUMA
+#if ENABLE_LUMA
+  lutCoords = AdjustLUTCoordinatesForLinearOutputLUT(lutCoords); // LUT is now linear in output, so skew the input coordinates to be more continuous! Do it for any "HIGH_QUALITY_LUT", no reason not to.
+  tonemappedColor = SampleLUT(HDRLighting__ColorRemapHDRTexture, ColorClamp2D_s, lutCoords, LUT_SIZE, true); // Tetrahedral sampling. Log in, linear out
+#else
   lutCoords = lutCoords * (1.0 - (1.0 / LUTSize)) + (0.5 / LUTSize); // Acknowledge half texel offset
   tonemappedColor = HDRLighting__ColorRemapHDRTexture.SampleLevel(ColorClamp2D_s, lutCoords, 0).rgb; // Log in, linear out
+#endif
 #if 0 // Luma: optionally changed LUT output encoidng to Log instead of linear...
   tonemappedColor = DecodeLUTInput(tonemappedColor);
 #endif
