@@ -43,6 +43,16 @@ SamplerState s_framebuffer_s : register(s1);
 Texture2D<float4> s_sceneDepth : register(t0);
 Texture2D<float4> s_framebuffer : register(t1);
 
+float GetLinearDepth(float2 uv)
+{
+  return wToZScaleAndBias.y / (s_sceneDepth.Sample(s_sceneDepth_s, uv).x - wToZScaleAndBias.x);
+}
+
+float GetBlurAmount(float depth)
+{
+  return saturate((FocalDepth - depth) / (FocalDepth - MaxBlurNearDepth)) + saturate((depth - FocalDepth) / (MaxBlurFarDepth - FocalDepth));
+}
+
 void main(
   float2 v0 : TEXCOORD6,
   float2 w0 : TEXCOORD7,
@@ -58,14 +68,12 @@ void main(
                          float2(-0.4, 0.6) };
 
   // Blur radius (in UV space) from the depth distance to the focal plane
-  float depth = s_sceneDepth.Sample(s_sceneDepth_s, v0.xy).x;
-  depth = wToZScaleAndBias.y / (depth - wToZScaleAndBias.x);
-  float blur = saturate((FocalDepth - depth) / (FocalDepth - MaxBlurNearDepth));
-  blur += saturate((depth - FocalDepth) / (MaxBlurFarDepth - FocalDepth));
+  float depth = GetLinearDepth(v0.xy);
+  float blur = GetBlurAmount(depth);
   float2 radius = (Alpha * BlurMultiplier) * blur;
 
 #if ENABLE_LUMA
-  // LUMA: the taps are in UV space, so horizontally they were relative to the screen width, and the blur got wider the wider the aspect ratio was.
+  // The taps are in UV space, so horizontally they were relative to the screen width, and the blur got wider the wider the aspect ratio was.
   // Keep them as wide (in pixels) as in 16:9, the vertical axis already matches it (the FOV is Hor+).
   float2 sourceSize;
   s_framebuffer.GetDimensions(sourceSize.x, sourceSize.y);
@@ -75,12 +83,23 @@ void main(
   float4 color = s_framebuffer.Sample(s_framebuffer_s, v0.xy);
 #if ENABLE_DEPTH_OF_FIELD
   static const int iterations = 8;
+  float totalWeight = 1.0;
   [loop]
   for (int i = 0; i < iterations; i++)
   {
-    color += s_framebuffer.Sample(s_framebuffer_s, icb[i] * radius + v0.xy);
+    float2 uv = icb[i] * radius + v0.xy;
+    float weight = 1.0;
+#if ENABLE_LUMA
+    // Things in front of this pixel only smear into its blur as far as their own blur reaches, so sharp foreground edges don't leak halos into the blurred background
+    float tapDepth = GetLinearDepth(uv);
+    float foreground = smoothstep(0.01, 0.03, (depth - tapDepth) / depth);
+    float coverage = saturate(GetBlurAmount(tapDepth) / max(blur * length(icb[i]), 1e-4));
+    weight = lerp(1.0, coverage, foreground);
+#endif
+    color += s_framebuffer.Sample(s_framebuffer_s, uv) * weight;
+    totalWeight += weight;
   }
-  o0 = color / float(iterations + 1);
+  o0 = color / totalWeight;
 #else
   o0 = color;
 #endif
