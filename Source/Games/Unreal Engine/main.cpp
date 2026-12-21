@@ -1365,6 +1365,10 @@ public:
             }
          }
 
+         // TODO: Patch the tonemapper to sample the combined LUT with tetrahedral interpolation.
+         // Skew the input coordinates like in Watch Dogs 2, accounting for the log RGB input and sRGB output.
+         // If we can patch both sides, try replacing log with a better encoding in the tonemapper and the matching decoder in the LUT builder.
+
          // Sample the combined LUT at its upgraded size (32 is hard-coded in the "mad" that maps the encoded color to the LUT texels centers)
          if (upgraded_combined_lut_size != default_combined_lut_size && !UE::CombineLUT::IsShaderLUTSizeVariable(post_process_engine_version.value))
          {
