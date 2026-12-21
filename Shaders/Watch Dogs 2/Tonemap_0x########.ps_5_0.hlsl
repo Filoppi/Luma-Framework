@@ -1355,9 +1355,9 @@ void main(
 
 #else // ACES fitted
 
-  postProcessedColor = pow(abs(postProcessedColor), 0.822222173) * sign(postProcessedColor); // Luma: fixed abs() not restoring sign later. I think this is ACES dim room emulation or something
-  // Luma: in HDR, keep the vanilla curve below mid gray and continue it beyond that with its tangent there, like the HDR color grading LUT does
-  tonemappedColor = ACESFittedAP1(postProcessedColor, DoLumaTonemapping, DoLumaTonemapping);
+  postProcessedColor = pow(abs(postProcessedColor), WD2AcesHillPow) * sign(postProcessedColor); // Luma: fixed abs() not restoring sign later. I think this is ACES dim room emulation or something
+  // Luma: in HDR, keep the vanilla curve below mid gray and continue it beyond that with its tangent there, like the HDR color grading LUT does. We also fix the shadow crush from ACES Hill.
+  tonemappedColor = ACESFittedAP1(postProcessedColor, DoLumaTonemapping, DoLumaTonemapping, WD2AcesHillPow, DoLumaTonemapping);
 
 #if 0 // Luma: disabled saturate
   tonemappedColor = saturate(tonemappedColor);

@@ -2158,7 +2158,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 #if !DEVELOPMENT
       old_shader_file_names.emplace("AmbientOcclusionVolume_0x570E07E7.ps_5_0.hlsl");
       old_shader_file_names.emplace("AmbientOcclusionVolume_0xC43EE4EC.ps_5_0.hlsl");
-      old_shader_file_names.emplace("Bloom_Merge_0x0C305BEB_0xE1396EE9.ps_5_0.hlsl.ps_5_0.hlsl");
+      old_shader_file_names.emplace("Bloom_Merge_0x0C305BEB_0xE1396EE9.ps_5_0.hlsl");
+      old_shader_file_names.emplace("DeferredLightingBase_SSR_0x8B74E53D.ps_5_0.hlsl");
 #endif
 
 #if DEVELOPMENT

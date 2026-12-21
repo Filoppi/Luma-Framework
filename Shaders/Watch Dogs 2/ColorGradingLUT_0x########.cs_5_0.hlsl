@@ -126,8 +126,26 @@ float3 SampleLUTPixel(int3 pixelCoords)
   return color;
 }
 
+// The source LUTs are log in, linear out: skew the coordinates so the interpolation between two texels is linear in the (linear) input, instead of in its log encoding.
+// This expects coordinates within the 0-1 range, before the half texel offset.
+float3 AdjustLUTCoordinatesForLinearOutputLUT(const float3 encodedLUTCoordinates)
+{
+  float3 previousEncodedLUTCoordinates = floor(encodedLUTCoordinates * LUTMax) / LUTMax;
+  float3 nextEncodedLUTCoordinates = ceil(encodedLUTCoordinates * LUTMax) / LUTMax;
+  float3 previousLinearLUTCoordinates = DecodeLUTInput(previousEncodedLUTCoordinates);
+  float3 linearLUTCoordinates = DecodeLUTInput(encodedLUTCoordinates);
+  float3 nextLinearLUTCoordinates = DecodeLUTInput(nextEncodedLUTCoordinates);
+  const float3 stepSize = nextLinearLUTCoordinates - previousLinearLUTCoordinates;
+  // If "stepSize" is zero (the coordinates are exactly on a texel), the alpha won't matter as the previous and next coordinates are identical.
+  const float3 blendAlpha = safeDivision(linearLUTCoordinates - previousLinearLUTCoordinates, stepSize, 1);
+  return lerp(previousEncodedLUTCoordinates, nextEncodedLUTCoordinates, blendAlpha);
+}
+
 float3 SampleLUT(float3 uvw)
 {
+#if ENABLE_LUMA
+  uvw = AdjustLUTCoordinatesForLinearOutputLUT(uvw);
+#endif
   uvw = uvw * (1.0 - (1.0 / LUTSize)) + (0.5 / LUTSize); // Acknowledge half texel offset
 
   float3 color = 0.0;
@@ -277,8 +295,10 @@ void main(uint3 vThreadID : SV_DispatchThreadID)
 {
   float3 rawColor = DecodeBlendedLUTInput(vThreadID.xyz / LUTMax);
 #if HIGH_QUALITY_LUT == 2
-  // The texels don't line up with the source LUTs ones anymore, so sample them (filtered) at this texel's input, in their encoding (clamped to their range)
-  float3 sourceLUTCoords = EncodeLUTInput(rawColor);
+  // The texels don't line up with the source LUTs ones anymore, so sample them (filtered) at this texel's input.
+  // The source LUTs only cover the game's log encoding range (~0.0005 to ~30), so clamp to it: that's the input they actually represent where we sample them.
+  float3 sourceInput = clamp(rawColor, DecodeLUTInput(0.0), DecodeLUTInput(1.0));
+  float3 sourceLUTCoords = EncodeLUTInput(sourceInput);
   float3 color = SampleLUT(sourceLUTCoords);
 #else
   float3 color = SampleLUTPixel(vThreadID.xyz);
@@ -298,6 +318,7 @@ void main(uint3 vThreadID : SV_DispatchThreadID)
 
   // Luma: Blend or Branch with untonemapped above mid grey
   // This is recomputed every frame, so we can always branch
+  // TODO: calculate all of this for the previous and next texel on the current RGB direction diagonal, to smooth the grading differences (it had been quantized to 8 bit)
   if (DoLumaTonemapping)
   {
 #if HIGH_QUALITY_LUT == 2
@@ -305,12 +326,21 @@ void main(uint3 vThreadID : SV_DispatchThreadID)
     // Below mid grey the HDR extended ACES matches it, so this returns the LUT as it was, beyond that the grading is re-applied on the extended highlights,
     // instead of their LUT values, which were clipped at 1 (8 bit textures).
     // Below the source LUTs range (their first step is ~0.0005), the grading of their first step is re-applied on the darker ACES color.
-    static float WD2AcesHillPow = 0.822222173;
-    float3 sourceInput = DecodeLUTInput(sourceLUTCoords); // The input the source LUTs represent where we sampled them
     
     float3 sdrACESGraded = color;
+    // Don't crush blacks with the ACES fit's negative offset (see "ACESFittedCurve()").
+    // The source LUTs were baked with it, so below ~0.001 they are black and there's no grading to measure there.
+    const bool fixACESHillShadowsClip = REDUCE_RAISED_BLACKS;
+    if (fixACESHillShadowsClip)
+    {
+      // Sample them where the original curve outputs what the fixed one does at this input (the fixed one is brighter in the shadows, so that's a bit higher).
+      // The fixed curve's black maps to where the original one crosses zero, and every step of the LUTs above that is used, as graded.
+      // The ACES color measured there matches the fixed one (blue correction aside), so the restoration below returns the LUT value as it is (its grading isn't scaled).
+      sourceInput = clamp(FindACESFittedInputForFixedShadowsOutput(rawColor, WD2AcesHillPow), DecodeLUTInput(0.0), DecodeLUTInput(1.0));
+      sdrACESGraded = SampleLUT(EncodeLUTInput(sourceInput));
+    }
     float3 sdrACES = ACESFittedAP1(pow(sourceInput, WD2AcesHillPow), false, false, WD2AcesHillPow);
-    float3 hdrACES = ACESFittedAP1(pow(rawColor, WD2AcesHillPow), true, true, WD2AcesHillPow);
+    float3 hdrACES = ACESFittedAP1(pow(rawColor, WD2AcesHillPow), true, true, WD2AcesHillPow, fixACESHillShadowsClip);
     
 #if ENABLE_HIGHLIGHTS_SOFTENING
     float sdrACESLuminance = GetLuminance(sdrACES);
@@ -319,8 +349,8 @@ void main(uint3 vThreadID : SV_DispatchThreadID)
 #endif
 
     sdrACESGraded = mul(ACES::BT709_TO_AP1_MAT, sdrACESGraded);
-    // LUT clipped to sRGB (from AP1) after grading (or even before), so do that again to properly find grading. They didn't do blue correction or gamut mapping.
-    sdrACES = mul(ACES::BT709_TO_AP1_MAT, saturate(sdrACES));
+    // LUT clipped to sRGB (from AP1) after tonemapping and grading in AP1: "saturate(gradeAP1(HillACESRec709InAP1Out(x)))". They didn't do blue correction or gamut mapping.
+    sdrACES = mul(ACES::BT709_TO_AP1_MAT, sdrACES);
     // Hill's AP1 output is before ODT desaturation. Undoing blue correction can leave negative AP1 channels.
     hdrACES = max(0.0, mul(ACES::BT709_TO_AP1_MAT, hdrACES));
 

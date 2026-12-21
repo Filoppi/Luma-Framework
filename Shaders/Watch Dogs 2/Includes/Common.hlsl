@@ -7,6 +7,8 @@
 // Game specific settings
 #include "Settings.hlsl"
 
+static float WD2AcesHillPow = 0.822222173;
+
 // Camera jitter is in render pixels with Y pointing up. UVs point down.
 float2 GetSceneJitterPixels()
 {
