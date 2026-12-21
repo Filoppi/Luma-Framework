@@ -1,4 +1,7 @@
 // ---- Created with 3Dmigoto v1.3.16 on Sat May 25 22:39:10 2024
+#include "Includes/Common.hlsl"
+#include "../Includes/Reinhard.hlsl"
+
 Texture2D<float4> t0 : register(t0);
 
 SamplerState s0_s : register(s0);
@@ -46,7 +49,12 @@ void main(
   r0.xyzw = t0.SampleLevel(s0_s, v1.xy, 0).xyzw;
   o0.xyzw = r0.xyzw;
 
-  // TODO: tonemap/display map to the user peak brightness, the output is left untonemapped in HDR for now
+  // The vanilla game had no tonemapper, it clipped the scene to 1 in the color grading LUT pass.
+  // Compress the range above the shoulder start into the display peak and leave the rest untouched, to keep the vanilla look in shadows and midtones.
+  // In SDR the relative peak is 1, so this acts as a soft clip.
+  const float relativePeak = PeakWhiteNits / GamePaperWhiteNits;
+  const float shoulderStart = 0.5;
+  o0.xyz = Reinhard::ReinhardAdvanced(o0.xyz, shoulderStart, FLT_MAX, relativePeak);
 
   o0.w = saturate(o0.w);
   return;
