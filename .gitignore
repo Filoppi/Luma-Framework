@@ -71,3 +71,7 @@ deploy-*.ps1
 # Local-only decompiler tools (no redistribution rights, or no longer used by the bundled decompiler)
 Shaders/Decompiler/d3dcompiler_46.dll
 Shaders/Decompiler/decompile_all_dxvk*.bat
+
+# Premium and its externals
+/Source/Premium/
+/Source/External/TobiiGameIntegration/

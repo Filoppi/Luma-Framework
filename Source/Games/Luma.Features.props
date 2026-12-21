@@ -426,4 +426,6 @@
     </PropertyGroup>
     <Exec Command="powershell -ExecutionPolicy Bypass -File &quot;$(_LumaRepoRoot)\scripts\package.ps1&quot; -Project &quot;$(ProjectName)&quot; -Config &quot;$(Configuration)&quot; -Platform &quot;$(Platform)&quot; -AddonPath &quot;$(TargetPath)&quot; -OutDir &quot;$(_LumaRepoRoot)\Binaries\$(Platform)-$(Configuration)&quot;" />
   </Target>
+
+  <Import Project="$(MSBuildThisFileDirectory)..\Premium\Luma.Premium.props" Condition="'$(UseLumaPremium)'=='true' or ('$(UseLumaPremium)'=='' and Exists('$(MSBuildThisFileDirectory)..\Premium\Luma.Premium.props'))" />
 </Project>
