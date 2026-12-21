@@ -100,4 +100,6 @@ void main(
   r0.xy = (r0.xz < r0.zy);
   r0.x = asfloat(asint(r0.x) | asint(r0.y));
   o0.xyz = r0.x ? r2.xyz : r1.yzw;
+
+  o0.xyzw = saturate(o0.xyzw); // Luma: UNORM emulation
 }

@@ -43,4 +43,6 @@ void main(
   float4 r0;
   r0.xyzw = atex2D_Texture.Sample(asamp2D_Texture_s, v0.xy, int2(0, 0)).xyzw;
   o0.xyzw = afRGBA_Modulate[0].xyzw * r0.xyzw;
+
+  o0.xyzw = saturate(o0.xyzw); // Luma: UNORM emulation
 }

@@ -57,6 +57,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       enable_indirect_texture_format_upgrades = true; // Needed for photo mode captures // TODO: disabling this at runtime (through the dev ignore button) makes the game crash
       enable_chain_indirect_texture_format_upgrades = ChainTextureFormatUpgradesType::DirectDependencies;
 
+      // Game scale the resolution by DPI, which is generally a bad thing for games
+      //force_ignore_dpi = true; // Doesn't work
+
       game = new ShenmueIAndII();
    }
 
