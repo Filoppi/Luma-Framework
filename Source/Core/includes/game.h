@@ -63,6 +63,10 @@ public:
    // Called with "s_mutex_shader_objects" locked (exclusively), so don't lock it in here.
    virtual void OnNativeShadersRecreated(DeviceData& device_data, const std::vector<NativeShaderReplacementData>& replacements) {}
 
+   // Called when a resource being created qualifies for a direct format upgrade. Return false to keep its original format.
+   // Called with the device data mutex locked (shared), possibly from multiple threads at once.
+   virtual bool FilterUpgradeResource(const reshade::api::resource_desc& original_desc, DeviceData& device_data, bool has_initial_data) { return true; }
+
    virtual bool OverrideCopyResource(ID3D11Device* native_device, DeviceData& device_data, uint64_t& dst_resource, uint64_t& src_resource) { return false; }
    virtual bool OverrideCopyTextureRegion(ID3D11Device* native_device, DeviceData& device_data, uint64_t& dst_resource, uint32_t dst_subresource, const D3D11_BOX* dst_box, uint64_t& src_resource, uint32_t src_subresource, const D3D11_BOX* src_box) { return false; }
 

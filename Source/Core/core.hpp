@@ -7663,7 +7663,8 @@ namespace
       DeviceData& device_data = *device->get_private_data<DeviceData>();
       std::shared_lock lock(device_data.mutex); // Note: we possibly don't even need this (or well, we might want to use a different mutex)
       
-      if (std::optional<reshade::api::resource_desc> upgraded_desc = GetOptionalResourceUpgradeDesc(desc, device_data, initial_data && initial_data->data))
+      const bool has_initial_data = initial_data && initial_data->data;
+      if (std::optional<reshade::api::resource_desc> upgraded_desc = GetOptionalResourceUpgradeDesc(desc, device_data, has_initial_data); upgraded_desc && game->FilterUpgradeResource(desc, device_data, has_initial_data))
       {
          lock.unlock();
 
