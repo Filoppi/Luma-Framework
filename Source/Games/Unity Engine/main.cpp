@@ -451,7 +451,7 @@ public:
             {
                ImGui::SetTooltip("\"Artificially\" increases the amount of highlights in the game, given that the game's lighting was created for SDR and is fairly flat.\nHigher values are better to be reserved for lower \"Scene Paper White\" values.");
             }
-            DrawResetButton(fake_hdr_effect, 0.667f, "FakeHDREffect", runtime);
+            DrawResetButton(fake_hdr_effect, 0.5f, "FakeHDREffect", runtime);
 
             if (ImGui::SliderFloat("Expand Color Gamut", &expand_hdr_gamut, 0.f, 1.f)) // Call it "HDR Boost" instead of "Fake HDR" to make it more appealing (it's cool, it's just a highlights curve)
             {
