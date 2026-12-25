@@ -366,7 +366,7 @@ void main(
   // Bloom saturation is actually applied on the scene texture (but only in case there's bloom!)
   bool useLumaSaturation = !forceVanilla;
   float saturation = gBloomSaturation_Scene_Bloom.x;
-#if VANILLA_LOOK_TYPE >= 2
+#if VANILLA_LOOK_TYPE >= 2 // Vanilla saturation, without any boost
   useLumaSaturation = false;
 #endif
 #if HDR_LOOK_TYPE >= 2
@@ -426,15 +426,15 @@ void main(
 #if HDR_LOOK_TYPE >= 2 // This doesn't really always look good so it's behind a flag
   if (!forceVanilla)
   {
-    float3 preJab = JzAzBz::rgbToJzazbz(tonemappedColor);
-    float3 rangedJAB = JzAzBz::rgbToJzazbz(vanillaRangedColor);
+    float3 preJab = JzAzBz::rgbToJzazbz(gamma_to_linear(tonemappedColor, GCT_MIRROR));
+    float3 rangedJAB = JzAzBz::rgbToJzazbz(gamma_to_linear(vanillaRangedColor, GCT_MIRROR));
 
     // Retain the chrominance and hue of the ranged color (which might have raised blacks),
     // but restore part of the original luminance (if it's lower)
     float3 mixedJab;
     mixedJab.x = min(rangedJAB.x, lerp(preJab.x, rangedJAB.x, 0.667));
     mixedJab.yz = rangedJAB.yz;
-    tonemappedColor = JzAzBz::jzazbzToRgb(mixedJab);
+    tonemappedColor = linear_to_gamma(JzAzBz::jzazbzToRgb(mixedJab), GCT_MIRROR);
   }
   else
 #endif
@@ -466,55 +466,6 @@ void main(
   tonemappedColor += gInvertFrac.x * (tonemappedColor * -2.0 + 1.0);
 #endif // INVERT_FRAC
 
-#if (SCENE || BLUR || BLOOM) && VIGNETTE // Other permutations shouldn't be tonemapped! And probably run stacked
-  // Luma: Tonemapping
-  if (!forceVanilla) // TODO: absolutely verify this isn't run twice (seems like it's not, but does Vignette always run?).
-  {
-    tonemappedColor = gamma_to_linear(tonemappedColor, GCT_MIRROR);
-    
-    if (LumaSettings.DisplayMode == 1 && 0) // This doesn't seem to be needed, the game is already plently bright and colorful
-    {
-      float normalizationPoint = DVS1;
-      float fakeHDRIntensity = DVS2;
-      float fakeHDRSaturation = DVS3;
-      tonemappedColor = FakeHDR(tonemappedColor, normalizationPoint, fakeHDRIntensity, fakeHDRSaturation);
-    }
-    
-    const float paperWhite = LumaSettings.GamePaperWhiteNits / sRGB_WhiteLevelNits;
-    const float peakWhite = LumaSettings.PeakWhiteNits / sRGB_WhiteLevelNits;
-#if VANILLA_LOOK_TYPE >= 1
-    bool tonemapPerChannel = true;
-#else
-    bool tonemapPerChannel = LumaSettings.DisplayMode != 1; // SDR looks only good by channel. HDR looks good with both, and by luminance clearly shows some hues that weren't intended, however... overall it looks good, we could restore some vanilla hue if ever needed
-#endif
-    if (LumaSettings.DisplayMode == 1)
-    {
-      DICESettings settings = DefaultDICESettings(tonemapPerChannel ? DICE_TYPE_BY_CHANNEL_PQ : DICE_TYPE_BY_LUMINANCE_PQ_CORRECT_CHANNELS_BEYOND_PEAK_WHITE);
-      tonemappedColor = DICETonemap(tonemappedColor * paperWhite, peakWhite, settings) / paperWhite;
-    }
-    else
-    {
-#if 0 // Nice but changes SDR too much
-      tonemappedColor *= 0.75; // Slightly reduce the brightness to give it more range in SDR
-      float shoulderStart = 0.25;
-#else
-      float shoulderStart = 0.5; // Set it higher than "MidGray", otherwise it compresses too much.
-#endif
-      if (tonemapPerChannel)
-      {
-        tonemappedColor = Reinhard::ReinhardAdvanced(tonemappedColor, shoulderStart, FLT_MAX, peakWhite / paperWhite);
-      }
-      else
-      {
-        tonemappedColor = RestoreLuminance(tonemappedColor, Reinhard::ReinhardAdvanced(GetLuminance(tonemappedColor), shoulderStart, FLT_MAX, peakWhite / paperWhite).x, true);
-        tonemappedColor = CorrectOutOfRangeColor(tonemappedColor, true, true, 0.5, peakWhite / paperWhite);
-      }
-    }
-
-    tonemappedColor = linear_to_gamma(tonemappedColor, GCT_MIRROR);
-  }
-#endif // SCENE || BLUR || BLOOM
-
 #if VIGNETTE && ENABLE_VIGNETTE
   static const float4 icb[] = { { 1.000000, 0, 0, 0},
                                 { 0, 1.000000, 0, 0},
@@ -532,30 +483,89 @@ void main(
   r0.yz = w2.xy - r0.yz; // NDC vignette basically (though based around the vignette screen center)
 #if 0 // Vanilla: this ended up making vignette stronger in UW, which is "wrong" and looked way too intense
   r0.x = gOuterColor_Aspect.w * r0.y;
-#else // Luma: UW fix to make it look like it would at 16:9. Actually this makes it worse
-  r0.x = (16.0 / 9.0) * r0.y;
+#else // Luma: UW fix to make it look like it would at 16:9. Actually this makes it worse (???)
+  r0.x = min(gOuterColor_Aspect.w, 16.0 / 9.0) * r0.y;
 #endif
   r0.x = dot(r0.xz, r0.xz);
   r0.x = sqrt(r0.x);
   float vignette = saturate(r0.x / gCenterColor_RadiusV.w);
 #if SCENE || BLUR || BLOOM
-  r0.xyz = lerp(gCenterColor_RadiusV.xyz, gOuterColor_Aspect.xyz, vignette);
+  const float3 vignetteColor = lerp(gCenterColor_RadiusV.xyz, gOuterColor_Aspect.xyz, vignette);
+  r0.xyz = vignetteColor;
   r1.xyz = 1.0 - r0.xyz;
 
+  // Luma: the vignette is an "overlay" blend, which only works in the 0-1 range (beyond that, it flattens highlights to 1 around the center, and expands them around the edges),
+  // so only run it on the SDR range and add back the HDR range after.
+  // Negative (wide gamut) values can be darkened by it, but not expanded, otherwise saturated highlights would lose all their luminance and turn black around the center.
+  const float3 negativeScale = saturate(vignetteColor * 2.0); // The overlay multiplies dark colors by this. Capped to 1 as it doesn't brighten highlights by as much.
+  float3 outOfRangeColor = forceVanilla ? 0.0 : (max(tonemappedColor - 1.0, 0.0) + MultiplyExtendedGamutColor(min(tonemappedColor, 0.0), negativeScale, true, true));
+  tonemappedColor = forceVanilla ? tonemappedColor : saturate(tonemappedColor);
+
   r0.xyz *= tonemappedColor * 2.0;
-  r1.xyz = -((1.0 - tonemappedColor) * 2.0) * r1.xyz + 1.0; // Note: even it might look like, a saturate on the color inversion isn't needed!
+  r1.xyz = -((1.0 - tonemappedColor) * 2.0) * r1.xyz + 1.0; // Note: even if it might look like it, a saturate on the color inversion isn't needed!
   r1.xyz -= r0.xyz;
   r0.xyz += r1.xyz * ((tonemappedColor >= 0.5) ? 1.0 : 0);
-  tonemappedColor = gMaxOutputColor.xyz * r0.xyz;
+  tonemappedColor = r0.xyz + outOfRangeColor;
 #else // This should be permutation "_DB91752E", and it's a simple vignette shader
   tonemappedColor = vignette;
 #endif // SCENE || BLUR || BLOOM
 #endif // VIGNETTE && ENABLE_VIGNETTE
 
+#if (SCENE || BLUR || BLOOM) && VIGNETTE // Bundled with the vignette in the vanilla shaders, but not part of it, so do it even if we disabled the vignette through "ENABLE_VIGNETTE"
+  tonemappedColor *= gMaxOutputColor.xyz;
+#endif // (SCENE || BLUR || BLOOM) && VIGNETTE
+
+#if (SCENE || BLUR || BLOOM) && VIGNETTE // Other permutations shouldn't be tonemapped! And probably run stacked
+  // Luma: Tonemapping
+  if (!forceVanilla) // TODO: absolutely verify this isn't run twice (seems like it's not, but does Vignette always run?).
+  {
+    tonemappedColor = gamma_to_linear(tonemappedColor, GCT_MIRROR);
+
+    if (LumaSettings.DisplayMode == 1 && 0) // This doesn't seem to be needed, the game is already plently bright and colorful
+    {
+      float normalizationPoint = DVS1;
+      float fakeHDRIntensity = DVS2;
+      float fakeHDRSaturation = DVS3;
+      tonemappedColor = FakeHDR(tonemappedColor, normalizationPoint, fakeHDRIntensity, fakeHDRSaturation);
+    }
+
+    const float paperWhite = LumaSettings.GamePaperWhiteNits / sRGB_WhiteLevelNits;
+    const float peakWhite = LumaSettings.PeakWhiteNits / sRGB_WhiteLevelNits;
+
+#if 1
+    // Desaturate highlights towards what SDR would have shown. The hue shifts come from tonemapping by channel below.
+    // Don't restore the hue of the clipped color here, as colors like 5 1 1 clip to 1 1 1, which has no hue left.
+    const float clipShoulderStart = MidGray; // Higher looks more like clipping but is too harsh
+    const float clipHighlightsHardness = 1.0;
+    const float3 softClippedColor = saturate(Reinhard::ReinhardAdvanced(tonemappedColor, clipShoulderStart, FLT_MAX, 1.0, clipHighlightsHardness));
+    const float minChrominanceChange = 0.8;
+    const float chrominanceStrength = 0.8 * saturate(Oklab::linear_srgb_to_oklab(softClippedColor).x); // Desaturate bright colors more
+    tonemappedColor = RestoreHueAndChrominance(tonemappedColor, softClippedColor, 0.0, chrominanceStrength, minChrominanceChange);
+#endif
+
+    if (LumaSettings.DisplayMode == 1)
+    {
+      DICESettings settings = DefaultDICESettings(DICE_TYPE_BY_CHANNEL_PQ); // SDR looks only good by channel. HDR looks good with both, and by luminance clearly shows some hues that weren't intended, however... overall it looks good anyway
+      tonemappedColor = DICETonemap(tonemappedColor * paperWhite, peakWhite, settings) / paperWhite;
+    }
+    else
+    {
+#if 0 // Nice but changes SDR too much
+      tonemappedColor *= 0.75; // Slightly reduce the brightness to give it more range in SDR
+      float shoulderStart = 0.25;
+#else
+      float shoulderStart = 0.5; // Set it higher than "MidGray", otherwise it compresses too much.
+#endif
+      tonemappedColor = Reinhard::ReinhardAdvanced(tonemappedColor, shoulderStart, FLT_MAX, peakWhite / paperWhite);
+    }
+
+    tonemappedColor = linear_to_gamma(tonemappedColor, GCT_MIRROR);
+  }
+#endif // (SCENE || BLUR || BLOOM) && VIGNETTE
 
   if (forceVanilla)
   {
-    tonemappedColor = max(tonemappedColor, 0.0);
+    tonemappedColor = saturate(tonemappedColor); // Emulate the original UNORM render targets
   }
   else
   {
@@ -575,7 +585,7 @@ void main(
     tonemappedColor = CorrectOutOfRangeColor(tonemappedColor, true, false);
     tonemappedColor = linear_to_gamma(tonemappedColor, GCT_MIRROR);
 
-#elif !HDR_LOOK // This doesn't look good in HDR somehow, even if theoretically vanilla would be matched by doing max 0 (it might do now, I tested it without correcting for gamma space first)
+#elif HDR_LOOK_TYPE == 0 // This doesn't look good in HDR somehow, even if theoretically vanilla would be matched by doing max 0 (it might do now, I tested it without correcting for gamma space first)
 
     // At the end of every tonemap pass, clamp to BT.2020/AP0 (given there's subtractions etc), then after tonemapping, desaturate to BT.2020 if out of range
 #if (SCENE || BLUR || BLOOM) && VIGNETTE
@@ -596,4 +606,7 @@ void main(
   }
 
   outColor.rgb = tonemappedColor;
+
+  // Luma upgraded render targets to FP16, so conteract their truncation on write
+  outColor.rgb = ApplyFP16StoreRoundingCorrection(outColor.rgb);
 }
