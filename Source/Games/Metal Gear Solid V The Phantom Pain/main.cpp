@@ -307,9 +307,12 @@ namespace
    // Safety net: if split command lists keep going unexecuted, or SR keeps failing or not taking FXAA's place, SR and its jitter pause for a
    // few seconds (FXAA meanwhile), then SR tries again
    constexpr uint32_t kFailuresToPauseSR = 10;
-   constexpr uint32_t kPresentsPerSRPause = 300; // About 5 seconds at 60 fps
+   constexpr uint32_t kPresentsPerSRPause = 300; // About 5 seconds at 60 fps, doubled by each pause until SR draws again
+   constexpr uint32_t kMaxSRPauseDoublings = 6;  // About 5 minutes
    std::atomic<bool> g_sr_paused = false;
    std::atomic<uint32_t> g_sr_pauses = 0;
+   std::atomic<uint32_t> g_sr_pauses_in_a_row = 0;
+   std::atomic<uint32_t> g_sr_pause_presents = 0; // The length of the current pause
    std::atomic<uint32_t> g_sr_failures_in_a_row = 0;
    // FXAA drew over a jittered scene (SR didn't take its place), so that frame shakes. Counted at present, like an SR failure.
    std::atomic<bool> g_fxaa_over_jitter = false;
@@ -322,10 +325,11 @@ namespace
    {
       if (g_sr_paused.exchange(true))
          return;
+      g_sr_pause_presents = kPresentsPerSRPause << (std::min)(g_sr_pauses_in_a_row++, kMaxSRPauseDoublings);
       const uint32_t pauses = ++g_sr_pauses;
       if (IsLoggedCount(pauses))
       {
-         reshade::log::message(reshade::log::level::warning, std::format("MGSV: SR paused for a few seconds, FXAA meanwhile ({} time{}): {}", pauses, pauses == 1 ? "" : "s", reason).c_str());
+         reshade::log::message(reshade::log::level::warning, std::format("MGSV: SR paused for {} frames, FXAA meanwhile ({} time{}): {}", g_sr_pause_presents.load(), pauses, pauses == 1 ? "" : "s", reason).c_str());
       }
    }
 
@@ -667,7 +671,6 @@ namespace
       float near_plane = 0.f;
       float far_plane = 0.f;
       uint32_t present_index = 0;
-      bool before_bloom = false; // SR writes the scene it read back in place, colour only (depth of field and motion blur read its alpha)
    };
    std::mutex g_sr_jobs_mutex;
    std::unordered_map<ID3D11DeviceContext*, SRJob> g_sr_jobs_by_context;    // Split, until the game finishes the rest of the list
@@ -696,7 +699,7 @@ struct GameDeviceDataMetalGearSolidV final : public GameDeviceData
    // Before bloom, SR writes the scene back through this view of it (the game only reads the scene there)
    com_ptr<ID3D11Texture2D> scene;
    com_ptr<ID3D11RenderTargetView> scene_rtv;
-   // Writes colour only, so SR keeps the scene's alpha before bloom (depth of field and motion blur read it)
+   // Writes colour only, so SR keeps its target's alpha: before bloom, depth of field and motion blur read it
    com_ptr<ID3D11BlendState> color_only_blend_state;
    // SR drew since the last present (otherwise its history resets on the next SR frame)
    std::atomic<bool> sr_drawn = false;
@@ -876,7 +879,6 @@ class MetalGearSolidV final : public Game
       D3D11_TEXTURE2D_DESC desc;
       scene->GetDesc(&desc);
       SRJob job;
-      job.before_bloom = true;
       job.width = UINT(t_velocity_camera.data.RenderSize.x);
       job.height = UINT(t_velocity_camera.data.RenderSize.y);
       if (desc.SampleDesc.Count != 1 || desc.Width != job.width || desc.Height != job.height || (desc.BindFlags & D3D11_BIND_RENDER_TARGET) == 0)
@@ -930,7 +932,6 @@ class MetalGearSolidV final : public Game
       com_ptr<ID3D11Texture2D> input, output, exposure;
       com_ptr<ID3D11RenderTargetView> input_rtv;
       com_ptr<ID3D11ShaderResourceView> output_srv;
-      ID3D11BlendState* const output_blend_state = job.before_bloom ? game_device_data.color_only_blend_state.get() : device_data.default_blend_state.get();
       {
          com_ptr<ID3D11Device> native_device;
          native_device_context->GetDevice(&native_device);
@@ -969,7 +970,7 @@ class MetalGearSolidV final : public Game
          missing = "no SR input or output texture";
       else if (!exposure)
          missing = "no exposure texture";
-      else if (!output_blend_state)
+      else if (!game_device_data.color_only_blend_state)
          missing = "no blend state";
       else if (!copy_vs || !copy_ps)
          missing = "no copy shaders";
@@ -1006,7 +1007,7 @@ class MetalGearSolidV final : public Game
       settings_data.render_height = job.height;
       settings_data.dynamic_resolution = false;
       settings_data.hdr = false;                          // Gamma space LDR (the scene composite tonemaps it)
-      settings_data.inverted_depth = true;                // Reverse Z, infinite far
+      settings_data.inverted_depth = true;                // Reverse Z
       settings_data.mvs_jittered = false;                 // Our motion vectors subtract the jitter
       settings_data.mvs_x_scale = motion_vectors_scale_x; // They're in pixels, current to previous
       settings_data.mvs_y_scale = motion_vectors_scale_y;
@@ -1032,7 +1033,7 @@ class MetalGearSolidV final : public Game
       compute_state.Restore(native_device_context); // Also unbinds SR's output, which SR wrote as a UAV, before it's read
       if (drawn)
       {
-         DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), output_blend_state, nullptr, copy_vs.get(), copy_ps.get(), output_srv.get(), job.target_rtv.get(), job.width, job.height, true, "MGSV SR Output");
+         DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), game_device_data.color_only_blend_state.get(), nullptr, copy_vs.get(), copy_ps.get(), output_srv.get(), job.target_rtv.get(), job.width, job.height, true, "MGSV SR Output");
       }
       graphics_state.Restore(native_device_context);
       if (drawn)
@@ -1055,6 +1056,7 @@ class MetalGearSolidV final : public Game
       {
          ID3D11DeviceContext* const deferred_context = reinterpret_cast<ID3D11DeviceContext*>(secondary_cmd_list->get_native());
          const std::lock_guard lock(g_sr_jobs_mutex);
+         g_sr_jobs_by_command_list.erase(finished_command_list.get()); // A new list can get the address of one the game dropped
          const auto it = g_sr_jobs_by_context.find(deferred_context);
          if (it != g_sr_jobs_by_context.end())
          {
@@ -1220,10 +1222,7 @@ public:
          decode |= g_decode_motion_vectors;
 #endif
          t_bloom_split = BloomSplit::None; // A new frame on this thread
-         if (decode && t_velocity_camera.valid)
-         {
-            t_decoded_motion_vectors = DecodeMotionVectors(native_device, native_device_context, cmd_list_data, device_data);
-         }
+         t_decoded_motion_vectors = decode && t_velocity_camera.valid && DecodeMotionVectors(native_device, native_device_context, cmd_list_data, device_data);
 #endif
       }
 #if DEVELOPMENT || TEST
@@ -1256,10 +1255,18 @@ public:
       {
          game_device_data.sr_type_at_present = device_data.sr_type;
          g_sr_failures_in_a_row = 0;
+         g_sr_pauses_in_a_row = 0;
          g_sr_paused = false;
       }
       const bool sr_drawn = game_device_data.sr_drawn.exchange(false);
       device_data.force_reset_sr = !sr_drawn;
+      if (sr_drawn)
+      {
+         g_sr_pauses_in_a_row = 0;
+         // This frame had both passes. After a slow present they can count for the present before its own, as the game records ahead.
+         g_presents_since_velocity = 0;
+         g_presents_since_sr_point = 0;
+      }
       // A frame shown with FXAA over the jitter shakes (e.g. FXAA's target isn't at the render size)
       if (g_fxaa_over_jitter.exchange(false) && !sr_drawn)
          CountSRResult(false, "SR couldn't replace FXAA");
@@ -1269,7 +1276,7 @@ public:
       {
          paused_presents = 0;
       }
-      else if (++paused_presents >= kPresentsPerSRPause)
+      else if (++paused_presents >= g_sr_pause_presents)
       {
          g_sr_failures_in_a_row = 0;
          g_sr_paused = false;
