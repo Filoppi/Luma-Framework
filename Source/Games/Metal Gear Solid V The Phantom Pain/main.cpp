@@ -1,5 +1,5 @@
-// Metal Gear Solid V: The Phantom Pain — Luma mod (Fox Engine, D3D11): native resolution SR (FSR 3, FSR 4 through DX12 interop, DLSS) in
-// place of the game's FXAA. Each part below falls back to the game's own FXAA when it can't run.
+// Metal Gear Solid V: The Phantom Pain — Luma mod (Fox Engine, D3D11): native resolution SR (FSR 3, FSR 4 through DX12 interop, DLSS, XeSS)
+// in place of the game's FXAA. Each part below falls back to the game's own FXAA when it can't run.
 // - Jitter: the game has no TAA, so the jitter goes into its camera constants as they're uploaded ("OnUnmapSceneCB()").
 // - Motion vectors: a compute pass recorded next to the game's velocity pass rebuilds them in full precision ("DecodeMotionVectors()").
 // - SR's slot: the game records its post processing on deferred contexts, so SR splits that command list right before bloom and runs on
@@ -1370,7 +1370,7 @@ public:
       ImGui::PushTextWrapPos(0.f);
       ImGui::Text(
          "Luma for \"Metal Gear Solid V: The Phantom Pain\" is developed by PetarBadzhakov and is open source and free.\n"
-         "It replaces the game's FXAA with FSR 4, FSR 3 or DLSS at native resolution.\n"
+         "It replaces the game's FXAA with FSR 4, FSR 3, DLSS or XeSS at native resolution.\n"
          "Thanks to the Luma team and contributors.");
       ImGui::PopTextWrapPos();
 
@@ -1401,7 +1401,8 @@ public:
                   "\nImGui"
                   "\nSafetyHook"
                   "\nAMD FidelityFX Super Resolution"
-                  "\nNVIDIA DLSS",
+                  "\nNVIDIA DLSS"
+                  "\nIntel XeSS",
          "");
    }
 };
