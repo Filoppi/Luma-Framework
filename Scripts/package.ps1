@@ -193,9 +193,8 @@ try {
         Copy-Item (Join-Path $xessDir "third-party-programs.txt") -Destination "$tempDir\Licenses\XeSS_third-party-programs.txt" -Force
     }
 
-    # The Luma license covers the shipped Luma shaders
-    New-Item -ItemType Directory -Path "$tempDir\Licenses" -Force | Out-Null
-    Copy-Item (Join-Path $repoRoot "LICENSE.md") -Destination "$tempDir\Licenses\Luma_LICENSE.md" -Force
+    # The Luma license covers the shipped Luma shaders (at the root, so most games don't need a "Licenses" folder)
+    Copy-Item (Join-Path $repoRoot "LICENSE.md") -Destination (Join-Path $tempDir "Luma-License.txt") -Force
 
     # Addon at the zip root, under the canonical Luma-<Project>.addon name
     Copy-Item $addonFile.FullName -Destination (Join-Path $tempDir "Luma-$Project.addon") -Force
