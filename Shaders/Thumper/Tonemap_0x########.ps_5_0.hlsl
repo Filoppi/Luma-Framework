@@ -454,13 +454,13 @@ void main(
   tonemappedColor = pow(abs(tonemappedColor), gBlack_InvRange_InvGamma.z) * sign(tonemappedColor); // Luma: added abs*sign on pow
 #endif // BLACK_GAMMA_Z
 
-#if FADE
-  tonemappedColor = lerp(tonemappedColor, gFadeColor_Fade.xyz, gFadeColor_Fade.w); // Note: if the game used this much, we could blend the fade with oklab or something to avoid raising blacks
-#endif // FADE
-
 #if OUTPUT_RANGE_BLACK
   tonemappedColor = tonemappedColor * gOutputRange_Black.x + gOutputRange_Black.y;
 #endif // OUTPUT_RANGE_BLACK
+
+#if FADE
+  tonemappedColor = lerp(tonemappedColor, gFadeColor_Fade.xyz, gFadeColor_Fade.w); // Note: if the game used this much, we could blend the fade with oklab or something to avoid raising blacks
+#endif // FADE
 
 #if INVERT_FRAC
   tonemappedColor += gInvertFrac.x * (tonemappedColor * -2.0 + 1.0);
