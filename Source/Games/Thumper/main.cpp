@@ -149,12 +149,14 @@ public:
             std::byte{0x98}, std::byte{0xDD}, std::byte{0x93}, std::byte{0x3D},
             std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00}};
          std::vector<std::byte*> matches_bt_601_luminance = System::ScanMemoryForPattern(reinterpret_cast<const std::byte*>(new_code.get()), size, pattern_bt_601_luminance);
+         // Note: there's no need to patch BT.601 luminance coefficients here, only the tonemap permutations use them, and we replace them all
 
          // Allocate new buffer and copy original shader code, then append the new code to fix UNORM to FLOAT texture upgrades
          // This emulates UNORM render target behaviour on FLOAT render targets (from texture upgrades), without limiting the rgb color range.
          // o0.rgb = max(o0.rgb, 0); // max is 0x34
          // o0.w = saturate(o0.w); // mov is 0x36
-         new_code = std::make_unique<std::byte[]>(size + appended_patch.size() * appended_patches_addresses.size());
+         const size_t patches_count = appended_patches_addresses.empty() ? 1 : appended_patches_addresses.size(); // If we found no return, the patch is appended once at the end
+         new_code = std::make_unique<std::byte[]>(size + appended_patch.size() * patches_count);
 
          std::memcpy(new_code.get(), code, size);
 
