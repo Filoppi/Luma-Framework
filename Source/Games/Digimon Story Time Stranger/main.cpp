@@ -5801,6 +5801,7 @@ static LONG StickyTableCommit(LONG frame)
    InterlockedExchange(&g_shit_win_cov, 0);
    InterlockedExchange(&g_shit_win_miss, 0);
    InterlockedExchange(&g_shit_stale, 0);
+   InterlockedExchange(&g_shit_ref_unconfirmed, 0);
    InterlockedExchange(&g_shit_miss_tick, 0);
    for (int i = 0; i < kShitSeenWords; ++i)
    {
@@ -7594,6 +7595,8 @@ static void ProbeSceneCbRef40Window(void* base, uint64_t region_offset, uint64_t
          ++g_p40_vp;
          ++g_p40_slot_vp[slot];
          {
+            while (InterlockedCompareExchange(&g_p40_rt_lock, 1, 0) != 0)
+               YieldProcessor();
             bool known = false;
             for (int r = 0; r < g_p40_hit_rt_n; ++r)
                if (g_p40_hit_rt[r] == bind.rt0)
@@ -7610,6 +7613,8 @@ static void ProbeSceneCbRef40Window(void* base, uint64_t region_offset, uint64_t
                g_p40_hit_rt_dsv[g_p40_hit_rt_n] = bind.has_dsv;
                ++g_p40_hit_rt_n;
             }
+            MemoryBarrier();
+            InterlockedExchange(&g_p40_rt_lock, 0);
          }
       }
    }
@@ -7624,39 +7629,58 @@ static void LogP40Probe(void)
       if (g_p40_slot_binds[s] != 0)
          DiagLogF("MATJIT p40 slot=%d binds=%ld view=%ld vp=%ld", s,
             (long)g_p40_slot_binds[s], (long)g_p40_slot_view[s], (long)g_p40_slot_vp[s]);
-   int best = -1;
-   for (int r = 0; r < g_p40_hit_rt_n; ++r)
+   int loc_n = 0;
+   uint64_t loc_rt[8] = {};
+   LONG loc_cnt[8] = {};
+   uint8_t loc_dsv[8] = {};
+   while (InterlockedCompareExchange(&g_p40_rt_lock, 1, 0) != 0)
+      YieldProcessor();
+   loc_n = g_p40_hit_rt_n;
+   for (int r = 0; r < loc_n; ++r)
    {
-      DiagLogF("MATJIT p40 vp feeds idx=%d rt=%llX n=%ld", r, (unsigned long long)g_p40_hit_rt[r],
-         (long)g_p40_hit_rt_cnt[r]);
-      if (best < 0 || g_p40_hit_rt_cnt[r] > g_p40_hit_rt_cnt[best])
+      loc_rt[r] = g_p40_hit_rt[r];
+      loc_cnt[r] = g_p40_hit_rt_cnt[r];
+      loc_dsv[r] = g_p40_hit_rt_dsv[r];
+   }
+   InterlockedExchange(&g_p40_rt_lock, 0);
+
+   int best = -1;
+   for (int r = 0; r < loc_n; ++r)
+   {
+      DiagLogF("MATJIT p40 vp feeds idx=%d rt=%llX n=%ld", r, (unsigned long long)loc_rt[r],
+         (long)loc_cnt[r]);
+      if (best < 0 || loc_cnt[r] > loc_cnt[best])
          best = r;
    }
    g_p42_sel_n = 0;
-   if (g_p42_want_idx >= 0 && g_p42_want_idx < g_p40_hit_rt_n)
-      g_p42_rt = g_p40_hit_rt[g_p42_want_idx];
+   if (g_p42_want_idx >= 0 && g_p42_want_idx < loc_n)
+      g_p42_rt = loc_rt[g_p42_want_idx];
    else if (best >= 0)
-      g_p42_rt = g_p40_hit_rt[best];
+      g_p42_rt = loc_rt[best];
    if (g_p42_rt != 0)
       g_p42_sel[g_p42_sel_n++] = g_p42_rt;
-   g_p42_big_n = 0;
+   int new_big_n = 0;
    const LONG p42_min = g_p42_all ? 1 : 2000;
-   for (int r = 0; r < g_p40_hit_rt_n && g_p42_big_n < 8; ++r)
-      if (g_p40_hit_rt_cnt[r] >= p42_min)
-         g_p42_big[g_p42_big_n++] = g_p40_hit_rt[r];
-   if (g_p42_big_n > 0)
+   for (int r = 0; r < loc_n && new_big_n < 8; ++r)
+      if (loc_cnt[r] >= p42_min)
+         g_p42_big[new_big_n++] = loc_rt[r];
+   if (new_big_n > 0)
    {
-      for (int r = 0; r < g_p40_hit_rt_n && g_p42_big_n < 8; ++r)
-         if (g_p40_hit_rt_cnt[r] < p42_min && g_p40_hit_rt_dsv[r] != 0)
-            g_p42_big[g_p42_big_n++] = g_p40_hit_rt[r];
+      for (int r = 0; r < loc_n && new_big_n < 8; ++r)
+         if (loc_cnt[r] < p42_min && loc_dsv[r] != 0)
+            g_p42_big[new_big_n++] = loc_rt[r];
    }
+   MemoryBarrier();
+   g_p42_big_n = new_big_n;
    g_p40_binds = 0;
    g_p40_view = 0;
    g_p40_vp = 0;
    // 93: keep accumulating p40 RT hits until g_p42_big is actually promoted so slow/partial
    // frames don't wipe counters right before promotion.
-   if (g_p42_big_n > 0)
+   if (new_big_n > 0)
    {
+      while (InterlockedCompareExchange(&g_p40_rt_lock, 1, 0) != 0)
+         YieldProcessor();
       g_p40_hit_rt_n = 0;
       for (int r = 0; r < 8; ++r)
       {
@@ -7664,6 +7688,8 @@ static void LogP40Probe(void)
          g_p40_hit_rt_dsv[r] = 0;
       }
       g_p40_warm_frames = 0;
+      MemoryBarrier();
+      InterlockedExchange(&g_p40_rt_lock, 0);
    }
    for (int s = 0; s < kSlotProbeMax; ++s)
    {
@@ -9773,6 +9799,73 @@ public:
       return true;
    }
 
+   // Updates the 2x1 RGBA32F display/picture parameter texture for Composite_0xC0858664 and returns its SRV.
+   static ID3D11ShaderResourceView* UpdateAndGetCompositeParamsSRV(
+      ID3D11Device* native_device, ID3D11DeviceContext* native_device_context,
+      DigimonSTTSGameDeviceData::UpscaleState& state, bool input_already_linear)
+   {
+      if (!EnsureCompositeParams(native_device, state))
+         return nullptr;
+      // With noscupgrade.txt the back buffer is the game's own container (8 bit here, 10 bit
+      // if the game ever asks for HDR10), so the paper white scale has no meaning: the
+      // composite has to behave exactly like the engine pass through and write the linear
+      // scene colour, because the game's own RTV carries the encoding.
+      // tDisplay pixel 0 x: 0 = SDR (gamma 2.2 out, G22_NONE_P709), 1 = HDR10 BT.2020 PQ,
+      // 2 = scRGB linear. SDR wins whenever the swapchain was not upgraded, the game/panel
+      // is in SDR or the desktop is not in HDR.
+      float composite_display_mode = 0.0f;
+      if (!g_no_swapchain_upgrade && hdr_enabled_display &&
+          cb_luma_global_settings.DisplayMode != DisplayModeType::SDR)
+      {
+         if (swapchain_upgrade_type == SwapchainUpgradeType::HDR10)
+            composite_display_mode = 1.0f;
+         else if (swapchain_upgrade_type == SwapchainUpgradeType::scRGB)
+            composite_display_mode = 2.0f;
+      }
+      const float display_params[8] = {
+         composite_display_mode,
+         s_hdr_paper_white,
+         s_hdr_peak_white,
+         12345.f,
+         s_hdr_contrast,
+         s_hdr_gamma,
+         (float)s_hdr_tonemap,
+         input_already_linear ? 12346.f : 12345.f };
+      native_device_context->UpdateSubresource(state.composite_params.get(), 0, nullptr, display_params, 0, 0);
+#if DEVELOPMENT
+      static bool params_logged = false;
+      if (!params_logged)
+      {
+         params_logged = true;
+         D3D11_TEXTURE2D_DESC params_desc = {};
+         state.composite_params->GetDesc(&params_desc);
+         DiagLogF("HDRPARAMS: %ux%u mode=%d paper=%.0f peak=%.0f contrast=%.3f gamma=%.3f",
+            params_desc.Width, params_desc.Height, (int)display_params[0], display_params[1],
+            display_params[2], display_params[4], display_params[5]);
+      }
+#endif
+      return state.composite_params_srv.get();
+   }
+
+   // Helper to reset the p42/p40 RT selection state safely so the next frame re-promotes the real scene RT.
+   static void ResetP42Selection()
+   {
+      while (InterlockedCompareExchange(&g_p40_rt_lock, 1, 0) != 0)
+         YieldProcessor();
+      g_p42_big_n = 0;
+      g_p42_sel_n = 0;
+      g_p40_hit_rt_n = 0;
+      for (int r = 0; r < 8; ++r)
+      {
+         g_p40_hit_rt[r] = 0;
+         g_p40_hit_rt_cnt[r] = 0;
+         g_p40_hit_rt_dsv[r] = 0;
+      }
+      g_p40_warm_frames = 0;
+      MemoryBarrier();
+      InterlockedExchange(&g_p40_rt_lock, 0);
+   }
+
    // Runs the engine's TAA pass (our replacement shader writes colour + MVs + depth) and
    // mirrors the two auxiliary targets, because the render target pool reuses them for the
    // ~150 passes that follow.
@@ -10636,56 +10729,20 @@ public:
       // replacement composite shader. Magic value in w of both pixels so the shader can tell our
       // texture from unrelated state. Refresh costs one UpdateSubresource per frame, which is why
       // a slider change is visible immediately.
-      ID3D11ShaderResourceView* params_srv = nullptr;
-      if (EnsureCompositeParams(native_device, state))
+      ID3D11ShaderResourceView* params_srv = UpdateAndGetCompositeParamsSRV(native_device, native_device_context, state, linearized_ok);
+      ID3D11ShaderResourceView* prev_srv1 = nullptr;
+      if (params_srv != nullptr)
       {
-         // With noscupgrade.txt the back buffer is the game's own container (8 bit here, 10 bit
-         // if the game ever asks for HDR10), so the paper white scale has no meaning: the
-         // composite has to behave exactly like the engine pass through and write the linear
-         // scene colour, because the game's own RTV carries the encoding. Measured on
-         // 2026-12-02: encoding sRGB here on top of that RTV was a full encode too bright
-         // (mean 168.5 against the untouched game's 108.8).
-         // tDisplay pixel 0 x: 0 = SDR (gamma 2.2 out, G22_NONE_P709), 1 = HDR10 BT.2020 PQ,
-         // 2 = scRGB linear. SDR wins whenever the swapchain was not upgraded, the game/panel
-         // is in SDR or the desktop is not in HDR.
-         float composite_display_mode = 0.0f;
-         if (!g_no_swapchain_upgrade && hdr_enabled_display &&
-             cb_luma_global_settings.DisplayMode != DisplayModeType::SDR)
-         {
-            if (swapchain_upgrade_type == SwapchainUpgradeType::HDR10)
-               composite_display_mode = 1.0f;
-            else if (swapchain_upgrade_type == SwapchainUpgradeType::scRGB)
-               composite_display_mode = 2.0f;
-         }
-         const float display_params[8] = {
-            composite_display_mode,
-            s_hdr_paper_white,
-            s_hdr_peak_white,
-            12345.f,
-            s_hdr_contrast,
-            s_hdr_gamma,
-            (float)s_hdr_tonemap,
-            linearized_ok ? 12346.f : 12345.f };
-         native_device_context->UpdateSubresource(state.composite_params.get(), 0, nullptr, display_params, 0, 0);
-#if DEVELOPMENT
-         // Once per session: proves the 2x1 texture really carries the picture parameters, so a
-         // slider that appears dead can be told apart from a shader that ignores pixel 1.
-         static bool params_logged = false;
-         if (!params_logged)
-         {
-            params_logged = true;
-            D3D11_TEXTURE2D_DESC params_desc = {};
-            state.composite_params->GetDesc(&params_desc);
-            DiagLogF("HDRPARAMS: %ux%u mode=%d paper=%.0f peak=%.0f contrast=%.3f gamma=%.3f",
-               params_desc.Width, params_desc.Height, (int)display_params[0], display_params[1],
-               display_params[2], display_params[4], display_params[5]);
-         }
-#endif
-         params_srv = state.composite_params_srv.get();
+         native_device_context->PSGetShaderResources(1, 1, &prev_srv1);
          native_device_context->PSSetShaderResources(1, 1, &params_srv);
       }
       (*original_draw_dispatch_func)();
-      native_device_context->PSSetShaderResources(1, 1, &params_srv /* clears t1 */);
+      if (params_srv != nullptr)
+      {
+         native_device_context->PSSetShaderResources(1, 1, &prev_srv1);
+         if (prev_srv1 != nullptr)
+            prev_srv1->Release();
+      }
       ID3D11ShaderResourceView* restore_srv = source_srv.get();
       native_device_context->PSSetShaderResources(0, 1, &restore_srv);
 
@@ -11541,6 +11598,25 @@ public:
       {
          if (RunFinalUpscale(native_device, native_device_context, device_data, game_device_data, original_draw_dispatch_func))
             return DrawOrDispatchOverrideType::Replaced;
+         // When SR is skipped (e.g. EnableSR=0 Native 4K HDR, cooldown, or menu), still bind tDisplay
+         // so Composite_0xC0858664 applies the exact same [Luma HDR] PaperWhite/PeakWhite/Contrast/Gamma/Tonemap.
+         // Input here is the game's gamma 2.2 surface (not linearized by RunFinalUpscale).
+         if (original_draw_dispatch_func != nullptr)
+         {
+            ID3D11ShaderResourceView* params_srv = UpdateAndGetCompositeParamsSRV(
+               native_device, native_device_context, game_device_data.upscale, false);
+            if (params_srv != nullptr)
+            {
+               ID3D11ShaderResourceView* prev_srv1 = nullptr;
+               native_device_context->PSGetShaderResources(1, 1, &prev_srv1);
+               native_device_context->PSSetShaderResources(1, 1, &params_srv);
+               (*original_draw_dispatch_func)();
+               native_device_context->PSSetShaderResources(1, 1, &prev_srv1);
+               if (prev_srv1 != nullptr)
+                  prev_srv1->Release();
+               return DrawOrDispatchOverrideType::Replaced;
+            }
+         }
       }
 
 #if DEVELOPMENT
@@ -12012,6 +12088,7 @@ public:
                      g_p42_big[nb++] = loc_rt[r];
                if (nb > 0)
                {
+                  MemoryBarrier();
                   g_p42_big_n = nb;
                   g_p40_warm_frames = 0;
                   // 98: release the 600-frame identify cooldown right away so the next frame opens
@@ -12406,12 +12483,26 @@ public:
             // false offset-miss rebuild reason=4.
             if (!handle_mode && reason == 0 && cov > 500 && (long long)miss * 100 > (long long)cov * kStickyMissPct)
                reason = 4;
+            const LONG win_refunc = InterlockedExchange(&g_shit_ref_unconfirmed, 0);
+            // If a premature p42 promotion left us stuck on a tiny (<=2 handle) table whose
+            // reference stays unconfirmed across a full 240-frame window, reset p42 and rebuild
+            // only when a rescan can actually start.
+            if (handle_mode && reason == 0 && tp_chk->handle_count <= 2 && win_refunc >= 20 &&
+                g_shit_scanning == 0 && frame >= g_shit_scan_cooldown &&
+                InterlockedCompareExchange(&g_p42_rescan_reset, 0, 0) < 4)
+            {
+               InterlockedIncrement(&g_p42_rescan_reset);
+               StickyLog("[Luma] SR: p42 stale handle table (handles=%ld n=%ld refunc=%ld), resetting p42",
+                  (long)tp_chk->handle_count, (long)tp_chk->n, (long)win_refunc);
+               ResetP42Selection();
+               reason = 5;
+            }
             // 52: one line per window whatever the trigger decides, so the split is on record even
             // while the picture is still bad and the rebuild never fires.
             StickyLog("[Luma] SR: sticky table window cov=%ld miss=%ld(%ld%%) stale=%ld gone=%ld refunc=%ld n=%ld handles=%ld f=%ld",
                (long)cov, (long)miss, (long)((cov > 0) ? (miss * 100 / cov) : 0),
                (long)g_shit_stale, (long)g_shit_handle_gone,
-               (long)InterlockedExchange(&g_shit_ref_unconfirmed, 0),
+               (long)win_refunc,
                (long)tp_chk->n, (long)tp_chk->handle_count, (long)frame);
          }
          if (reason != 0 && g_shit_scanning == 0 && frame >= g_shit_scan_cooldown)
@@ -12552,11 +12643,16 @@ public:
             // the first identification of the session. Only the former is aborted after three
             // failures - the initial one has no table to fall back to and just retries.
             const bool had_live = (g_shit_scanning != 0);
-            const LONG committed = StickyTableCommit(frame);
+            const bool p42_stale_ident =
+               g_ref_only_rt && g_ident_probe_p42drop >= 16 && g_p42_big_n > 0 &&
+               (have == 0 || have_handles <= 2) &&
+               InterlockedCompareExchange(&g_p42_rescan_reset, 0, 0) < 4;
+            const LONG committed = p42_stale_ident ? 0 : StickyTableCommit(frame);
             if (committed > 0)
             {
-               InterlockedExchange(&g_p42_rescan_reset, 0);
                StickyTable* live_commit = StickyTableLive();
+               if (live_commit != nullptr && live_commit->handle_count > 2)
+                  InterlockedExchange(&g_p42_rescan_reset, 0);
                StickyLog("[Luma] SR: sticky table committed n=%ld scan=%ld handles=%ld binds=%ld f=%ld",
                   (long)committed, (long)have, (long)(live_commit ? live_commit->handle_count : 0),
                   (long)g_ident_peak_binds, (long)frame);
@@ -12568,25 +12664,16 @@ public:
             }
             else
             {
-               if (g_ref_only_rt && have == 0 && g_ident_probe_p42drop >= 16 && g_p42_big_n > 0 &&
-                   InterlockedCompareExchange(&g_p42_rescan_reset, 0, 0) < 2)
+               if (p42_stale_ident)
                {
                   InterlockedIncrement(&g_p42_rescan_reset);
-                  StickyLog("[Luma] SR: p42 stale on ident (p42drop=%ld drop_rt=%llX big0=%llX big1=%llX), resetting p42",
+                  StickyLog("[Luma] SR: p42 stale on ident (p42drop=%ld drop_rt=%llX big0=%llX big1=%llX have=%ld h=%ld), resetting p42",
                      (long)g_ident_probe_p42drop,
                      (unsigned long long)g_ident_probe_p42drop_rt,
                      (unsigned long long)g_p42_big[0],
-                     (unsigned long long)((g_p42_big_n > 1) ? g_p42_big[1] : 0ull));
-                  g_p42_big_n = 0;
-                  g_p42_sel_n = 0;
-                  g_p40_hit_rt_n = 0;
-                  for (int r = 0; r < 8; ++r)
-                  {
-                     g_p40_hit_rt[r] = 0;
-                     g_p40_hit_rt_cnt[r] = 0;
-                     g_p40_hit_rt_dsv[r] = 0;
-                  }
-                  g_p40_warm_frames = 0;
+                     (unsigned long long)((g_p42_big_n > 1) ? g_p42_big[1] : 0ull),
+                     (long)have, (long)have_handles);
+                  ResetP42Selection();
                   if (!had_live)
                      InterlockedExchange(&g_sticky_attempt_frame, frame - 600);
                }
@@ -12708,9 +12795,9 @@ public:
       }
       // Frame boundary: the only safe place to tear down and rebuild engine resources.
       ApplyPendingViewScale();
-      // 86: rate 1.0 or no upscaler at all - the shift has no consumer, skip it this frame.
+      // 86: only skip sub-pixel jitter when SR is disabled or unavailable; 1.0x DLAA still needs jitter.
       InterlockedExchange(&g_sr_bypass,
-         (s_view_scale >= 0.999f || device_data.sr_type == SR::Type::None) ? 1 : 0);
+         (!g_enable_sr || device_data.sr_type == SR::Type::None) ? 1 : 0);
 #if DEVELOPMENT
       MaybeAutoApplyFromFile();
       LogPostReplay();
