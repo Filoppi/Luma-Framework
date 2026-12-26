@@ -9177,6 +9177,31 @@ struct DigimonSTTSGameDeviceData final : public GameDeviceData
       ID3D11Texture2D* linear_in_uav_owner = nullptr;
       com_ptr<ID3D11ComputeShader> linearize_cs;
       bool linearize_cs_failed = false;
+
+      // Fallback depth + camera capture for maps/cutscenes that skip TAA (0xC80536B1).
+      // Captures full-res linear depth and camera cb0 from 0xA7BA72E0 (plus near/far from
+      // 0x60F2C502) and synthesizes camera-only MVs + normalized inverted depth via CS.
+      com_ptr<ID3D11Texture2D> fallback_depth_raw;
+      com_ptr<ID3D11ShaderResourceView> fallback_depth_srv;
+      ID3D11Texture2D* fallback_depth_srv_owner = nullptr;
+      com_ptr<ID3D11Buffer> fallback_cam_curr;
+      com_ptr<ID3D11ShaderResourceView> fallback_cam_curr_srv;
+      com_ptr<ID3D11Buffer> fallback_cam_prev;
+      com_ptr<ID3D11ShaderResourceView> fallback_cam_prev_srv;
+      com_ptr<ID3D11Buffer> fallback_cb;
+      com_ptr<ID3D11ComputeShader> fallback_mv_cs;
+      bool fallback_mv_cs_failed = false;
+      com_ptr<ID3D11UnorderedAccessView> mv_copy_uav;
+      ID3D11Texture2D* mv_copy_uav_owner = nullptr;
+      com_ptr<ID3D11UnorderedAccessView> depth_copy_uav;
+      ID3D11Texture2D* depth_copy_uav_owner = nullptr;
+      UINT fallback_w = 0;
+      UINT fallback_h = 0;
+      bool fallback_depth_ready = false;
+      bool fallback_cam_prev_ready = false;
+      LONG last_taa_frame = -1000;
+      float fallback_near = 0.2f;
+      float fallback_far = 100000.0f;
    };
    UpscaleState upscale;
 
@@ -9892,8 +9917,8 @@ public:
       if (mv_desc.Width < 32 || mv_desc.Height < 32)
          return false;
 
-      if (!EnsureTexture(native_device, state.mv_copy, DXGI_FORMAT_R16G16B16A16_FLOAT, mv_desc.Width, mv_desc.Height, D3D11_BIND_SHADER_RESOURCE) ||
-          !EnsureTexture(native_device, state.depth_copy, DXGI_FORMAT_R32_FLOAT, depth_desc.Width, depth_desc.Height, D3D11_BIND_SHADER_RESOURCE))
+      if (!EnsureTexture(native_device, state.mv_copy, DXGI_FORMAT_R16G16B16A16_FLOAT, mv_desc.Width, mv_desc.Height, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS) ||
+          !EnsureTexture(native_device, state.depth_copy, DXGI_FORMAT_R32_FLOAT, depth_desc.Width, depth_desc.Height, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS))
          return false;
 
       native_device_context->CopyResource(state.mv_copy.get(), mv_resource.get());
@@ -9901,6 +9926,352 @@ public:
 
       state.scene_w = mv_desc.Width;
       state.scene_h = mv_desc.Height;
+      state.captured = true;
+      state.last_taa_frame = InterlockedCompareExchange(&g_pass_frame_id, 0, 0);
+      state.fallback_cam_prev_ready = false;
+      return true;
+   }
+
+   static bool SynthesizeViewProjFromCamera(const float cam[16], float near_z, float far_z, float out_vp[16])
+   {
+      const float tan_x = cam[7];
+      const float tan_y = cam[11];
+      if (!std::isfinite(tan_x) || !std::isfinite(tan_y) ||
+          fabsf(tan_x) <= 1e-4f || fabsf(tan_y) <= 1e-4f ||
+          near_z <= 1e-4f || far_z <= near_z + 1.0f)
+         return false;
+
+      const float px = cam[0], py = cam[1], pz = cam[2];
+      const float rx = cam[4] / tan_x, ry = cam[5] / tan_x, rz = cam[6] / tan_x;
+      const float ux = cam[8] / tan_y, uy = cam[9] / tan_y, uz = cam[10] / tan_y;
+      const float fx = cam[12], fy = cam[13], fz = cam[14];
+
+      const float a = far_z / (far_z - near_z);
+      const float b = -(near_z * far_z) / (far_z - near_z);
+      const float afx = a * fx, afy = a * fy, afz = a * fz;
+
+      // Canonical row-major (v * M) layout matching MATJIT p42 can:
+      out_vp[0] = rx;  out_vp[1] = ux;  out_vp[2] = afx;  out_vp[3] = fx;
+      out_vp[4] = ry;  out_vp[5] = uy;  out_vp[6] = afy;  out_vp[7] = fy;
+      out_vp[8] = rz;  out_vp[9] = uz;  out_vp[10] = afz; out_vp[11] = fz;
+      out_vp[12] = -(px * rx + py * ry + pz * rz);
+      out_vp[13] = -(px * ux + py * uy + pz * uz);
+      out_vp[14] = -(px * afx + py * afy + pz * afz) + b;
+      out_vp[15] = -(px * fx + py * fy + pz * fz);
+      return true;
+   }
+
+   static bool EnsureFallbackCamBuffer(ID3D11Device* device, com_ptr<ID3D11Buffer>& buf, com_ptr<ID3D11ShaderResourceView>& srv)
+   {
+      if (buf.get() != nullptr && srv.get() != nullptr)
+         return true;
+      buf.reset();
+      srv.reset();
+      D3D11_BUFFER_DESC bd = {};
+      bd.ByteWidth = 80; // 5 x float4: pos, right+tanX, up+tanY, front, jitter
+      bd.Usage = D3D11_USAGE_DEFAULT;
+      bd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+      if (FAILED(device->CreateBuffer(&bd, nullptr, &buf)))
+         return false;
+      D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+      sd.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+      sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+      sd.Buffer.FirstElement = 0;
+      sd.Buffer.NumElements = 5;
+      if (FAILED(device->CreateShaderResourceView(buf.get(), &sd, &srv)))
+      {
+         buf.reset();
+         return false;
+      }
+      return true;
+   }
+
+   static void CaptureFallbackDepthAndCamera(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context,
+                                             DigimonSTTSGameDeviceData& game_device_data, bool want_cam_ref)
+   {
+      auto& state = game_device_data.upscale;
+      ID3D11ShaderResourceView* raw_srv = nullptr;
+      native_device_context->PSGetShaderResources(0, 1, &raw_srv);
+      com_ptr<ID3D11ShaderResourceView> depth_srv_in = AdoptComPtr(raw_srv);
+      if (depth_srv_in.get() == nullptr)
+         return;
+
+      com_ptr<ID3D11Resource> depth_res;
+      depth_srv_in->GetResource(&depth_res);
+      com_ptr<ID3D11Texture2D> depth_tex;
+      if (depth_res.get() == nullptr || FAILED(depth_res->QueryInterface(&depth_tex)) || depth_tex.get() == nullptr)
+         return;
+
+      D3D11_TEXTURE2D_DESC td = {};
+      depth_tex->GetDesc(&td);
+      if (td.SampleDesc.Count != 1 || td.MipLevels != 1 || td.ArraySize != 1 || td.Width < 32 || td.Height < 32)
+         return;
+      if (g_graph_width > 0 && g_graph_height > 0 &&
+          (td.Width != (UINT)g_graph_width || td.Height != (UINT)g_graph_height))
+         return;
+
+      if (!EnsureTexture(native_device, state.fallback_depth_raw, td.Format, td.Width, td.Height, D3D11_BIND_SHADER_RESOURCE))
+         return;
+      if (state.fallback_depth_srv.get() == nullptr || state.fallback_depth_srv_owner != state.fallback_depth_raw.get())
+      {
+         state.fallback_depth_srv.reset();
+         D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+         sd.Format = (td.Format == DXGI_FORMAT_R32_TYPELESS) ? DXGI_FORMAT_R32_FLOAT : td.Format;
+         sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+         sd.Texture2D.MipLevels = 1;
+         if (FAILED(native_device->CreateShaderResourceView(state.fallback_depth_raw.get(), &sd, &state.fallback_depth_srv)))
+            return;
+         state.fallback_depth_srv_owner = state.fallback_depth_raw.get();
+      }
+      native_device_context->CopyResource(state.fallback_depth_raw.get(), depth_tex.get());
+
+      if (!EnsureFallbackCamBuffer(native_device, state.fallback_cam_curr, state.fallback_cam_curr_srv) ||
+          !EnsureFallbackCamBuffer(native_device, state.fallback_cam_prev, state.fallback_cam_prev_srv))
+         return;
+
+      // Copy first 80 bytes of PS cb0 (wCameraPosition/Right/Up/Front/ProjJitter) on GPU.
+      com_ptr<ID3D11Buffer> cam_cb;
+      UINT first = 0, num = 0;
+      com_ptr<ID3D11DeviceContext1> ctx1;
+      native_device_context->QueryInterface(&ctx1);
+      if (ctx1.get() != nullptr)
+         ctx1->PSGetConstantBuffers1(0, 1, &cam_cb, &first, &num);
+      else
+         native_device_context->PSGetConstantBuffers(0, 1, &cam_cb);
+      if (cam_cb.get() == nullptr)
+         return;
+      D3D11_BUFFER_DESC cbd = {};
+      cam_cb->GetDesc(&cbd);
+      const UINT src_off = (num == 0 || num == 0xFFFFFFFFu) ? 0u : (first * 16u);
+      if (src_off + 80u > cbd.ByteWidth)
+         return;
+      D3D11_BOX box = { src_off, 0, 0, src_off + 80u, 1, 1 };
+      native_device_context->CopySubresourceRegion(state.fallback_cam_curr.get(), 0, 0, 0, 0, cam_cb.get(), 0, &box);
+
+      state.fallback_w = td.Width;
+      state.fallback_h = td.Height;
+      state.fallback_depth_ready = true;
+
+      if (want_cam_ref)
+      {
+         std::vector<float> cam_data;
+         UINT cb_first = 0, cb_num = 0;
+         if (DiagReadPSConstantBuffer(native_device_context, cam_data, cb_first, cb_num) && cam_data.size() >= 16)
+         {
+            memcpy(game_device_data.cam_current.pos, &cam_data[0], sizeof(float) * 4);
+            memcpy(game_device_data.cam_current.right, &cam_data[4], sizeof(float) * 4);
+            memcpy(game_device_data.cam_current.up, &cam_data[8], sizeof(float) * 4);
+            memcpy(game_device_data.cam_current.front, &cam_data[12], sizeof(float) * 4);
+            game_device_data.cam_current.valid = true;
+            memcpy(g_taa_cam, &cam_data[0], sizeof(float) * 16);
+            InterlockedExchange(&g_taa_cam_valid, 1);
+
+            float pub[16];
+            if (SynthesizeViewProjFromCamera(cam_data.data(), state.fallback_near, state.fallback_far, pub) &&
+                IsValidViewProj(pub))
+            {
+               UnjitterViewProj(pub);
+               memcpy(g_taa_cb + kRefWindow, pub, sizeof(pub));
+               RecordJitHist(pub);
+               PublishJitRef(pub);
+               InterlockedExchange(&g_taa_cb_len, kRefWindow + 16);
+            }
+         }
+      }
+   }
+
+   static bool SynthesizeFallbackUpscaleInputs(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context,
+                                               DigimonSTTSGameDeviceData& game_device_data)
+   {
+      auto& state = game_device_data.upscale;
+      if (!state.fallback_depth_ready || state.fallback_w < 32 || state.fallback_h < 32 ||
+          state.fallback_depth_srv.get() == nullptr ||
+          state.fallback_cam_curr_srv.get() == nullptr ||
+          state.fallback_cam_prev_srv.get() == nullptr)
+         return false;
+
+      if (state.fallback_mv_cs.get() == nullptr && !state.fallback_mv_cs_failed)
+      {
+         static const char* const kFallbackMvCsSource =
+            "cbuffer FallbackParams : register(b0) {\n"
+            "    float2 JitterPx;\n"
+            "    float  HasPrev;\n"
+            "    float  Pad0;\n"
+            "};\n"
+            "Texture2D<float>    tDepth   : register(t0);\n"
+            "Buffer<float4>      tCurrCam : register(t1);\n"
+            "Buffer<float4>      tPrevCam : register(t2);\n"
+            "RWTexture2D<float4> uMv      : register(u0);\n"
+            "RWTexture2D<float>  uDepth   : register(u1);\n"
+            "static const float DEPTH_NEAR = 0.5;\n"
+            "float2 ProjectToUv(float3 world, float4 cr, float4 cu, float4 cf, float4 cp) {\n"
+            "    float3 v = world - cp.xyz;\n"
+            "    float z = dot(v, cf.xyz);\n"
+            "    if (z <= 1e-4) return float2(-1.0, -1.0);\n"
+            "    float x = dot(v, cr.xyz);\n"
+            "    float y = dot(v, cu.xyz);\n"
+            "    float2 ndc = float2(x / (z * cr.w), y / (z * cu.w));\n"
+            "    return ndc * float2(0.5, -0.5) + 0.5;\n"
+            "}\n"
+            "[numthreads(8,8,1)]\n"
+            "void main(uint3 id : SV_DispatchThreadID) {\n"
+            "    uint w, h; uDepth.GetDimensions(w, h);\n"
+            "    if (id.x >= w || id.y >= h) return;\n"
+            "    float linear_z = tDepth.Load(int3(id.xy, 0));\n"
+            "    uDepth[id.xy] = saturate(DEPTH_NEAR / max(linear_z, 1e-4));\n"
+            "    float2 mv_pixels = float2(0.0, 0.0);\n"
+            "    if (HasPrev > 0.5) {\n"
+            "        float2 uv = (float2(id.xy) + 0.5) / float2(w, h);\n"
+            "        float2 ray = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);\n"
+            "        float4 cp = tCurrCam[0];\n"
+            "        float4 cr = tCurrCam[1];\n"
+            "        float4 cu = tCurrCam[2];\n"
+            "        float4 cf = tCurrCam[3];\n"
+            "        float4 pp = tPrevCam[0];\n"
+            "        float4 pr = tPrevCam[1];\n"
+            "        float4 pu = tPrevCam[2];\n"
+            "        float4 pf = tPrevCam[3];\n"
+            "        float2 p = ray * float2(cr.w, cu.w);\n"
+            "        float3 dir = cf.xyz + p.x * cr.xyz + p.y * cu.xyz;\n"
+            "        float3 world = cp.xyz + dir * linear_z;\n"
+            "        float2 uv_prev = ProjectToUv(world, pr, pu, pf, pp);\n"
+            "        if (uv_prev.x >= 0.0 || uv_prev.y >= 0.0) {\n"
+            "            mv_pixels = (uv_prev - uv) * float2(w, h) - JitterPx;\n"
+            "        }\n"
+            "    }\n"
+            "    uMv[id.xy] = float4(mv_pixels, 0.0, 1.0);\n"
+            "}\n";
+         HMODULE compiler = LoadLibraryA("d3dcompiler_47.dll");
+         if (compiler != nullptr)
+         {
+            typedef HRESULT (WINAPI *D3DCompileFn)(LPCVOID, SIZE_T, LPCSTR,
+               const D3D_SHADER_MACRO*, ID3DInclude*, LPCSTR, LPCSTR, UINT, UINT,
+               ID3DBlob**, ID3DBlob**);
+            D3DCompileFn compile_fn = (D3DCompileFn)(void*)GetProcAddress(compiler, "D3DCompile");
+            ID3DBlob* blob = nullptr;
+            ID3DBlob* errs = nullptr;
+            if (compile_fn != nullptr &&
+                SUCCEEDED(compile_fn(kFallbackMvCsSource, strlen(kFallbackMvCsSource), "fallback_mv.cs",
+                   nullptr, nullptr, "main", "cs_5_0", 0, 0, &blob, &errs)) &&
+                blob != nullptr)
+            {
+               com_ptr<ID3DBlob> holder = AdoptComPtr(blob);
+               if (FAILED(native_device->CreateComputeShader(blob->GetBufferPointer(),
+                  blob->GetBufferSize(), nullptr, &state.fallback_mv_cs)))
+                  state.fallback_mv_cs.reset();
+            }
+            if (errs != nullptr)
+               errs->Release();
+            if (state.fallback_mv_cs.get() == nullptr)
+               state.fallback_mv_cs_failed = true;
+         }
+         else
+         {
+            state.fallback_mv_cs_failed = true;
+         }
+      }
+      if (state.fallback_mv_cs.get() == nullptr)
+         return false;
+
+      if (!EnsureTexture(native_device, state.mv_copy, DXGI_FORMAT_R16G16B16A16_FLOAT, state.fallback_w, state.fallback_h,
+             D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS) ||
+          !EnsureTexture(native_device, state.depth_copy, DXGI_FORMAT_R32_FLOAT, state.fallback_w, state.fallback_h,
+             D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS))
+         return false;
+
+      if (state.mv_copy_uav.get() == nullptr || state.mv_copy_uav_owner != state.mv_copy.get())
+      {
+         state.mv_copy_uav.reset();
+         D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+         ud.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+         ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+         if (FAILED(native_device->CreateUnorderedAccessView(state.mv_copy.get(), &ud, &state.mv_copy_uav)))
+            return false;
+         state.mv_copy_uav_owner = state.mv_copy.get();
+      }
+      if (state.depth_copy_uav.get() == nullptr || state.depth_copy_uav_owner != state.depth_copy.get())
+      {
+         state.depth_copy_uav.reset();
+         D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+         ud.Format = DXGI_FORMAT_R32_FLOAT;
+         ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+         if (FAILED(native_device->CreateUnorderedAccessView(state.depth_copy.get(), &ud, &state.depth_copy_uav)))
+            return false;
+         state.depth_copy_uav_owner = state.depth_copy.get();
+      }
+      if (state.fallback_cb.get() == nullptr)
+      {
+         D3D11_BUFFER_DESC cbd = {};
+         cbd.ByteWidth = 16;
+         cbd.Usage = D3D11_USAGE_DEFAULT;
+         cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+         if (FAILED(native_device->CreateBuffer(&cbd, nullptr, &state.fallback_cb)))
+            return false;
+      }
+
+      const LONG cur_frame = InterlockedCompareExchange(&g_pass_frame_id, 0, 0);
+      float jx_mv = 0.0f, jy_mv = 0.0f;
+      if (!JitterForcedOff() &&
+          (!g_jitter_via_matrix || InterlockedCompareExchange(&g_frame_geom_jit_writes[(uint32_t)cur_frame & 15u], 0, 0) != 0))
+      {
+         float jx = game_device_data.jitter_px[0];
+         float jy = game_device_data.jitter_px[1];
+         float fjx = 0.0f, fjy = 0.0f;
+         if (GetFrameJitterPx((uint32_t)cur_frame, fjx, fjy))
+         {
+            jx = fjx;
+            jy = fjy;
+         }
+         jx_mv = jx * g_mv_jitter_factor;
+         jy_mv = jy * g_mv_jitter_factor;
+      }
+      const float params[4] = { jx_mv, jy_mv, state.fallback_cam_prev_ready ? 1.0f : 0.0f, 0.0f };
+      native_device_context->UpdateSubresource(state.fallback_cb.get(), 0, nullptr, params, 0, 0);
+
+      ID3D11ComputeShader* saved_cs = nullptr;
+      ID3D11Buffer* saved_cb = nullptr;
+      ID3D11ShaderResourceView* saved_srvs[3] = {};
+      ID3D11UnorderedAccessView* saved_uavs[2] = {};
+      native_device_context->CSGetShader(&saved_cs, nullptr, nullptr);
+      native_device_context->CSGetConstantBuffers(0, 1, &saved_cb);
+      native_device_context->CSGetShaderResources(0, 3, saved_srvs);
+      native_device_context->CSGetUnorderedAccessViews(0, 2, saved_uavs);
+
+      ID3D11Buffer* cb_bind = state.fallback_cb.get();
+      ID3D11ShaderResourceView* srv_binds[3] = {
+         state.fallback_depth_srv.get(),
+         state.fallback_cam_curr_srv.get(),
+         state.fallback_cam_prev_srv.get()
+      };
+      ID3D11UnorderedAccessView* uav_binds[2] = {
+         state.mv_copy_uav.get(),
+         state.depth_copy_uav.get()
+      };
+      ID3D11ShaderResourceView* null_srvs[3] = {};
+      ID3D11UnorderedAccessView* null_uavs[2] = {};
+
+      native_device_context->CSSetShader(state.fallback_mv_cs.get(), nullptr, 0);
+      native_device_context->CSSetConstantBuffers(0, 1, &cb_bind);
+      native_device_context->CSSetShaderResources(0, 3, srv_binds);
+      native_device_context->CSSetUnorderedAccessViews(0, 2, uav_binds, nullptr);
+      native_device_context->Dispatch((state.fallback_w + 7) / 8, (state.fallback_h + 7) / 8, 1);
+
+      // Unbind UAVs/SRVs before DLSS/FSR3 reads them as SRVs.
+      native_device_context->CSSetUnorderedAccessViews(0, 2, null_uavs, nullptr);
+      native_device_context->CSSetShaderResources(0, 3, null_srvs);
+      native_device_context->CSSetShader(saved_cs, nullptr, 0);
+      native_device_context->CSSetConstantBuffers(0, 1, &saved_cb);
+      native_device_context->CSSetShaderResources(0, 3, saved_srvs);
+      native_device_context->CSSetUnorderedAccessViews(0, 2, saved_uavs, nullptr);
+      if (saved_cs != nullptr) saved_cs->Release();
+      if (saved_cb != nullptr) saved_cb->Release();
+      for (int i = 0; i < 3; ++i) if (saved_srvs[i] != nullptr) saved_srvs[i]->Release();
+      for (int i = 0; i < 2; ++i) if (saved_uavs[i] != nullptr) saved_uavs[i]->Release();
+
+      native_device_context->CopyResource(state.fallback_cam_prev.get(), state.fallback_cam_curr.get());
+      state.fallback_cam_prev_ready = true;
+      state.scene_w = state.fallback_w;
+      state.scene_h = state.fallback_h;
       state.captured = true;
       return true;
    }
@@ -9920,6 +10291,17 @@ public:
       state.scene_h = 0;
       state.mv_copy.reset();
       state.depth_copy.reset();
+      state.mv_copy_uav.reset();
+      state.mv_copy_uav_owner = nullptr;
+      state.depth_copy_uav.reset();
+      state.depth_copy_uav_owner = nullptr;
+      state.fallback_depth_raw.reset();
+      state.fallback_depth_srv.reset();
+      state.fallback_depth_srv_owner = nullptr;
+      state.fallback_w = 0;
+      state.fallback_h = 0;
+      state.fallback_depth_ready = false;
+      state.fallback_cam_prev_ready = false;
       state.upscale_out.reset();
       state.upscale_srv.reset();
       state.upscale_srv_owner = nullptr;
@@ -9962,6 +10344,8 @@ public:
       InterlockedIncrement(&g_up_calls);
       if (!g_enable_sr || device_data.sr_type == SR::Type::None || original_draw_dispatch_func == nullptr)
          return false;
+      if (!state.captured && state.fallback_depth_ready && s_sr_cooldown_frames <= 0)
+         SynthesizeFallbackUpscaleInputs(native_device, native_device_context, game_device_data);
       if (!state.captured)
       {
          InterlockedIncrement(&g_up_no_capture);
@@ -10306,6 +10690,7 @@ public:
       native_device_context->PSSetShaderResources(0, 1, &restore_srv);
 
       state.captured = false;
+      state.fallback_depth_ready = false;
       InterlockedIncrement(&g_up_drawn);
 
       char sr_buffer[256];
@@ -11079,11 +11464,43 @@ public:
             return DrawOrDispatchOverrideType::Replaced;
       }
 
+      // Stage 2b: fallback depth + camera capture for maps/cutscenes that skip 0xC80536B1.
+      static const uint32_t fallback_linear_depth_ps_hash = 0x60F2C502u;
+      static const uint32_t fallback_depth_cam_ps_hash = 0xA7BA72E0u;
+      if (g_enable_sr && device_data.sr_type != SR::Type::None && cmd_list_data.is_primary && diag_has_ps)
+      {
+         const LONG cur_f_fb = InterlockedCompareExchange(&g_pass_frame_id, 0, 0);
+         const bool taa_recent = (cur_f_fb - game_device_data.upscale.last_taa_frame) <= 2;
+         if (!taa_recent)
+         {
+            const bool want_fb_ref = !ref_latched_this_frame &&
+               (g_cam_readback || g_cam_readback_forced != 0 ||
+                ((g_jitter_via_matrix && g_inject_jitter) && !sticky_supplies_ref));
+            if (want_fb_ref && original_shader_hashes.Contains(fallback_linear_depth_ps_hash, reshade::api::shader_stage::pixel))
+            {
+               std::vector<float> ld_data;
+               UINT ld_first = 0, ld_num = 0;
+               if (DiagReadPSConstantBuffer(native_device_context, ld_data, ld_first, ld_num) && ld_data.size() >= 2 &&
+                   ld_data[0] > 1e-3f && ld_data[1] > ld_data[0] + 1.0f && ld_data[1] < 1e7f)
+               {
+                  game_device_data.upscale.fallback_near = ld_data[0];
+                  game_device_data.upscale.fallback_far = ld_data[1];
+               }
+            }
+            if (original_shader_hashes.Contains(fallback_depth_cam_ps_hash, reshade::api::shader_stage::pixel))
+            {
+               CaptureFallbackDepthAndCamera(native_device, native_device_context, game_device_data, want_fb_ref);
+            }
+         }
+      }
+
       // Skip the 0x7E26891A hard-threshold 4-neighbour filter while SR is active and the scene
       // is captured: copies s0 onto rt0 when the two textures match in size and format,
       // otherwise the original draw runs untouched.
       static const uint32_t post_taa_firefly_ps_hash = 0x7E26891Au;
-      if (g_enable_sr && device_data.sr_type != SR::Type::None && game_device_data.upscale.captured &&
+      if (g_enable_sr && device_data.sr_type != SR::Type::None &&
+          (game_device_data.upscale.captured ||
+           (game_device_data.upscale.fallback_depth_ready && s_sr_cooldown_frames <= 0 && !game_device_data.upscale.fallback_mv_cs_failed)) &&
           diag_has_ps && original_shader_hashes.Contains(post_taa_firefly_ps_hash, reshade::api::shader_stage::pixel))
       {
          ID3D11ShaderResourceView* raw_post_taa_src = nullptr;
@@ -12396,6 +12813,17 @@ public:
                st.scene_h = 0;
                st.mv_copy.reset();
                st.depth_copy.reset();
+               st.mv_copy_uav.reset();
+               st.mv_copy_uav_owner = nullptr;
+               st.depth_copy_uav.reset();
+               st.depth_copy_uav_owner = nullptr;
+               st.fallback_depth_raw.reset();
+               st.fallback_depth_srv.reset();
+               st.fallback_depth_srv_owner = nullptr;
+               st.fallback_w = 0;
+               st.fallback_h = 0;
+               st.fallback_depth_ready = false;
+               st.fallback_cam_prev_ready = false;
                st.upscale_out.reset();
                st.upscale_srv.reset();
                st.upscale_srv_owner = nullptr;
@@ -12542,6 +12970,8 @@ public:
       // uses are read here so a released build can be A/B tested without a rebuild.
       g_patch_draw_index = 0;
 #endif
+      game_device_data.upscale.captured = false;
+      game_device_data.upscale.fallback_depth_ready = false;
       // 94: Compute and atomically publish next_frame's Halton jitter into g_frame_jitter[next_frame & 15],
       // game_device_data.jitter_px, and g_matjit_px BEFORE incrementing g_pass_frame_id and BEFORE
       // running StickyTick() (which performs slow ReShade.log I/O). Worker threads that start
