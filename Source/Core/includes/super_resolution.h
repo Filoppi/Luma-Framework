@@ -130,6 +130,7 @@ namespace SR
 		bool auto_exposure = false;
 		// Render preset hint if supported.
 		unsigned int render_preset = 0;
+		bool use_firefly_swatter = false;
 
 		bool operator==(const SettingsData& other) const {
 			return 
@@ -144,7 +145,8 @@ namespace SR
 				(fabs(mvs_x_scale - other.mvs_x_scale) < FLT_EPSILON) &&
 				(fabs(mvs_y_scale - other.mvs_y_scale) < FLT_EPSILON) &&
 				(auto_exposure == other.auto_exposure) &&
-				(render_preset == other.render_preset);
+				(render_preset == other.render_preset) &&
+				(use_firefly_swatter == other.use_firefly_swatter);
     	}
 	};
 

@@ -115,8 +115,11 @@ namespace NGX
 			NVSDK_NGX_Parameter_SetUI(runtime_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance, render_preset);
 			NVSDK_NGX_Parameter_SetUI(runtime_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance, render_preset);
 
-#if GAME_FF7_REMAKE // TODO: pass in as param
+#if GAME_FF7_REMAKE
 			NVSDK_NGX_Parameter_SetUI(runtime_params, NVSDK_NGX_EParameter_Hint_UseFireflySwatter, 1);
+#else
+			if (settings_data.use_firefly_swatter)
+				NVSDK_NGX_Parameter_SetUI(runtime_params, NVSDK_NGX_EParameter_Hint_UseFireflySwatter, 1);
 #endif
 
 			NVSDK_NGX_DLSS_Create_Params create_params;
