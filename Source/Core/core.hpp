@@ -262,6 +262,10 @@ namespace
    // The pointer to the current game implementation (data and code), it can be replaced
    Game* game = &default_game;
 
+   // Main ReShade effect runtime, captured from ReShade callbacks so addon code can sync the
+   // swapchain presentation color space override (effect_runtime::set_color_space).
+   reshade::api::effect_runtime* g_main_effect_runtime = nullptr;
+
    // Mutexes:
    // For "pipeline_cache_by_pipeline_handle", "pipeline_cache_by_pipeline_clone_handle", "pipeline_caches_by_shader_hash" and "cloned_pipeline_count"
    recursive_shared_mutex s_mutex_generic;
@@ -478,6 +482,7 @@ namespace
       int samplers_upgrade_mode = 4;
       bool upgrade_comparison_samplers = true; // Disable when automatic mip bias should affect material textures but not shadow/depth comparison sampling.
       bool force_upgrade_linear_samplers = false; // Best avoided given that it might break things that weren't meant to have AF, unless you selectively turn "ignore_upgraded_samplers" on and off // TODO: delete? dev only?
+      bool force_upgrade_world_linear_samplers = false; // Upgrade 3D world MIN_MAG_MIP_LINEAR samplers (WRAP/MIRROR UV or native MipLODBias < -0.5) to 16x AF while skipping UI/post/shadow CLAMP samplers
 #if DEVELOPMENT
       int samplers_upgrade_mode_2 = 0;
 #endif
@@ -3169,8 +3174,15 @@ namespace
 #if !GAME_FF7_REMAKE
             if (swapchain_upgrade_type == SwapchainUpgradeType::scRGB)
                color_space = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
-            else         
-               color_space = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+            else
+            {
+               // HDR10 (R10G10B10A2_UNORM): only use PQ/BT.2020 when the display is actually in HDR.
+               // With an SDR desktop emitting PQ would double-encode and look washed out.
+               if (hdr_enabled_display)
+                  color_space = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+               else
+                  color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+            }
 #else // FF7 Remake 
             if (swapchain_upgrade_type == SwapchainUpgradeType::scRGB)
             {
@@ -3216,6 +3228,15 @@ namespace
                // SpecialK and ReShade use this private data GUID to track the current swap chain color space, so just do the same
                constexpr GUID SKID_SwapChainColorSpace = {0x18b57e4, 0x1493, 0x4953, {0xad, 0xf2, 0xde, 0x6d, 0x99, 0xcc, 0x5, 0xe5}}; // {018B57E4-1493-4953-ADF2-DE6D99CC05E5}
                native_swapchain3->SetPrivateData(SKID_SwapChainColorSpace, sizeof(color_space), &color_space);
+               // Keep ReShade's presentation color space in sync with the DXGI one we just set.
+               if (g_main_effect_runtime != nullptr)
+               {
+                  const reshade::api::color_space rs_color_space =
+                     color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ? reshade::api::color_space::hdr10_st2084 :
+                     (color_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 ? reshade::api::color_space::extended_srgb_linear :
+                      reshade::api::color_space::srgb_nonlinear);
+                  g_main_effect_runtime->set_color_space(rs_color_space);
+               }
             }
          }
 #endif
@@ -3300,7 +3321,18 @@ namespace
          }
       }
 
+      if (g_main_effect_runtime != nullptr &&
+          g_main_effect_runtime->get_back_buffer_count() > 0 && swapchain->get_back_buffer_count() > 0 &&
+          g_main_effect_runtime->get_back_buffer(0).handle == swapchain->get_back_buffer(0).handle)
+         g_main_effect_runtime = nullptr;
+
       swapchain->destroy_private_data<SwapchainData>();
+   }
+
+   void OnDestroyEffectRuntime(reshade::api::effect_runtime* runtime)
+   {
+      if (g_main_effect_runtime == runtime)
+         g_main_effect_runtime = nullptr;
    }
 
    void CenterWindowAndRemoveBorders()
@@ -7197,7 +7229,14 @@ namespace
    {
       D3D11_SAMPLER_DESC desc = original_desc;
 #if !DEVELOPMENT
-      if (desc.Filter == D3D11_FILTER_ANISOTROPIC || (upgrade_comparison_samplers && desc.Filter == D3D11_FILTER_COMPARISON_ANISOTROPIC) || (force_upgrade_linear_samplers && desc.Filter == D3D11_FILTER_MIN_MAG_MIP_LINEAR))
+      const bool wrap_or_mirror_uv =
+         (desc.AddressU == D3D11_TEXTURE_ADDRESS_WRAP || desc.AddressU == D3D11_TEXTURE_ADDRESS_MIRROR) &&
+         (desc.AddressV == D3D11_TEXTURE_ADDRESS_WRAP || desc.AddressV == D3D11_TEXTURE_ADDRESS_MIRROR);
+      const bool upgrade_world_linear =
+         force_upgrade_world_linear_samplers &&
+         desc.Filter == D3D11_FILTER_MIN_MAG_MIP_LINEAR &&
+         (wrap_or_mirror_uv || desc.MipLODBias < -0.5f);
+      if (desc.Filter == D3D11_FILTER_ANISOTROPIC || (upgrade_comparison_samplers && desc.Filter == D3D11_FILTER_COMPARISON_ANISOTROPIC) || (force_upgrade_linear_samplers && desc.Filter == D3D11_FILTER_MIN_MAG_MIP_LINEAR) || upgrade_world_linear)
       {
          if (desc.Filter == D3D11_FILTER_MIN_MAG_MIP_LINEAR)
          {
@@ -7206,9 +7245,14 @@ namespace
 
          desc.MaxAnisotropy = D3D11_REQ_MAXANISOTROPY;
 
-         if (samplers_upgrade_mode >= 5) // Bruteforce the offset
+         if (samplers_upgrade_mode >= 5) // Override native bias with clean SR target (preserve native bias when SR is off)
          {
-            desc.MipLODBias = std::clamp(device_data.texture_mip_lod_bias_offset, D3D11_MIP_LOD_BIAS_MIN, D3D11_MIP_LOD_BIAS_MAX); // Setting this out of range (~ +/- 16) will make DX11 crash
+         #if ENABLE_SR
+            if (device_data.sr_type != SR::Type::None)
+         #endif
+            {
+               desc.MipLODBias = std::clamp(device_data.texture_mip_lod_bias_offset, D3D11_MIP_LOD_BIAS_MIN, D3D11_MIP_LOD_BIAS_MAX); // Setting this out of range (~ +/- 16) will make DX11 crash
+            }
          }
          else if (samplers_upgrade_mode == 4)
          {
@@ -8285,10 +8329,25 @@ namespace
          // aliasing as the SRV/UAV case above), so an in-place write would leak custom
          // sampler handles into the game's memory.
          reshade::api::descriptor_table_update custom_update = update;
-         std::vector<reshade::api::sampler> replaced_samplers(
-            reinterpret_cast<const reshade::api::sampler*>(update.descriptors),
-            reinterpret_cast<const reshade::api::sampler*>(update.descriptors) + update.count);
-         custom_update.descriptors = replaced_samplers.data();
+         // Hot path: avoid a heap allocation per sampler bind. DX11 binds at most 16 PS
+         // samplers per call, so use a stack buffer and only fall back to the heap above that.
+         reshade::api::sampler stack_samplers[16];
+         std::vector<reshade::api::sampler> heap_samplers;
+         reshade::api::sampler* replaced_ptr = stack_samplers;
+         if (update.count <= 16)
+         {
+            const auto* src = reinterpret_cast<const reshade::api::sampler*>(update.descriptors);
+            for (uint32_t i = 0; i < update.count; i++)
+               stack_samplers[i] = src[i];
+         }
+         else
+         {
+            heap_samplers.assign(
+               reinterpret_cast<const reshade::api::sampler*>(update.descriptors),
+               reinterpret_cast<const reshade::api::sampler*>(update.descriptors) + update.count);
+            replaced_ptr = heap_samplers.data();
+         }
+         custom_update.descriptors = replaced_ptr;
          bool any_modified = false;
          std::shared_lock shared_lock_samplers(s_mutex_samplers);
          for (uint32_t i = 0; i < update.count; i++)
@@ -9281,6 +9340,7 @@ namespace
    void OnReShadePresent(reshade::api::effect_runtime* runtime)
    {
       SKIP_UNSUPPORTED_DEVICE_API(runtime->get_device()->get_api());
+      g_main_effect_runtime = runtime;
 
       DeviceData& device_data = *runtime->get_device()->get_private_data<DeviceData>();
 #if DEVELOPMENT
@@ -9752,6 +9812,7 @@ namespace
    void OnRegisterMainOverlay(reshade::api::effect_runtime* runtime)
    {
       SKIP_UNSUPPORTED_DEVICE_API(runtime->get_device()->get_api());
+      g_main_effect_runtime = runtime;
 
       DeviceData& device_data = *runtime->get_device()->get_private_data<DeviceData>();
 
@@ -12646,6 +12707,7 @@ BOOL APIENTRY CoreMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved)
       reshade::register_event<reshade::addon_event::create_swapchain>(OnCreateSwapchain);
       reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
       reshade::register_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
+      reshade::register_event<reshade::addon_event::destroy_effect_runtime>(OnDestroyEffectRuntime);
       reshade::register_event<reshade::addon_event::set_fullscreen_state>(OnSetFullscreenState);
 
 #if (LUMA_PATCH_PROVIDERS & (LUMA_PATCH_PROVIDER_BYTECODE_SYNC | LUMA_PATCH_PROVIDER_RECIPE_SYNC)) && !LUMA_PATCH_SYNC_MODE_CLONE
@@ -12783,6 +12845,7 @@ BOOL APIENTRY CoreMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved)
       reshade::unregister_event<reshade::addon_event::create_swapchain>(OnCreateSwapchain);
       reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
       reshade::unregister_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
+      reshade::unregister_event<reshade::addon_event::destroy_effect_runtime>(OnDestroyEffectRuntime);
       reshade::unregister_event<reshade::addon_event::set_fullscreen_state>(OnSetFullscreenState);
 
 #if (LUMA_PATCH_PROVIDERS & (LUMA_PATCH_PROVIDER_BYTECODE_SYNC | LUMA_PATCH_PROVIDER_RECIPE_SYNC)) && !LUMA_PATCH_SYNC_MODE_CLONE
