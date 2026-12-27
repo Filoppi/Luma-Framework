@@ -372,7 +372,7 @@ void main(
 #if HDR_LOOK_TYPE >= 2
   saturation *= forceVanilla ? 1.0 : 1.8;
 #elif HDR_LOOK_TYPE >= 1
-  saturation *= forceVanilla ? 1.0 : 1.666;
+  saturation *= forceVanilla ? 1.0 : 1.667;
 #endif
 #if BLACK_AND_WHITE
   saturation = 0.0;
@@ -467,55 +467,38 @@ void main(
 #endif // INVERT_FRAC
 
 #if VIGNETTE && ENABLE_VIGNETTE
-  static const float4 icb[] = { { 1.000000, 0, 0, 0},
-                                { 0, 1.000000, 0, 0},
-                                { 0, 0, 1.000000, 0},
-                                { 0, 0, 0, 1.000000} };
-
-  // bfi r0i.x, l(31), l(1), gSliceIndex, l(1)
-  uint bitmask = ((~(-1 << 31)) << 1) & 0xffffffff;
-  r0i.x = ((gSliceIndex << 1) & bitmask) | (1 & ~bitmask);
-
-  r0i.x -= 1;
-  r0.z = dot(gVigCenterEyes.yw, icb[r0i.x+0].xz);
-  r0i.x = gSliceIndex << 1;
-  r0.y = dot(gVigCenterEyes.xz, icb[r0i.x+0].xz);
-  r0.yz = w2.xy - r0.yz; // NDC vignette basically (though based around the vignette screen center)
+  const float2 vignetteCenter = (gSliceIndex == 0) ? gVigCenterEyes.xy : gVigCenterEyes.zw; // One center per eye (VR), in UV space
+  float2 vignetteOffset = w2.xy - vignetteCenter; // NDC vignette basically (though based around the vignette screen center)
 #if 0 // Vanilla: this ended up making vignette stronger in UW, which is "wrong" and looked way too intense
-  r0.x = gOuterColor_Aspect.w * r0.y;
+  vignetteOffset.x *= gOuterColor_Aspect.w;
 #else // Luma: UW fix to make it look like it would at 16:9. Actually this makes it worse (???)
-  r0.x = min(gOuterColor_Aspect.w, 16.0 / 9.0) * r0.y;
+  vignetteOffset.x *= min(gOuterColor_Aspect.w, 16.0 / 9.0);
 #endif
-  r0.x = dot(r0.xz, r0.xz);
-  r0.x = sqrt(r0.x);
-  float vignette = saturate(r0.x / gCenterColor_RadiusV.w);
+  const float vignetteDistance = sqrt(dot(vignetteOffset, vignetteOffset));
+  const float vignette = saturate(vignetteDistance / gCenterColor_RadiusV.w); // 0 at the center, 1 at the edges
 #if SCENE || BLUR || BLOOM
   const float3 vignetteColor = lerp(gCenterColor_RadiusV.xyz, gOuterColor_Aspect.xyz, vignette);
-  r0.xyz = vignetteColor;
-  r1.xyz = 1.0 - r0.xyz;
 
-  // Luma: the vignette is an "overlay" blend, which only works in the 0-1 range (beyond that, it flattens highlights to 1 around the center, and expands them around the edges),
-  // so only run it on the SDR range and add back the HDR range after.
-  // Negative (wide gamut) values can be darkened by it, but not expanded, otherwise saturated highlights would lose all their luminance and turn black around the center.
-  const float3 negativeScale = saturate(vignetteColor * 2.0); // The overlay multiplies dark colors by this. Capped to 1 as it doesn't brighten highlights by as much.
-  float3 outOfRangeColor = forceVanilla ? 0.0 : (max(tonemappedColor - 1.0, 0.0) + MultiplyExtendedGamutColor(min(tonemappedColor, 0.0), negativeScale, true, true));
-  tonemappedColor = forceVanilla ? tonemappedColor : saturate(tonemappedColor);
-
-  r0.xyz *= tonemappedColor * 2.0;
-  r1.xyz = -((1.0 - tonemappedColor) * 2.0) * r1.xyz + 1.0; // Note: even if it might look like it, a saturate on the color inversion isn't needed!
-  r1.xyz -= r0.xyz;
-  r0.xyz += r1.xyz * ((tonemappedColor >= 0.5) ? 1.0 : 0);
-  tonemappedColor = r0.xyz + outOfRangeColor;
+  // "Overlay" blend: multiply below 0.5, screen above. They meet at 0.5
+  float3 multiplyColor = vignetteColor * (tonemappedColor * 2.0);
+  float3 screenColor = -((1.0 - tonemappedColor) * 2.0) * (1.0 - vignetteColor) + 1.0; // Note: even if it might look like it, a saturate on the color inversion isn't needed!
+  if (!forceVanilla)
+  {
+    // Luma: above 0.5, bright vignettes flattened everything towards 1. Keep increasing the contrast instead (tonemapping compresses it later). Dark vignettes already did, and continue beyond 1.
+    screenColor = max(screenColor, multiplyColor);
+    // Luma: never lower negative (wide gamut) values, or saturated highlights would lose their luminance and turn black
+    multiplyColor = max(multiplyColor, min(tonemappedColor, 0.0));
+  }
+  tonemappedColor = multiplyColor + (screenColor - multiplyColor) * ((tonemappedColor >= 0.5) ? 1.0 : 0.0);
 #else // This should be permutation "_DB91752E", and it's a simple vignette shader
   tonemappedColor = vignette;
 #endif // SCENE || BLUR || BLOOM
 #endif // VIGNETTE && ENABLE_VIGNETTE
 
-#if (SCENE || BLUR || BLOOM) && VIGNETTE // Bundled with the vignette in the vanilla shaders, but not part of it, so do it even if we disabled the vignette through "ENABLE_VIGNETTE"
-  tonemappedColor *= gMaxOutputColor.xyz;
-#endif // (SCENE || BLUR || BLOOM) && VIGNETTE
-
 #if (SCENE || BLUR || BLOOM) && VIGNETTE // Other permutations shouldn't be tonemapped! And probably run stacked
+  // Bundled with the vignette in the vanilla shaders, but not part of it, so do it even if we disabled the vignette through "ENABLE_VIGNETTE"
+  tonemappedColor *= gMaxOutputColor.xyz;
+
   // Luma: Tonemapping
   if (!forceVanilla) // TODO: absolutely verify this isn't run twice (seems like it's not, but does Vignette always run?).
   {
@@ -532,15 +515,14 @@ void main(
     const float paperWhite = LumaSettings.GamePaperWhiteNits / sRGB_WhiteLevelNits;
     const float peakWhite = LumaSettings.PeakWhiteNits / sRGB_WhiteLevelNits;
 
-#if 1
+#if VANILLA_LOOK_TYPE >= 2
     // Desaturate highlights towards what SDR would have shown. The hue shifts come from tonemapping by channel below.
     // Don't restore the hue of the clipped color here, as colors like 5 1 1 clip to 1 1 1, which has no hue left.
     const float clipShoulderStart = MidGray; // Higher looks more like clipping but is too harsh
     const float clipHighlightsHardness = 1.0;
-    const float3 softClippedColor = saturate(Reinhard::ReinhardAdvanced(tonemappedColor, clipShoulderStart, FLT_MAX, 1.0, clipHighlightsHardness));
-    const float minChrominanceChange = 0.8;
+    const float3 softClippedColor = Reinhard::ReinhardAdvanced(tonemappedColor, clipShoulderStart, FLT_MAX, 1.0, clipHighlightsHardness);
     const float chrominanceStrength = 0.8 * saturate(Oklab::linear_srgb_to_oklab(softClippedColor).x); // Desaturate bright colors more
-    tonemappedColor = RestoreHueAndChrominance(tonemappedColor, softClippedColor, 0.0, chrominanceStrength, minChrominanceChange);
+    tonemappedColor = RestoreHueAndChrominance(tonemappedColor, softClippedColor, 0.0, chrominanceStrength);
 #endif
 
     if (LumaSettings.DisplayMode == 1)
