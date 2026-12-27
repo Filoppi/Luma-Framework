@@ -329,6 +329,7 @@ static void NoteDiagThread(DiagThreads& seen)
    }
 }
 
+#if DEVELOPMENT
 static void FormatDiagThreads(char* out, size_t size, const DiagThreads& seen)
 {
    const LONG count = seen.count;
@@ -339,6 +340,7 @@ static void FormatDiagThreads(char* out, size_t size, const DiagThreads& seen)
    if (count == 0)
       strcpy_s(out, size, "none");
 }
+#endif
 
 // One shared budget for the per binding logs. Mode 24 rebuilds the table every frame, so every
 // "this block is new" message fires again on every frame: ~2600 fopen/fprintf/fclose pairs in
@@ -350,6 +352,7 @@ static bool DiagBindLogWanted()
    return InterlockedDecrement(&g_bind_log_left) >= 0;
 }
 
+#if DEVELOPMENT
 static volatile LONG g_diag_in_handler = 0;
 static LONG WINAPI DiagExceptionLogger(EXCEPTION_POINTERS* info)
 {
@@ -431,6 +434,7 @@ static void RemoveDiagExceptionLogger()
       s_diag_veh_handle = nullptr;
    }
 }
+#endif
 
 // Logs the creation stack of every distinct render target size, so we can find the
 // engine function that decides the internal render resolution (stage 2).
@@ -1794,12 +1798,16 @@ struct BigBufferMap
    uint64_t offset = 0;
    uint64_t size = 0;
    int maps = 0;
+#if DEVELOPMENT
    bool scanned = false;
+#endif
 };
 static BigBufferMap g_big_maps[8];
 static int g_big_map_events = 0;
+#if DEVELOPMENT
 static volatile LONG g_matrix_scan_request = 0;
 static volatile LONG g_matrix_scan_done = 0;
+#endif
 
 // One slot per buffer, always overwritten: a DISCARD map hands out a new pointer every
 // time, so keeping the old one would leave a stale address behind and the scan would read
@@ -1834,6 +1842,7 @@ static void TrackBigBufferMap(uint64_t handle, void* data, uint64_t offset, uint
 // Looks for the "same 64 byte block repeated at a 512 byte stride" pattern: the engine
 // writes one identical view/projection matrix in front of every draw of a pass, and b0
 // advances by exactly 32 constants per draw, so the matrix shows up as a long run.
+#if DEVELOPMENT
 static void ScanForRepeatedMatrix(const BigBufferMap& map)
 {
    const uint8_t* base = (const uint8_t*)map.data;
@@ -1875,6 +1884,7 @@ static void ScanForRepeatedMatrix(const BigBufferMap& map)
    }
    fclose(f);
 }
+#endif
 #endif // DEVELOPMENT
 // A3 probe: a pixel offset written straight into the CPU copy of the camera matrix.
 //
@@ -8564,6 +8574,7 @@ static void ProbeUnmapBufferRegion(reshade::api::device* device, reshade::api::r
       if (map->size >= (256u << 10))   // every pool that can hold per draw constants
          ApplyCameraMatrixJitter(map->data, map->size, map->handle);
 
+#if DEVELOPMENT
       // Every big buffer gets scanned once, on its next unmap: which one holds the per draw
       // constants is exactly what this probe is trying to find out.
       if (g_matrix_scan_request != 0 && !map->scanned)
@@ -8571,6 +8582,7 @@ static void ProbeUnmapBufferRegion(reshade::api::device* device, reshade::api::r
          map->scanned = true;
          ScanForRepeatedMatrix(*map);
       }
+#endif
    }
 
    // Never leave a pointer behind that the driver already took back.
@@ -9643,9 +9655,11 @@ public:
       // the scene VS actually reads (A2/A4), so both builds need these two.
       reshade::register_event<reshade::addon_event::map_buffer_region>(&ProbeMapBufferRegion);
       reshade::register_event<reshade::addon_event::unmap_buffer_region>(&ProbeUnmapBufferRegion);
-      // Crash breadcrumbs must exist in release too: a silent exit with no
-      // code/address/RIP record is exactly what cost A6 a whole round of bisection.
+#if DEVELOPMENT
+      // Crash breadcrumbs are development only: they log to dllmain_trace.txt, which never
+      // ships in the release build.
       InstallDiagExceptionLogger();
+#endif
 #if DEVELOPMENT
       // Plan A probe: log the per pass view size and drive the frame pass dump.
       InstallPassSizeHook();
@@ -9808,8 +9822,8 @@ public:
          return nullptr;
       // With noscupgrade.txt the back buffer is the game's own container (8 bit here, 10 bit
       // if the game ever asks for HDR10), so the paper white scale has no meaning: the
-      // composite has to behave exactly like the engine pass through and write the linear
-      // scene colour, because the game's own RTV carries the encoding.
+      // composite still outputs the final encoded image (SDR gamma 2.2 into the 8 bit back
+      // buffer, just as it outputs HDR10 PQ / scRGB when the swapchain was upgraded).
       // tDisplay pixel 0 x: 0 = SDR (gamma 2.2 out, G22_NONE_P709), 1 = HDR10 BT.2020 PQ,
       // 2 = scRGB linear. SDR wins whenever the swapchain was not upgraded, the game/panel
       // is in SDR or the desktop is not in HDR.
@@ -12189,8 +12203,10 @@ public:
          // the wrote bitmap, so a block covered by twenty maps counts once), h the handles those
          // writes were spread over, wrts the same writes grouped by the pass each entry was recorded
          // against, fs/fx the offset fingerprint, rtq the table's own pass mix at commit.
+         LONG last_fc = 0;
          {
             const LONG fc = (LONG)InterlockedExchange(&g_shit_frame_cov, 0);
+            last_fc = fc;
             const LONG fm = (LONG)InterlockedExchange(&g_shit_frame_miss, 0);
             // 68: the per-frame write share (67 §5.2). fw is the worst single frame of the window
             // and fwavg the window average, both in percent of the covers that got a store. A frame
@@ -12463,10 +12479,11 @@ public:
          }
          StickyTable* tp_chk = StickyTableLive();
          const bool handle_mode = (tp_chk != nullptr && tp_chk->handle_count > 0);
+         const bool scene_active = (ending_ref_frame == ending_frame) || (last_fc > 0);
          LONG reason = 0;
          if (frame - g_shit_last_cov_frame > kStickyDeadFrames)
             reason = 1;
-         else if (frame - g_shit_pub_frame >= kStickyRescanFrames)
+         else if (frame - g_shit_pub_frame >= kStickyRescanFrames && scene_active)
             reason = 3;
          // Only this table's own deliveries count: the window counters are zeroed by the commit, so
          // the totals of the tables before it (or the reference refresh, which covers entries
@@ -12841,7 +12858,7 @@ public:
             char diag_buffer[768];
             sprintf_s(diag_buffer,
                "[Luma] DIAG: mode=%d upgrade=%d upgType=%d su=%d bb=%s cs=%d outCs=%d hdrSup=%d hdrEn=%d paper=%.0f peak=%.0f hdrPaper=%.0f hdrPeak=%.0f post=%d vanilla=%d gamma=%d gamut=%d early=%d ui=%d dispComp=%d compRan=%d pp=%d | SR calls=%ld drawn=%ld noCapture=%ld cooldown=%ld noRtv=%ld size=%ld updSet=%ld drawFail=%ld",
-               (int)cb_luma_global_settings.DisplayMode, (int)swapchain_upgrade_type,
+               (g_no_swapchain_upgrade ? 0 : (int)cb_luma_global_settings.DisplayMode), (int)swapchain_upgrade_type,
                (int)swapchain_format_upgrade_type, (int)g_no_swapchain_upgrade, bb_fmt, sc_cs, out_cs,
                hdr_supported_display ? 1 : 0, hdr_enabled_display ? 1 : 0,
                cb_luma_global_settings.ScenePaperWhite, cb_luma_global_settings.ScenePeakWhite,
@@ -13747,7 +13764,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       BOOL r = CoreMain(hModule, ul_reason_for_call, lpReserved);
       if (ul_reason_for_call == DLL_PROCESS_DETACH && lpReserved == nullptr)
       {
+#if DEVELOPMENT
          RemoveDiagExceptionLogger();
+#endif
          MH_DisableHook(MH_ALL_HOOKS);
          MH_Uninitialize();
       }
@@ -13770,8 +13789,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       // S3b: noscupgrade.txt (game folder / Binaries) opted out of taking the swapchain over. Read once here
       // because the upgrade can only be chosen when the swapchain is created ("core.hpp" comment: it can't be
       // switched back to None at runtime), and both variables have to move together: the copy redirection
-      // paths test "swapchain_upgrade_type > None" on their own. The composite replacement then acts as a
-      // pass through (linear out, the game's RTV encodes), see the DisplayMode override in RunFinalUpscale.
+      // paths test "swapchain_upgrade_type > None" on their own. The composite replacement
+      // (Composite_0xC0858664) already outputs the final encoded image (SDR gamma 2.2 / HDR10 PQ /
+      // scRGB); see the DisplayMode override in RunFinalUpscale.
       bool no_swapchain_upgrade = false;
       {
          FILE* upgrade_toggle = nullptr;
@@ -13786,9 +13806,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       InterlockedExchange(&g_no_swapchain_upgrade, no_swapchain_upgrade ? 1 : 0);
       swapchain_format_upgrade_type = no_swapchain_upgrade ? TextureFormatUpgradesType::None : TextureFormatUpgradesType::AllowedEnabled;
       swapchain_upgrade_type        = no_swapchain_upgrade ? SwapchainUpgradeType::None : SwapchainUpgradeType::HDR10;
-      // The composite shader writes the final HDR10/SDR encoded image straight into the back
-      // buffer; Luma's display composition must stay off or it would encode PQ a second time.
-      force_disable_display_composition = !no_swapchain_upgrade;
+      // Composite_0xC0858664 already outputs the final encoded image (SDR gamma 2.2 / HDR10 PQ /
+      // scRGB), even when noscupgrade.txt=1 leaves the RGBA8 back buffer un-upgraded. Luma's
+      // Display Composition must stay off or it would gamma encode the image a second time.
+      force_disable_display_composition = true;
       texture_format_upgrades_type = TextureFormatUpgradesType::AllowedEnabled;
       // Texture upgrades (8 bit unorm and 11 bit float etc to 16 bit float)
       texture_upgrade_formats = {
