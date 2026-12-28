@@ -26,6 +26,8 @@
     <VcpkgEnabled>true</VcpkgEnabled>
     <VcpkgEnableManifest>true</VcpkgEnableManifest>
     <VcpkgManifestRoot>$(MSBuildProjectDirectory)</VcpkgManifestRoot>
+    <!-- Use Visual Studio's bundled vcpkg when MSBuild has no user integration. -->
+    <VCLibPackagePath Condition="!Exists('$(VCLibPackagePath).targets') and Exists('$(VCInstallDir)vcpkg\scripts\buildsystems\msbuild\vcpkg.targets')">$(VCInstallDir)vcpkg\scripts\buildsystems\msbuild\vcpkg</VCLibPackagePath>
   </PropertyGroup>
 
   <Target Name="LumaEnsureDxpManifest" BeforeTargets="VcpkgInstallManifestDependencies"
