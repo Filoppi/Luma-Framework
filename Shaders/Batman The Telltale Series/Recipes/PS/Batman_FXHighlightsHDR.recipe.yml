@@ -2,18 +2,11 @@ version: 1
 env:
   # Cbuffer element of LumaGlobalSettings.DisplayMode (cb13[2].x). Supplied by main.cpp.
   display_mode_element: 2
-  # Cbuffer element of GameSettings.FXHighlightBoost (.w component of the row after the game settings row). Supplied by main.cpp.
-  fx_boost_element: 8
+  # Cbuffer element of GameSettings.FXHighlightBoost (.w, row 6 in dev / row 4 in release). Supplied by main.cpp.
+  fx_boost_element: 6
 steps:
-  # What this recipe does (HDR only, the SDR path is untouched):
-  # The particle/FX pixel shaders (fire, sparks, glows) end with "mul o0.xyz, rX.xyzx, cb1[6].xxxx" after the fog lerp and the
-  # desaturation (dp3 with 0.3/0.59/0.11, then a mad with cb0[0]). The product t = rX * cb1[6].x is the vanilla colour. In HDR the
-  # brightest texels are expanded:
-  #   m = max(t.r, t.g, t.b); e = saturate((m - 0.6) / 0.4); scale = 1 + (FXHighlightBoost - 1) * e * e
-  #   o0.xyz = t * scale
-  # The boost is applied only when DisplayMode == 1 (g = (FXHighlightBoost - 1) when HDR, else 0, so scale = 1 exactly).
-  # Hue is preserved (one scale for all channels). SDR, or FXHighlightBoost == 1, gives the exact vanilla result (t * 1).
-  #
+  # Expands bright particle/FX texels above paper white in HDR (DisplayMode == 1), preserving hue.
+  # Disabled at draw time when TONEMAP_TYPE == 0.
   # Probes (no rewrite). All must match for the rewrite to apply.
   - kind: apply_rule
     name: probe_fx_fog
@@ -69,8 +62,7 @@ steps:
               immediates_u32: [1, 6]
               components: { selection_mode: swizzle, value: xxxx }
 
-  # Temps and luma_settings (register 13). Only added when every probe matched.
-  # elements: 9 because the schema takes a literal count and row 8 is fx_boost_element.
+  # Temps and luma_settings (cb13[7], 112 bytes; fits both Release and Development).
   - kind: add_resource
     name: add_fx_highlight_resources
     condition:
@@ -83,7 +75,7 @@ steps:
     cbuffers:
       - handle: luma_settings
         register_index: 13
-        elements: 9
+        elements: 7
 
   # ---- Replaces "mul o0.xyz, rX.xyzx, cb1[6].xxxx" ----
   - kind: apply_rule

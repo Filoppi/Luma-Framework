@@ -663,11 +663,16 @@ public:
    void OnInitDevice(ID3D11Device* native_device, DeviceData& device_data) override
    {
 #if LUMA_HAS_RECIPE_PROVIDERS
-      // The recipe reads DisplayMode (x), GameSettings.VanillaHueRestore (y) and GameSettings.SDRTonemap (z) from the settings rows given by these elements
+      // Both recipes declare cb13[7] (112 bytes), which fits both Release (7 rows) and Development (9 rows).
+      constexpr uint32_t kRecipeSettingsElements = 7;
+      static_assert(sizeof(CB::LumaGlobalSettingsPadded) >= kRecipeSettingsElements * sizeof(float4));
+
+      // The tonemap recipe reads DisplayMode (.x), GameSettings.VanillaHueRestore (.y) and GameSettings.SDRTonemap (.z).
       constexpr size_t display_mode_offset = offsetof(CB::LumaGlobalSettings, DisplayMode);
       static_assert(display_mode_offset % sizeof(float4) == 0); // Recipe selects the x component.
       constexpr size_t hue_restore_offset = offsetof(CB::LumaGlobalSettings, GameSettings) + offsetof(CB::LumaGameSettings, VanillaHueRestore);
       static_assert(hue_restore_offset % sizeof(float4) == 4); // Recipe selects the y component.
+      static_assert(hue_restore_offset / sizeof(float4) < kRecipeSettingsElements);
       constexpr size_t sdr_tonemap_offset = offsetof(CB::LumaGlobalSettings, GameSettings) + offsetof(CB::LumaGameSettings, SDRTonemap);
       static_assert(sdr_tonemap_offset == hue_restore_offset + 4); // Same row as VanillaHueRestore, the recipe reads the z component.
       dxp::PatchOptions options;
@@ -675,9 +680,10 @@ public:
       options.SetEnv("game_settings_element", uint32_t(hue_restore_offset / sizeof(float4)));
       Patch::SetOptions(device_data, CompileTimeStringHash(kTonemapClipHDRRecipe), std::move(options));
 
-      // The FX recipe reads DisplayMode (x) and GameSettings.FXHighlightBoost (w, in the row after the game settings row)
+      // The FX recipe reads DisplayMode (.x) and GameSettings.FXHighlightBoost (.w, same row as VanillaHueRestore/SDRTonemap).
       constexpr size_t fx_boost_offset = offsetof(CB::LumaGlobalSettings, GameSettings) + offsetof(CB::LumaGameSettings, FXHighlightBoost);
       static_assert(fx_boost_offset % sizeof(float4) == 12); // Recipe selects the w component.
+      static_assert(fx_boost_offset / sizeof(float4) < kRecipeSettingsElements);
       dxp::PatchOptions fx_options;
       fx_options.SetEnv("display_mode_element", uint32_t(display_mode_offset / sizeof(float4)));
       fx_options.SetEnv("fx_boost_element", uint32_t(fx_boost_offset / sizeof(float4)));
@@ -1974,8 +1980,6 @@ public:
             g_dlss_jitter_y = SR::HaltonSequence(phase, 3);
          }
       }
-      cb_luma_global_settings.GameSettings.SRJitterX = g_dlss_jitter_x;
-      cb_luma_global_settings.GameSettings.SRJitterY = g_dlss_jitter_y;
 
       // The kept scene depth is dropped on a size change (resize)
       if (game_device_data.scene_depth_resource)
