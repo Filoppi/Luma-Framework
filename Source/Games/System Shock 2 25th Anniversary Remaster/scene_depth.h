@@ -1,59 +1,44 @@
 #pragma once
 
-// Full scene depth for the upscaler and the motion blur. The game clears the scene depth mid frame, before drawing the first person view model (the hand and held item),
-// so by the end of the frame the depth buffer only holds the view model. Two steps (see "Luma_SS2_SceneDepth.hlsl"):
-// - Right before the mid frame clear (pass 0 -> 1): the world depth is copied to a mod texture ("world_depth", with a UAV). It is a typed R32_FLOAT texture when
-//   the game's depth format is in the R32 family (R32_TYPELESS, D32_FLOAT, R32_FLOAT: a copy between them is allowed), so the upscalers get a plain float depth
-//   resource; any other format keeps the game's format (and then the R32_FLOAT views, which only work for the R32 family, fail and the composite stays off).
-// - Right before the bloom prefilter: the composite, done in place on that texture. Pixels the view model wrote (depth < 1) are converted from the view model's
-//   projection (pass 1) to the world's (pass 0) along the same view space z, every other pixel keeps the saved world depth. Without a mid frame clear this frame,
-//   the current depth is copied as is. The texture is rewritten by the copy every frame, so nothing is left to clean up.
-// - The view model mask (R8, read only by the motion blur) is written only while "g_mask_requested" (set by the motion blur).
-// Runs only when "g_requested" (set by the host at present from the consumers) or the DEVELOPMENT toggle "Scene Depth Composite" asks for it.
-// When neither asks for it any more, the textures are released at present (see "OnPresent()").
-//
-// Threading: everything here runs on the thread of the events that call it; no mutex is held across a D3D call (the cameras are copied out first).
+// Full-scene depth composite: saves world depth before the view-model clear and patches view-model depth back in (see Luma_SS2_SceneDepth.hlsl).
 
 #include <atomic>
 
 namespace SS2SceneDepth
 {
-   inline std::atomic<bool> g_requested = false;      // Set by the host at present (for the next frame) from the consumers of the scene depth
-   inline std::atomic<bool> g_mask_requested = false; // Set by the host at present (for the next frame) when the motion blur is active: the view model mask is written
-   inline bool g_toggle = false;         // DEVELOPMENT "Scene Depth Composite": runs it without a consumer
-   // The "depth.*" counters (MCP): the last finished frame's values
+   inline std::atomic<bool> g_requested = false;
+   inline std::atomic<bool> g_mask_requested = false;
+   inline bool g_toggle = false;
    inline uint32_t g_saved_frame = 0, g_saved_last_frame = 0;
    inline uint32_t g_composited_frame = 0, g_composited_last_frame = 0;
 
-   // Set by the steps (any thread), reset at present
    inline std::atomic<bool> g_saved_this_frame = false;
    inline std::atomic<bool> g_composited_this_frame = false;
    inline std::atomic<bool> g_mask_written_this_frame = false;
 
    inline bool IsEnabled() { return g_requested.load(std::memory_order_relaxed) || g_toggle; }
 
-   // b0 as the shader reads it
    struct Constants
    {
-      float view_model_projection[4]; // Pass 1: z row's z and w (projection rows 2 and 3): A, B, C, D of z_clip = A * z + B, w_clip = C * z + D
+      float view_model_projection[4]; // Pass 1 z/w projection terms (A, B, C, D)
       float world_projection[4];      // Pass 0
       uint32_t size[2];
-      uint32_t has_world;             // The saved world depth is valid this frame
-      uint32_t convert;               // Both cameras are known
-      uint32_t write_mask;            // The view model mask UAV is bound
+      uint32_t has_world;
+      uint32_t convert;
+      uint32_t write_mask;
       uint32_t pad[3];
    };
    static_assert(sizeof(Constants) == 64, "b0 layout is fixed by the shader");
 
    struct State
    {
-      ComPtr<ID3D11Texture2D> world_depth; // The scene depth as it was before the mid frame clear, then (after the composite) the full scene depth (the "ss2.scene_depth" MCP texture)
-      ComPtr<ID3D11ShaderResourceView> world_depth_srv; // R32_FLOAT
-      ComPtr<ID3D11UnorderedAccessView> world_depth_uav; // R32_FLOAT
-      ComPtr<ID3D11Texture2D> view_model_mask; // R8_UNORM: 1 where the composite took the view model's depth (for the motion blur)
+      ComPtr<ID3D11Texture2D> world_depth;
+      ComPtr<ID3D11ShaderResourceView> world_depth_srv;
+      ComPtr<ID3D11UnorderedAccessView> world_depth_uav;
+      ComPtr<ID3D11Texture2D> view_model_mask;
       ComPtr<ID3D11UnorderedAccessView> view_model_mask_uav;
       ComPtr<ID3D11ShaderResourceView> view_model_mask_srv;
-      ComPtr<ID3D11Resource> depth_resource; // The depth buffer the SRV views (kept alive, so its address can't come back for another resource)
+      ComPtr<ID3D11Resource> depth_resource;
       ComPtr<ID3D11ShaderResourceView> depth_srv;
       ComPtr<ID3D11Buffer> constants;
       UINT world_width = 0, world_height = 0;
@@ -75,7 +60,6 @@ namespace SS2SceneDepth
          reshade::log::message(level, ("System Shock 2 scene depth: " + message).c_str());
       }
 
-      // The depth buffer as a shader resource (cached per resource)
       inline ID3D11ShaderResourceView* EnsureDepthSRV(ID3D11Device* native_device, State& state, ID3D11Resource* resource)
       {
          if (state.depth_srv && state.depth_resource.get() == resource)
@@ -95,7 +79,6 @@ namespace SS2SceneDepth
          return state.depth_srv.get();
       }
 
-      // The world depth texture at the depth buffer's size and format (recreated on a change). False (logged once) if it can't be created.
       inline bool EnsureWorldDepth(ID3D11Device* native_device, State& state, const D3D11_TEXTURE2D_DESC& desc)
       {
          if (state.world_depth && state.world_width == desc.Width && state.world_height == desc.Height && state.world_format == desc.Format)
@@ -104,7 +87,7 @@ namespace SS2SceneDepth
          state.world_depth_srv.reset();
          state.world_depth.reset();
          D3D11_TEXTURE2D_DESC world_desc = desc;
-         // The depth in the R32 family becomes a typed R32_FLOAT texture (the upscalers create their views from the resource's own format, which must be float)
+         // Promote R32-family formats to typed R32_FLOAT so upscalers can create views from the resource format directly.
          if (desc.Format == DXGI_FORMAT_R32_TYPELESS || desc.Format == DXGI_FORMAT_D32_FLOAT || desc.Format == DXGI_FORMAT_R32_FLOAT)
             world_desc.Format = DXGI_FORMAT_R32_FLOAT;
          world_desc.MipLevels = 1;
@@ -130,7 +113,6 @@ namespace SS2SceneDepth
       }
    } // namespace Detail
 
-   // Right before the mid frame depth clear: copies the world depth. "dsv": the scene's depth view.
    inline bool SaveWorldDepth(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, State& state, ID3D11DepthStencilView* dsv)
    {
       if (!IsEnabled() || !dsv)
@@ -155,7 +137,6 @@ namespace SS2SceneDepth
       return true;
    }
 
-   // Right before the bloom prefilter, once per frame. "dsv": the scene's depth view. Returns whether the dispatch ran.
    inline bool Composite(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, SS2MotionHistory::DeviceState& history, State& state, ID3D11ComputeShader* cs, ID3D11DepthStencilView* dsv)
    {
       if (!IsEnabled() || !cs || !dsv || g_composited_this_frame.load())
@@ -186,7 +167,6 @@ namespace SS2SceneDepth
          state.scene_height = desc.Height;
          state.logged_mask_failure = false;
       }
-      // The view model mask (optional, only while the motion blur asks for it: a failure only leaves it out)
       const bool want_mask = g_mask_requested.load(std::memory_order_relaxed);
       if (want_mask && !state.view_model_mask && !state.logged_mask_failure)
       {
@@ -208,7 +188,6 @@ namespace SS2SceneDepth
             return false;
       }
 
-      // The projections of pass 1 (the view model) and pass 0 (the world)
       SS2MotionHistory::Camera world_camera, view_model_camera;
       {
          const std::lock_guard lock(history.mutex);
@@ -236,15 +215,11 @@ namespace SS2SceneDepth
       }
       native_device_context->UpdateSubresource(state.constants.get(), 0, nullptr, &constants, 0, 0);
 
-      // Without a saved world depth this frame the current depth is the scene depth: copied as is (the shader then only has the mask left to write)
       if (!has_world)
          native_device_context->CopyResource(state.world_depth.get(), texture.get());
 
       if (has_world || write_mask)
       {
-         // The depth (a DSV) can't be bound for the dispatch: the output merger is emptied and put back after
-         // (the caller cached the state once for all its passes, and restores it after the last)
-         // The world depth texture is only bound as a UAV (the composite patches it in place), the buffer's own SRV is t0
          native_device_context->OMSetRenderTargets(0, nullptr, nullptr);
          ID3D11UnorderedAccessView* const uavs[2] = {state.world_depth_uav.get(), write_mask ? state.view_model_mask_uav.get() : nullptr};
          ID3D11Buffer* const constants_buffer = state.constants.get();
@@ -270,20 +245,16 @@ namespace SS2SceneDepth
       return true;
    }
 
-   // The composite (the world depth texture patched in place, R32_FLOAT view, standard depth: near 0, far 1), null until it ran this frame
    inline ID3D11ShaderResourceView* GetSceneDepthSRV(const State& state)
    {
       return g_composited_this_frame.load() ? state.world_depth_srv.get() : nullptr;
    }
 
-   // The view model mask (R8_UNORM, 1 where the view model drew), null unless the composite wrote it this frame (only while the motion blur asks for it)
    inline ID3D11ShaderResourceView* GetViewModelMaskSRV(const State& state)
    {
       return g_composited_this_frame.load() && g_mask_written_this_frame.load() ? state.view_model_mask_srv.get() : nullptr;
    }
 
-   // At present (after the host set the requests for the next frame): the frame's counters are published, the per frame flags reset. The textures are released
-   // on the edge to "not enabled" (they pin the game's depth buffer, and are at full resolution).
    inline void OnPresent(State& state)
    {
       static bool was_enabled = false;

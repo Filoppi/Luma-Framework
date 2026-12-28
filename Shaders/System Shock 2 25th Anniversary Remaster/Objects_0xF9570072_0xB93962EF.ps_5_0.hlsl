@@ -1,16 +1,9 @@
-// System Shock 2: 25th Anniversary Remaster - Dark material, objects: base texture or cube map reflection, times the vertex lighting (unclamped,
-// see VS 0x6FEB3DA7), times the incidence maps, then fog.
-// Luma (HDR only): expands the cube map reflections ("HDR Reflections") and the self-illumination of lamps, screens and indicator lights
-// ("Emissive Brightness" and "Emissive Highlights"), and writes how much of the pixel these boosts make up to the boost mask.
-// Luma: with ENABLE_SS2_MOTION_VECTORS (see Includes/SS2MotionVectors.hlsl) it also writes the motion vector to SV_Target1.
-// Variants: _F9570072 = plain objects (0xF9570072), _B93962EF = alpha test objects (0xB93962EF): they also discard below the draw's alpha reference,
-// and their boost mask write only happens where boosted (they discard, so they can't use early depth, and their hidden pixels run too).
+// Dark material PS: objects (_F9570072 plain, _B93962EF alpha test), HDR reflections/emissives, boost mask, and motion vectors (SV_Target1/2).
 #include "Includes/Common.hlsl"
 #if _B93962EF
 #define DARK_MATERIAL_PARAMS_REGISTER b2
 #endif
 #include "Includes/SS2MotionVectors.hlsl"
-// The boost mask UAVs are at u2/u3 (DarkMaterial.hlsl's defaults): the motion vector is the second render target, UAVs share the output slot space
 #include "Includes/DarkMaterial.hlsl"
 
 #if _B93962EF
@@ -143,9 +136,6 @@ void main(
 #endif
 
 #if ENABLE_SS2_MOTION_VECTORS
-	// Motion vector (UV space, previous minus current) of this pixel's surface point: the interpolated world position and last frame's one
-	// (the same one for objects without history), projected per pixel with this frame's and last frame's camera. Skipped (and not written) when b10 isn't
-	// the mod's: the draw has no motion vector target.
 	oMotion = 0.0;
 	oCharacter = SS2MV_Character != 0 ? 1.0 : 0.0;
 	if (SS2MV_Enabled != 0)

@@ -1,24 +1,10 @@
 #pragma once
 
-// CPU side of the sprite / particle motion vectors: the game's "darkWorldObjectRenderer" batcher rebuilds one CPU vertex array per frame (world space
-// position, uv, colour; stride 0x18) and uploads it once to a dynamic vertex buffer. This tracks who owns each vertex (bitmap sprites by object id and
-// order, particle groups by the group and the slot of each quad) and, at the upload, computes a "previous world position" for every vertex into an array
-// parallel to the batcher's. Particles are rewound with the game's own integrator, bitmaps use last frame's centre of the same (object id, order) key,
-// and the corners of the camera facing quads are re-expressed from the current to the previous camera basis. It touches no D3D object, nothing here
-// renders. "GetPrevPositions()" hands the array to the GPU side.
-//
-// Everything is found by signature in the game's main module (each must be unique in .text): a game update that moves or reshapes one disables ALL the
-// hooks (with a warning in the log) instead of crashing. Memory of the game is only read through SEH guarded copies.
-//
-// Threading: all state is guarded by "Detail::mutex"; it is never held while calling the original game functions. The camera is read from the motion
-// history's "DeviceState" (its own mutex, taken before ours is, never inside it), whose pointer arrives with "OnFramePresented()".
-// ASSUMPTIONS (not detectable from here, verified only by the game's current build): the batcher is uploaded ONCE per frame (a second upload in a frame is
-// logged once and its snapshot replaces the first), the hooks fire on the sim / render thread of the game and the GPU side runs after the upload of the same frame.
-// "current_object" is thread_local and only meaningful for bitmaps added inside the object dispatch on the same thread.
+// CPU-side sprite and particle motion history (hooks darkWorldObjectRenderer batcher and particle sim to compute previous world positions).
 
 #include <Windows.h>
 #include <include/reshade.hpp>
-#include "../../Core/hooks/Hooks.h" // ENABLE_SAFETYHOOK and SafetyHook
+#include "../../Core/hooks/Hooks.h"
 
 #include <algorithm>
 #include <array>
@@ -41,7 +27,6 @@
 
 namespace SS2SpriteHistory
 {
-   // Published at every present, so the MCP reads a finished frame's numbers
    inline uint32_t g_vertices_last_frame = 0;
    inline uint32_t g_bitmaps_last_frame = 0;
    inline uint32_t g_bitmaps_history_last_frame = 0;
@@ -50,11 +35,10 @@ namespace SS2SpriteHistory
    inline uint32_t g_relaunched_last_frame = 0;
    inline uint32_t g_fit_bad_last_frame = 0;
    inline uint32_t g_outliers_last_frame = 0;
-   inline uint32_t g_gt_samples_last_frame = 0; // DEVELOPMENT ground truth: our computed previous centre vs last frame's recorded one, in 1/1000 world units
+   inline uint32_t g_gt_samples_last_frame = 0;
    inline uint32_t g_gt_mean_milli_last_frame = 0;
    inline uint32_t g_gt_max_milli_last_frame = 0;
-   inline uint32_t g_hooks_installed = 0; // Expected 7: upload, object dispatch, bitmap add, group begin, type 5 list, update, launch
-   // DEVELOPMENT only (ignored in release): the per particle diagnostics and the ground truth comparison ("gt_*" counters, the "[SS2 Particle Diag]" log). Off by default: they cost a map insert per particle.
+   inline uint32_t g_hooks_installed = 0;
    inline bool g_diagnostics = false;
 
 #if ENABLE_SAFETYHOOK
@@ -64,25 +48,23 @@ namespace SS2SpriteHistory
       constexpr uint32_t kMaxVertices = 1000000;
       constexpr uint32_t kMaxQuads = kMaxVertices / 4;
       constexpr uint32_t kVertexStride = 0x18;
-      constexpr double kFitTolerance = 0.05; // World units: the largest rigid fit residual of a group that is trusted
-      constexpr int32_t kRenderTypeIndexed = 5; // The type whose quads are listed by the handler (depth sorted)
+      constexpr double kFitTolerance = 0.05;
+      constexpr int32_t kRenderTypeIndexed = 5;
 
-      constexpr int64_t kMaxGroupAgeFrames = 60;   // Cross frame group records not touched for this long are purged
-      constexpr float kMaxRewindSeconds = 0.25f;   // A larger accumulated dt is not rewound (a hitch, or a gap in the group's history)
-      constexpr double kStaticTolerance = 0.002;   // World units: last frame's emitter transform still explains every quad this well, so the fit is skipped (float precision of the positions is well below it)
+      constexpr int64_t kMaxGroupAgeFrames = 60;
+      constexpr float kMaxRewindSeconds = 0.25f;
+      constexpr double kStaticTolerance = 0.002;
 
       using Vec3 = std::array<float, 3>;
-      using GroupKey = std::pair<uintptr_t, int32_t>; // Group, object id
+      using GroupKey = std::pair<uintptr_t, int32_t>;
 
       struct GroupKeyHash
       {
          size_t operator()(const GroupKey& key) const noexcept { return std::hash<uint64_t>()(static_cast<uint64_t>(key.first) * 0x9E3779B97F4A7C15ull ^ static_cast<uint64_t>(static_cast<uint32_t>(key.second))); }
       };
 
-      // A bitmap sprite's history key: (object id, order within the object in the frame)
       inline uint64_t BitmapKey(int32_t object, uint32_t order) { return (static_cast<uint64_t>(static_cast<uint32_t>(object)) << 32) | order; }
 
-      // A set of slot indices as a bitset (the slots launched since the previous Begin)
       struct SlotSet
       {
          std::vector<uint64_t> words;
@@ -100,7 +82,6 @@ namespace SS2SpriteHistory
          }
       };
 
-      // The emitter's rigid transform: world = R * local + t (R row major)
       struct Rigid
       {
          double r[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
@@ -122,31 +103,27 @@ namespace SS2SpriteHistory
          uint32_t quads;
          int32_t render_type;
          int32_t motion;
-         // The state of the slots when the quads were written (at Begin), what the fit and the rewind use. The simulation runs after Begin within the frame.
          int32_t live = 0;
          float gravity[3] = {};
          std::vector<float> pos, vel;
-         double dt_sum = 0.0;              // Sum of the ParticleUpdate dt between the previous Begin of this group and this one (0 if the previous Begin was not last frame)
-         SlotSet relaunched;               // The slots launched between the previous Begin and this one
-         int32_t prev_live = 0;            // The live count at the previous Begin (slots from it on are new particles), 0 if never seen or not seen last frame
+         double dt_sum = 0.0;
+         SlotSet relaunched;
+         int32_t prev_live = 0;
       };
 
-      // What ParticleUpdate / LaunchParticle did to a group since its last Begin (consumed there)
       struct Accum
       {
          double dt_sum = 0.0;
          SlotSet relaunched;
-         int64_t last_touched = 0; // Frame of the last update or launch (purged when old)
+         int64_t last_touched = 0;
       };
 
-      // The live count of a group at its last Begin, and the frame of that Begin
       struct BeginInfo
       {
          int32_t live = 0;
          int64_t frame = -1000000;
       };
 
-      // The camera basis of a pass: rows 4-6 .xyz of the "RenderView"
       struct Basis
       {
          bool valid = false;
@@ -159,7 +136,6 @@ namespace SS2SpriteHistory
          double gt_sum = 0.0, gt_max = 0.0;
       };
 
-      // What the group's fields hold when the snapshot reads them (POD, read by SEH guarded copies)
       struct GroupData
       {
          uintptr_t positions;
@@ -169,24 +145,20 @@ namespace SS2SpriteHistory
       };
 
       inline std::mutex mutex;
-      inline std::atomic<uintptr_t> batcher = 0; // The "darkWorldObjectRendererLocal", learned at its first upload
+      inline std::atomic<uintptr_t> batcher = 0;
       inline std::atomic<SS2MotionHistory::DeviceState*> camera_source = nullptr;
-      inline thread_local int32_t current_object = -1; // The object the engine is dispatching on this thread
+      inline thread_local int32_t current_object = -1;
       inline uint32_t frame = 0;
-      // Demand driven: the history is only built while the GPU side asked for it within the last "kWantedGraceFrames" frames (set by "NoteWanted()", which the sprite MV draw calls before "GetPrevPositions()").
-      // Lock free: the hooks (game threads) and the render thread both read it.
       inline constexpr int64_t kWantedGraceFrames = 120;
-      inline std::atomic<int64_t> frame_atomic = 0;                  // Mirror of "frame" for the lock free check
-      inline std::atomic<int64_t> last_wanted_frame = -1000000;      // Never wanted
-      inline std::atomic<bool> upload_skipped_inactive = false;      // This frame's upload was skipped (not wanted yet): the history built so far is incomplete
+      inline std::atomic<int64_t> frame_atomic = 0;
+      inline std::atomic<int64_t> last_wanted_frame = -1000000;
+      inline std::atomic<bool> upload_skipped_inactive = false;
       inline bool IsActive() { return frame_atomic.load(std::memory_order_relaxed) - last_wanted_frame.load(std::memory_order_relaxed) <= kWantedGraceFrames; }
 
-      // This frame's records, reset at present
       inline std::vector<BitmapRecord> bitmaps;
       inline std::unordered_map<int32_t, uint32_t> bitmap_orders;
       inline std::vector<GroupRecord> groups;
-      inline std::unordered_map<uintptr_t, std::vector<int32_t>> group_lists; // Type 5: the slot of each quad
-      // Emptied vectors of the previous frames' group records and lists, kept with their capacity so the hooks don't allocate per group per frame (all under "mutex")
+      inline std::unordered_map<uintptr_t, std::vector<int32_t>> group_lists;
       constexpr size_t kMaxPooledVectors = 256;
       inline std::vector<std::vector<float>> float_pool;
       inline std::vector<std::vector<int32_t>> slot_pool;
@@ -206,23 +178,18 @@ namespace SS2SpriteHistory
          if (v.capacity() != 0 && pool.size() < kMaxPooledVectors)
             pool.push_back(std::move(v));
       }
-      // Across frames: simulation since the group's last Begin, and the live count (and frame) of that Begin
       inline std::unordered_map<uintptr_t, Accum> accums;
       inline std::unordered_map<uintptr_t, BeginInfo> begin_info;
-      // History across frames
-      inline std::unordered_map<uint64_t, Vec3> centres_current, centres_previous;                       // Bitmap centres by "BitmapKey(object id, order)"
-      inline std::unordered_map<GroupKey, Rigid, GroupKeyHash> rigids_current, rigids_previous;           // Particle emitter transforms by (group, object id)
-      // The output
+      inline std::unordered_map<uint64_t, Vec3> centres_current, centres_previous;
+      inline std::unordered_map<GroupKey, Rigid, GroupKeyHash> rigids_current, rigids_previous;
       inline std::vector<float> prev_xyz;
       inline uint32_t prev_count = 0;
-      inline uint32_t snapshot_frame = 0xFFFFFFFF; // The frame "prev_xyz" belongs to
+      inline uint32_t snapshot_frame = 0xFFFFFFFF;
       inline bool snapshot_done = false;
       inline uint32_t uploads_this_frame = 0;
       inline Counters counters;
-      // Scratch, kept to avoid allocating every frame
       inline std::vector<float> current_xyz;
 #if DEVELOPMENT
-      // Ground truth: last frame's world quad centre of every (group, slot) and the live count of every group
       inline std::map<std::pair<uintptr_t, uint32_t>, Vec3> gt_current, gt_previous;
       inline std::unordered_map<uintptr_t, int32_t> live_current, live_previous;
 #endif
@@ -230,7 +197,6 @@ namespace SS2SpriteHistory
       inline safetyhook::MidHook upload_hook, list_hook, update_hook, launch_hook;
       inline safetyhook::InlineHook dispatch_hook, bitmap_hook, begin_hook;
 
-      // The reads below touch the game's memory, so they are in functions of their own with no C++ objects (required by __try)
       using SS2PEScan::SafeCopy;
       using SS2PEScan::SafeReadU32;
 
@@ -283,7 +249,6 @@ namespace SS2SpriteHistory
          return basis;
       }
 
-      // The camera of the world pass (the same choice as the motion fill): this frame's, and last frame's
       inline void ReadBases(Basis& current, Basis& previous)
       {
          SS2MotionHistory::DeviceState* const state = camera_source.load();
@@ -291,8 +256,6 @@ namespace SS2SpriteHistory
             return;
          SS2MotionHistory::Camera camera_current, camera_previous;
          {
-            // The per frame cameras (read at the first world draw and its value of last frame) come first: they are refreshed every frame, whereas a pass camera is only
-            // recorded by a pass that drew an eligible model or sprite (it can be several frames old, MV-3). The pass cameras are the fallback.
             const std::lock_guard lock(state->mutex);
             camera_current = state->current_camera.valid ? state->current_camera : state->pass_current[0];
             camera_previous = state->previous_camera.valid ? state->previous_camera : state->pass_previous[0];
@@ -301,17 +264,16 @@ namespace SS2SpriteHistory
          previous = BasisOf(camera_previous);
       }
 
-      // A camera facing offset (world) seen from the current camera, as it would be in the world seen from the previous one
       inline Vec3 PrevOffset(const Basis& current, const Basis& previous, const Vec3& o)
       {
          if (!current.valid || !previous.valid)
             return o;
          float v[3];
          for (int i = 0; i < 3; i++)
-            v[i] = o[0] * current.r[0][i] + o[1] * current.r[1][i] + o[2] * current.r[2][i]; // Row vector times the view rotation
+            v[i] = o[0] * current.r[0][i] + o[1] * current.r[1][i] + o[2] * current.r[2][i];
          Vec3 result;
          for (int i = 0; i < 3; i++)
-            result[i] = v[0] * previous.r[i][0] + v[1] * previous.r[i][1] + v[2] * previous.r[i][2]; // The transpose of the previous one (orthonormal)
+            result[i] = v[0] * previous.r[i][0] + v[1] * previous.r[i][1] + v[2] * previous.r[i][2];
          return result;
       }
 
@@ -324,7 +286,6 @@ namespace SS2SpriteHistory
          return centre;
       }
 
-      // The prev positions of the 4 vertices of a quad (the current positions are in "current_xyz")
       inline void EmitQuad(std::vector<float>& out, const std::vector<float>& current_xyz, uint32_t start, const Vec3& centre, const Vec3& prev_centre, const Basis& current_basis, const Basis& previous_basis)
       {
          for (uint32_t i = 0; i < 4; i++)
@@ -356,7 +317,7 @@ namespace SS2SpriteHistory
          return out;
       }
 
-      // Cyclic Jacobi eigen decomposition of a symmetric NxN matrix (a, row major, destroyed): eigenvalues in "w", eigenvectors as the columns of "v"
+      // Cyclic Jacobi eigendecomposition of symmetric NxN matrix a (destroyed); eigenvalues in w, eigenvectors as columns of v.
       template <int N>
       inline void JacobiEigen(double (&a)[N * N], double (&w)[N], double (&v)[N * N])
       {
@@ -381,13 +342,13 @@ namespace SS2SpriteHistory
                   const double tan_t = (theta >= 0.0 ? 1.0 : -1.0) / (std::fabs(theta) + std::sqrt(theta * theta + 1.0));
                   const double c = 1.0 / std::sqrt(tan_t * tan_t + 1.0);
                   const double s = tan_t * c;
-                  for (int k = 0; k < N; k++) // Columns p and q
+                  for (int k = 0; k < N; k++)
                   {
                      const double akp = a[k * N + p], akq = a[k * N + q];
                      a[k * N + p] = c * akp - s * akq;
                      a[k * N + q] = s * akp + c * akq;
                   }
-                  for (int k = 0; k < N; k++) // Rows p and q
+                  for (int k = 0; k < N; k++)
                   {
                      const double apk = a[p * N + k], aqk = a[q * N + k];
                      a[p * N + k] = c * apk - s * aqk;
@@ -406,18 +367,17 @@ namespace SS2SpriteHistory
             w[i] = a[i * N + i];
       }
 
-      // The middle eigenvalue of a symmetric 3x3 matrix (row major), closed form (the trigonometric solution): all that the collinearity test needs
       inline double MiddleEigenvalue3(const double (&a)[9])
       {
          const double q = (a[0] + a[4] + a[8]) / 3.0;
          const double off = a[1] * a[1] + a[2] * a[2] + a[5] * a[5];
          const double p2 = (a[0] - q) * (a[0] - q) + (a[4] - q) * (a[4] - q) + (a[8] - q) * (a[8] - q) + 2.0 * off;
          if (!(p2 > 0.0))
-            return q; // Multiple of the identity (or all zero)
+            return q;
          const double p = std::sqrt(p2 / 6.0);
          double b[9];
          for (int i = 0; i < 9; i++)
-            b[i] = (a[i] - ((i % 4) == 0 ? q : 0.0)) / p; // (A - qI) / p
+            b[i] = (a[i] - ((i % 4) == 0 ? q : 0.0)) / p;
          const double det = b[0] * (b[4] * b[8] - b[5] * b[7]) - b[1] * (b[3] * b[8] - b[5] * b[6]) + b[2] * (b[3] * b[7] - b[4] * b[6]);
          const double phi = std::acos((std::clamp)(det * 0.5, -1.0, 1.0)) / 3.0;
          const double largest = q + 2.0 * p * std::cos(phi);
@@ -425,9 +385,7 @@ namespace SS2SpriteHistory
          return 3.0 * q - largest - smallest;
       }
 
-      // Least squares rigid fit local -> centre over the quads (Horn's quaternion method: always a proper rotation, det = +1), all of them or only "indices" of them.
-      // False when there are fewer than 3 quads or the centred local cloud is (nearly) collinear (middle singular value <= 1e-4).
-      // "residual" is the largest distance between R * local + t and the quad centre.
+      // Least-squares rigid fit local -> centre via Horn's quaternion method (det = +1).
       inline bool FitRigid(const std::vector<Quad>& all_quads, const std::vector<uint32_t>* indices, Rigid& out, double& residual)
       {
          const size_t n = indices != nullptr ? indices->size() : all_quads.size();
@@ -468,7 +426,6 @@ namespace SS2SpriteHistory
                }
          }
          {
-            // The middle eigenvalue: a planar cloud (e.g. a flat launch area) still fixes the rotation, only a collinear one doesn't
             const double middle = MiddleEigenvalue3(cov);
             if (!(middle > 0.0) || std::sqrt(middle) <= 1e-4)
                return false;
@@ -523,7 +480,6 @@ namespace SS2SpriteHistory
          return true;
       }
 
-      // The largest distance between "m" applied to the local position and the quad centre, over all quads
       inline double MaxResidual(const Rigid& m, const std::vector<Quad>& quads)
       {
          double max_residual = 0.0;
@@ -542,7 +498,6 @@ namespace SS2SpriteHistory
       }
 
 #if DEVELOPMENT
-      // The rotation angle of R in degrees
       inline double RotationDegrees(const Rigid& m)
       {
          const double trace = m.r[0] + m.r[4] + m.r[8];
@@ -572,14 +527,13 @@ namespace SS2SpriteHistory
          }
       }
 
-      // Particle diagnostic: raw local state of slots 0..9 as of the last upload, and the ParticleUpdate calls since the last present
       struct SlotDiag
       {
          Vec3 pos;
          int32_t life;
       };
       inline std::map<std::pair<uintptr_t, uint32_t>, SlotDiag> diag_slots;
-      inline std::unordered_map<uintptr_t, std::pair<uint32_t, double>> diag_updates; // Calls, sum of dt (seconds)
+      inline std::unordered_map<uintptr_t, std::pair<uint32_t, double>> diag_updates;
 
       inline bool SafeReadLife(uintptr_t group, int32_t* out, int count)
       {
@@ -598,7 +552,6 @@ namespace SS2SpriteHistory
          }
       }
 
-      // Every 300 frames, for up to 3 groups: why the quad centres don't sit on the particle slots by one offset per group
       inline void LogGroupDiag(const GroupRecord& group, const std::vector<Quad>& quads, const std::vector<float>& current_xyz, const Rigid& fit, double residual, const char* state)
       {
          GroupDiag diag = {};
@@ -640,7 +593,6 @@ namespace SS2SpriteHistory
       }
 #endif
 
-      // The batcher's upload (rcx = batcher + 8): every vertex of the frame exists, the prev array is built here
       inline void OnUpload(safetyhook::Context& ctx)
       {
          if (!IsActive())
@@ -651,7 +603,6 @@ namespace SS2SpriteHistory
          const uintptr_t r = static_cast<uintptr_t>(ctx.rcx) - 8;
          Basis current_basis, previous_basis;
          ReadBases(current_basis, previous_basis);
-         // The re-expression of the billboard corners needs the camera of the world pass at the upload (read at the first world draw): if the upload ever precedes it, the corners stay as they are
          static std::atomic<bool> logged_invalid_basis = false;
          if (!current_basis.valid && !logged_invalid_basis.exchange(true))
             Log(reshade::log::level::warning, "no current camera at the batcher upload (it ran before the first world draw?): the corners of the camera facing quads are not re-expressed");
@@ -670,27 +621,25 @@ namespace SS2SpriteHistory
             prev_count = 0;
             return;
          }
-         // One strided read of the positions (the first 12 bytes of each vertex) straight into the persistent array
          current_xyz.resize(static_cast<size_t>(count) * 3);
          if (!SS2PEScan::SafeCopyStrided(current_xyz.data(), reinterpret_cast<const void*>(array), count, sizeof(float) * 3, kVertexStride))
          {
             prev_count = 0;
             return;
          }
-         prev_xyz.assign(current_xyz.begin(), current_xyz.end()); // Vertices without a tracked owner stay on their current position
+         prev_xyz.assign(current_xyz.begin(), current_xyz.end());
          prev_count = count;
          snapshot_frame = frame;
          snapshot_done = true;
          counters.vertices = count;
 
-         // Bitmap sprites
          for (const BitmapRecord& bitmap : bitmaps)
          {
             if (static_cast<uint64_t>(bitmap.start) + 4 > count)
                continue;
             counters.bitmaps++;
             if (bitmap.object < 0)
-               continue; // Added outside the object dispatch: its order key is not stable, so no history (previous = current)
+               continue;
             const Vec3 centre = QuadCentre(current_xyz, bitmap.start);
             const uint64_t key = BitmapKey(bitmap.object, bitmap.order);
             centres_current[key] = centre;
@@ -701,7 +650,6 @@ namespace SS2SpriteHistory
             EmitQuad(prev_xyz, current_xyz, bitmap.start, centre, it->second, current_basis, previous_basis);
          }
 
-         // Particle groups
          std::vector<Quad>& quads = quad_scratch;
 #if DEVELOPMENT
          uint32_t diag_groups = 0;
@@ -709,13 +657,11 @@ namespace SS2SpriteHistory
 #endif
          for (const GroupRecord& group : groups)
          {
-            // The slot state is the Begin time snapshot (the one the quads were written from), not the arrays as they are now
             if (group.live <= 0)
                continue;
             const uint32_t live = static_cast<uint32_t>(group.live);
             const std::vector<float>& positions_copy = group.pos;
             const std::vector<float>& velocities_copy = group.vel;
-            // A slot without particle history: launched since the previous Begin, or past the previous live count (emitted since)
             const auto no_history = [&](uint32_t slot) { return group.relaunched.Contains(slot) || static_cast<int32_t>(slot) >= group.prev_live; };
 
             const std::vector<int32_t>* list = nullptr;
@@ -725,13 +671,12 @@ namespace SS2SpriteHistory
                if (it != group_lists.end())
                   list = &it->second;
                else
-                  continue; // The quad order is the depth sorted list: without it the slot of a quad is unknown (pairing quad j with slot j would be wrong)
+                  continue;
             }
             counters.groups++;
             const uint32_t quad_count = list != nullptr ? (std::min)(group.quads, static_cast<uint32_t>(list->size())) : group.quads;
-            // Total dt of the updates since the previous Begin. With more than one update this is the same integrator over the sum: gravity makes it approximate
             const float dt = static_cast<float>(group.dt_sum);
-            // "[P+0x50]" is the group's motion (0 = immobile emitter), not the particles': SimRange integrates every slot except in mode 2, where velocity and gravity move the host object instead
+            // Motion mode 2 moves the host object instead of integrating particle slots.
             const bool rewind = group.motion != 2 && std::isfinite(dt) && dt > 0.f && dt <= kMaxRewindSeconds;
 
 #if DEVELOPMENT
@@ -810,8 +755,6 @@ namespace SS2SpriteHistory
             if (quads.empty())
                continue;
 
-            // The emitter transform of the group (the quads are in world space, the slots in the emitter's space): last frame's if it still explains every quad (a static emitter, no fit),
-            // else a rigid fit, else the previous rotation (or none) with a translation solved from the quads
             const GroupKey key{group.group, group.object};
             const auto previous_it = rigids_previous.find(key);
             Rigid transform;
@@ -820,7 +763,7 @@ namespace SS2SpriteHistory
             outlier_flags.assign(quads.size(), 0);
             uint32_t group_outliers = 0;
             bool trusted = false;
-            bool fit_exists = false; // A fit was possible (3 or more quads, not collinear), whether or not it was good
+            bool fit_exists = false;
             if (previous_it != rigids_previous.end() && (residual = MaxResidual(previous_it->second, quads)) <= kStaticTolerance)
             {
                transform = previous_it->second;
@@ -834,7 +777,6 @@ namespace SS2SpriteHistory
                   trusted = true;
                else
                {
-                  // A few quads can disagree with their slot (updated or relaunched between the vertex build and this read): refit on the others
                   Rigid trial = transform;
                   for (int iteration = 0; iteration < 3; iteration++)
                   {
@@ -874,7 +816,6 @@ namespace SS2SpriteHistory
             }
             if (!trusted)
             {
-               // No usable fit (fewer than 3 live quads, collinear, or a bad one): keep the previous rotation if there is one and solve only the translation, t = mean(centre - R * local)
                transform = Rigid{};
                if (previous_it != rigids_previous.end())
                   std::memcpy(transform.r, previous_it->second.r, sizeof(transform.r));
@@ -892,7 +833,6 @@ namespace SS2SpriteHistory
                state = previous_it != rigids_previous.end() ? "rotation kept" : "translation";
                if (fit_exists)
                {
-                  // A fit exists but disagrees with the slots (counted): trust the previous rotation only if it explains the quads, else a plain translation
                   counters.fit_bad++;
                   state = "bad";
                   if (residual > kFitTolerance)
@@ -954,7 +894,6 @@ namespace SS2SpriteHistory
          }
       }
 
-      // The type 5 quad handler (rcx = group, rdx = list: a dword count, then the slot of each quad in draw order)
       inline void OnList(safetyhook::Context& ctx)
       {
          const uintptr_t group = static_cast<uintptr_t>(ctx.rcx);
@@ -974,11 +913,10 @@ namespace SS2SpriteHistory
             return;
          const std::lock_guard lock(mutex);
          std::vector<int32_t>& stored = group_lists[group];
-         ReturnPooled(slot_pool, std::move(stored)); // A second list for the same group in one frame: the first one's storage is recycled
+         ReturnPooled(slot_pool, std::move(stored));
          stored = std::move(slots);
       }
 
-      // ParticleUpdate (rcx = group, xmm1 = dt in seconds)
       inline void OnUpdate(safetyhook::Context& ctx)
       {
          const uintptr_t group = static_cast<uintptr_t>(ctx.rcx);
@@ -1002,7 +940,6 @@ namespace SS2SpriteHistory
 #endif
       }
 
-      // LaunchParticle (rcx = group, edx = slot): the slot is a new particle, no history
       inline void OnLaunch(safetyhook::Context& ctx)
       {
          if (!IsActive())
@@ -1023,14 +960,12 @@ namespace SS2SpriteHistory
          ~ObjectScope() { current_object = saved; }
       };
 
-      // The object dispatch (ecx = object id)
       inline uint64_t DispatchDetour(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
       {
          const ObjectScope scope(static_cast<int32_t>(static_cast<uint32_t>(a1)));
          return dispatch_hook.call<uint64_t>(a1, a2, a3, a4, a5, a6);
       }
 
-      // The bitmap sprite add: the 4 vertices it allocates start at the batcher's vertex count before the call
       inline uint64_t BitmapDetour(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8)
       {
          if (!IsActive())
@@ -1043,12 +978,11 @@ namespace SS2SpriteHistory
          {
             const int32_t object = current_object;
             const std::lock_guard lock(mutex);
-            bitmaps.push_back({before, object, object >= 0 ? bitmap_orders[object]++ : 0u}); // Object -1 (outside the dispatch): recorded for the counters only, it gets no history
+            bitmaps.push_back({before, object, object >= 0 ? bitmap_orders[object]++ : 0u});
          }
          return result;
       }
 
-      // The particle group's begin (rcx = group): afterwards its quads' vertex range is known
       inline uint64_t BeginDetour(uint64_t a1)
       {
          const uint64_t result = begin_hook.call<uint64_t>(a1);
@@ -1066,7 +1000,6 @@ namespace SS2SpriteHistory
             record.quads = static_cast<uint32_t>(quads);
             record.render_type = render_type;
             record.motion = motion;
-            // Snapshot the slots now, right after the quads were written from them (the simulation step comes later in the frame)
             GroupData data = {};
             if (SafeReadGroupData(record.group, data) && data.positions != 0 && data.velocities != 0 && data.live > 0 && static_cast<uint32_t>(data.live) <= kMaxQuads)
             {
@@ -1094,8 +1027,6 @@ namespace SS2SpriteHistory
             const int64_t now = frame_atomic.load(std::memory_order_relaxed);
             Accum& accum = accums[record.group];
             BeginInfo& info = begin_info.try_emplace(record.group).first->second;
-            // Only a group that was Begin'd last frame (or earlier in this one) has a usable history: after a gap (culled, or a new group at a reused address) the simulation
-            // since its last Begin spans more than the previous camera does, and its slots are not those of the last Begin
             if (info.frame >= now - 1)
             {
                record.dt_sum = accum.dt_sum;
@@ -1118,7 +1049,6 @@ namespace SS2SpriteHistory
       };
    } // namespace Detail
 
-   // Once, from "OnInit()" (all builds). Any failure leaves every hook off.
    inline void Install()
    {
       static bool attempted = false;
@@ -1139,7 +1069,6 @@ namespace SS2SpriteHistory
          return;
       }
 
-      // Signatures of the function entries (rip relative displacements are wildcards)
       Detail::Target targets[7] = {
          {"batcher upload", "48 89 5C 24 10 48 89 6C 24 18 56 57 41 56 48 83 EC 30 8B 71 40 48 8B D9 8B 49 48 BF FF FF FF FF 3B CE", nullptr},
          {"object dispatch", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 50 49 8B F9 41 8B E8 44 8B F2 8B D9", nullptr},
@@ -1152,7 +1081,7 @@ namespace SS2SpriteHistory
       bool all_found = true;
       for (Detail::Target& target : targets)
       {
-         const size_t hits = SS2PEScan::Scan(text, target.signature, target.address, 2); // 2: only "exactly one" matters
+         const size_t hits = SS2PEScan::Scan(text, target.signature, target.address, 2);
          if (hits != 1)
          {
             Detail::Log(reshade::log::level::warning, std::format("signature of '{}' has {} hits (expected 1)", target.name, hits));
@@ -1191,7 +1120,6 @@ namespace SS2SpriteHistory
                       create_mid(Detail::list_hook, targets[4], &Detail::OnList) && create_mid(Detail::update_hook, targets[5], &Detail::OnUpdate) && create_mid(Detail::launch_hook, targets[6], &Detail::OnLaunch);
       if (!ok)
       {
-         // Take back whatever was installed (the destructors unhook)
          Detail::upload_hook = {};
          Detail::list_hook = {};
          Detail::update_hook = {};
@@ -1206,7 +1134,6 @@ namespace SS2SpriteHistory
       Detail::Log(reshade::log::level::info, std::format("{} hooks installed", installed));
    }
 
-   // Called from "OnPresent()": this frame's history becomes the previous one, the counters are published. The motion history is where the camera is read.
    inline void OnFramePresented(SS2MotionHistory::DeviceState* camera_source = nullptr)
    {
       if (g_hooks_installed == 0)
@@ -1214,8 +1141,6 @@ namespace SS2SpriteHistory
       if (camera_source != nullptr)
          Detail::camera_source.store(camera_source);
       const std::lock_guard lock(Detail::mutex);
-      // Not wanted (anymore), or this frame's upload was skipped because it wasn't wanted yet: drop every cross frame history, so a later reactivation never pairs a pre gap snapshot with a post gap one.
-      // The first active frame then has no history (zero object motion, "GetPrevPositions()" is false), the second one onwards pairs two consecutive complete frames.
       if (Detail::upload_skipped_inactive.exchange(false) || !Detail::IsActive())
       {
          Detail::snapshot_done = false;
@@ -1230,9 +1155,9 @@ namespace SS2SpriteHistory
          Detail::live_previous.clear();
 #endif
       }
-      if (Detail::snapshot_done) // No upload this frame keeps the last known history
+      if (Detail::snapshot_done)
       {
-         std::swap(Detail::centres_previous, Detail::centres_current); // (swapped, not moved: the maps keep their buckets, "current" is cleared below)
+         std::swap(Detail::centres_previous, Detail::centres_current);
          std::swap(Detail::rigids_previous, Detail::rigids_current);
 #if DEVELOPMENT
          Detail::gt_previous = std::move(Detail::gt_current);
@@ -1244,7 +1169,6 @@ namespace SS2SpriteHistory
       Detail::live_current.clear();
       Detail::diag_updates.clear();
 #endif
-      // Cross frame group records of groups that stopped being seen (destroyed, or far away for a long time) are dropped, so the maps don't grow with every group address ever used
       if (Detail::frame % 60 == 0)
       {
          const int64_t oldest = static_cast<int64_t>(Detail::frame) - Detail::kMaxGroupAgeFrames;
@@ -1259,7 +1183,7 @@ namespace SS2SpriteHistory
       Detail::rigids_current.clear();
       Detail::bitmaps.clear();
       Detail::bitmap_orders.clear();
-      for (Detail::GroupRecord& group : Detail::groups) // Recycle the records' and lists' storage for the next frame
+      for (Detail::GroupRecord& group : Detail::groups)
       {
          Detail::ReturnPooled(Detail::float_pool, std::move(group.pos));
          Detail::ReturnPooled(Detail::float_pool, std::move(group.vel));
@@ -1293,13 +1217,11 @@ namespace SS2SpriteHistory
 #endif
    }
 
-   // The GPU side wants the previous positions this frame (call before "GetPrevPositions()", at every eligible draw): keeps the history pipeline running
    inline void NoteWanted()
    {
       Detail::last_wanted_frame.store(Detail::frame_atomic.load(std::memory_order_relaxed), std::memory_order_relaxed);
    }
 
-   // For the GPU side: the vertex count of this frame's previous positions (what "CopyPrevPositions()" will write), false before this frame's upload. Lets the caller map its buffer first.
    inline bool PeekPrevPositionCount(uint32_t& out_vertex_count)
    {
       const std::lock_guard lock(Detail::mutex);
@@ -1309,7 +1231,6 @@ namespace SS2SpriteHistory
       return true;
    }
 
-   // Copies this frame's previous positions (xyz per vertex, 12 bytes each) straight into the caller's memory (a mapped buffer of at least "vertex_count" * 12 bytes). False if the history changed since the peek.
    inline bool CopyPrevPositions(void* destination, uint32_t vertex_count)
    {
       const std::lock_guard lock(Detail::mutex);
@@ -1319,19 +1240,18 @@ namespace SS2SpriteHistory
       return true;
    }
 
-   // For the GPU side: the previous world position (xyz per vertex, the batcher's vertex index) of this frame's vertices. False before this frame's upload.
    inline bool GetPrevPositions(std::vector<float>& out_xyz, uint32_t& out_vertex_count, uint64_t& out_frame)
    {
       const std::lock_guard lock(Detail::mutex);
       if (Detail::snapshot_frame != Detail::frame || Detail::prev_count == 0 || Detail::prev_xyz.size() < static_cast<size_t>(Detail::prev_count) * 3)
          return false;
-      out_xyz.assign(Detail::prev_xyz.begin(), Detail::prev_xyz.begin() + static_cast<size_t>(Detail::prev_count) * 3); // Into the caller's (persistent) vector: no allocation after the first frames
+      out_xyz.assign(Detail::prev_xyz.begin(), Detail::prev_xyz.begin() + static_cast<size_t>(Detail::prev_count) * 3);
       out_vertex_count = Detail::prev_count;
       out_frame = Detail::frame;
       return true;
    }
 
-#else // Without SafetyHook nothing is hooked
+#else
 
    inline void Install() {}
    inline void OnFramePresented(SS2MotionHistory::DeviceState* = nullptr) {}

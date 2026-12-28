@@ -8,10 +8,9 @@
 #include "Prism.hlsl"
 #include "PrismPrimaries.hlsl"
 
-#include "DevFlags.hlsl" // "IsBypassed()" and the development bypass bits
-#include "SDRTonemap.hlsl" // "SDRTonemapActive()" and "SDRTonemap()"
+#include "DevFlags.hlsl"
+#include "SDRTonemap.hlsl"
 
-// Decodes a gamma space color exactly like the display composition will ("POST_PROCESS_SPACE_TYPE" 0), for every "GAMMA_CORRECTION_TYPE"
 float3 DecodeLikeDisplayComposition(float3 color)
 {
 #if GAMMA_CORRECTION_RANGE_TYPE == 1
@@ -20,8 +19,7 @@ float3 DecodeLikeDisplayComposition(float3 color)
 	return ColorGradingLUTTransferFunctionOut(color, GAMMA_CORRECTION_TYPE);
 #endif
 }
-// The exact inverse of "DecodeLikeDisplayComposition()" (only for "GAMMA_CORRECTION_TYPE" 0 and 1, the others aren't invertible:
-// for those it's the plain gamma 2.2 encode, an approximation, so what the display composition decodes then is only close to "color")
+
 float3 EncodeLikeDisplayComposition(float3 color)
 {
 #if GAMMA_CORRECTION_TYPE >= 2
@@ -32,27 +30,19 @@ float3 EncodeLikeDisplayComposition(float3 color)
 	return ColorGradingLUTTransferFunctionIn(color, GAMMA_CORRECTION_TYPE, true);
 #endif
 }
-// Decodes the way the display composition does (see above), also the base of the HDR conversions below
+
 float3 DecodeForHDR(float3 color)
 {
 	return DecodeLikeDisplayComposition(color);
 }
 
-// Prism's anchors (scene referred, see "Prism.hlsl"). Both are shipped decisions: the input anchor is mid grey (0.18, linear), the output anchor sits
-// a hair below it (0.175, so mid grey lands slightly darker than the scene had it; Prism's own default is out = in). "PrismFlareScale" maps the
-// 0-1 "PrismFlare" slider to Prism's "deep_shadow"; "PrismShoulderStrength" is the compression strength Prism's (removed) anchored shoulder used, still a CreateResolved() argument.
 static const float PrismAnchorIn = 0.18;
 static const float PrismAnchorOut = 0.175;
 static const float PrismFlareScale = 0.1;
 static const float PrismShoulderStrength = 1.5;
 
-// The HDR display mode's scene (linear, the final composite's scene plus bloom) to HDR: the Prism tone mapper (scene referred, maps the scene to the display's
-// peak white), then the "UI_DRAW_TYPE" 2 scene scale, re-encoded so the display composition decodes back exactly these values.
-// "boostedShare" (0-1, the boost mask, see "WriteBoostMask()") is how much of the pixel the deliberate boosts above SDR white make up (only used by the debug view).
 float3 FinalSceneToHDRLinear(float3 linearColor, float boostedShare)
 {
-
-	// Uniform pick of the primaries set (0 = SS2, 1 = Prism default, 2 = high integration, 3 = low integration, anything else = SS2)
 	static const float3x3 insetSets[4] = { SS2_PRISM_INSET, PRISM_DEFAULT_INSET, PRISM_HIGH_INTEGRATION_INSET, PRISM_LOW_INTEGRATION_INSET };
 	static const float3x3 outsetSets[4] = { SS2_PRISM_OUTSET, PRISM_DEFAULT_OUTSET, PRISM_HIGH_INTEGRATION_OUTSET, PRISM_LOW_INTEGRATION_OUTSET };
 	static const float3x3 insetToXYZSets[4] = { SS2_PRISM_INSET_TO_XYZ, PRISM_DEFAULT_INSET_TO_XYZ, PRISM_HIGH_INTEGRATION_INSET_TO_XYZ, PRISM_LOW_INTEGRATION_INSET_TO_XYZ };
@@ -81,15 +71,12 @@ float3 FinalSceneToHDRLinear(float3 linearColor, float boostedShare)
 	return EncodeLikeDisplayComposition(linearColor);
 }
 
-// The game's scene, from the final composite (gamma space, vanilla SDR range plus what the upgraded buffers kept above it), to the output: SDR keeps the
-// original's clip (or the SDR Tonemap rolloff), HDR goes through "FinalSceneToHDRLinear()".
-// "linearScene" is the HDR scene when the caller already has it in linear ("hasLinear", then "gammaColor" isn't read in HDR): that skips an encode and a decode.
 float3 FinalSceneToHDR(float3 gammaColor, float3 linearScene, bool hasLinear, float boostedShare)
 {
 	float3 result;
-	if (LumaSettings.DisplayMode != 1) // SDR: none of the HDR processing
+	if (LumaSettings.DisplayMode != 1)
 	{
-		result = saturate(gammaColor); // The original's output: its 8 bit buffers clipped at SDR white
+		result = saturate(gammaColor);
 		if (SDRTonemapActive())
 			result = EncodeLikeDisplayComposition(SDRTonemap(DecodeForHDR(max(gammaColor, 0.0))));
 	}
@@ -100,7 +87,6 @@ float3 FinalSceneToHDR(float3 gammaColor, float3 linearScene, bool hasLinear, fl
 	return result;
 }
 
-// The boost mask (bound by the mod at t3 of the final composites, null when the boosts are off: then 0), read by UV as the scene may differ in size
 float LoadBoostMask(Texture2D<float> mask, float2 uv)
 {
 	uint width, height;
@@ -108,11 +94,7 @@ float LoadBoostMask(Texture2D<float> mask, float2 uv)
 	return mask.Load(int3(uv * float2(width, height), 0));
 }
 
-// Videos: 8 bit limited range Y'CbCr (sampled as UNORM, so code / 255) to gamma space R'G'B'.
-// The game's videos are Theora with an "undefined" color space in the header (Theora defines BT.601), but the HD ones were transcoded by ffmpeg
-// from BT.709 masters without a matrix conversion: decoded with BT.601, the Atari logo's red (Y'CbCr 63/108/240) comes out as 233/-28/14 (clipped
-// to a darker crimson), with BT.709 as 255/-1/12. Like video players do with untagged video, pick BT.709 above 576 lines and BT.601 below
-// (the 320x240 original intro measures closer to BT.601). The vanilla decode also used rounded coefficients and 16/256 and 128/256 offsets.
+// Limited-range 8-bit Y'CbCr to R'G'B': BT.709 for HD (>576p) and BT.601 for SD (untagged Theora videos).
 float3 VideoYCbCrToRGB(float3 ycbcr, bool hd)
 {
 	const float kr = hd ? 0.2126 : 0.299;
@@ -127,11 +109,7 @@ float3 VideoYCbCrToRGB(float3 ycbcr, bool hd)
 	return float3(r, g, b);
 }
 
-// HOST SIDE OPTION (on: main.cpp binds the linear clamp sampler at s2 for every bloom final composite draw with the Luma tonemap type, Luma Bloom or the game's bloom):
-// "SS2_BLOOM_LINEAR_SAMPLER" 1 makes "SampleBSplineBicubic()" use 4 bilinear fetches (the standard B-spline trick, the same result as the 16 loads up to the 8 bit
-// fractional weights of hardware bilinear filtering, with the same edge clamp) instead of 16 loads. The mod must then bind one linear clamp sampler at s2
-// of those draws (D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT, CLAMP u/v/w, no LOD bias or anisotropy, MaxLOD = D3D11_FLOAT32_MAX).
-// If the host can't create the sampler, s2 keeps what the game left (or D3D11's default, linear clamp, when null): there is no 16 load fallback at run time.
+// 1: 4 bilinear fetches via linear clamp sampler at s2 (bound by main.cpp); 0: 16 texel loads.
 #ifndef SS2_BLOOM_LINEAR_SAMPLER
 #define SS2_BLOOM_LINEAR_SAMPLER 1
 #endif
@@ -139,8 +117,7 @@ float3 VideoYCbCrToRGB(float3 ycbcr, bool hd)
 SamplerState uLumaLinearClampSampler : register(s2);
 #endif
 
-// Cubic B-spline upscale: smooth, no ringing. With the sampler path (the default, SS2_BLOOM_LINEAR_SAMPLER 1) it needs the linear clamp sampler at s2; with texel loads (0) it doesn't depend on the bound sampler.
-// The final composites' bloom sampler is POINT (measured), so sampling the half resolution Luma Bloom through it showed 2x2 pixel blocks.
+// Cubic B-spline upscale (the game's bloom sampler is POINT).
 float3 SampleBSplineBicubic(Texture2D<float4> tex, float2 uv)
 {
 	uint width, height;
@@ -194,17 +171,11 @@ float3 SampleBSplineBicubic(Texture2D<float4> tex, float2 uv)
 #endif
 }
 
-// Luma Bloom: replaces the game's bloom (added in gamma space) with the Luma pyramid bloom, added in linear.
-// "gammaScene" is the composite's scene texture, "lumaBloom" the sampled Luma Bloom (linear, built from the same scene). Returns the linear composite.
 float3 AddLumaBloomLinear(float3 gammaScene, float3 lumaBloom)
 {
 	return DecodeForHDR(gammaScene) + max(lumaBloom, 0.0) * LumaSettings.GameSettings.LumaBloomIntensity;
 }
 
-// The final composites' bloom, shared by all four variants: the game's bloom added to the scene (gamma space, scaled by "bloomScale"), or the Luma Bloom
-// (see "AddLumaBloomLinear()") when it's on, which replaces the game's bloom (its passes are skipped then, so the game's texture is never sampled).
-// Returns the gamma space composite. With "wantLinear" (the HDR display mode with Luma Bloom, which skips the gamma space round trip) and the Luma Bloom on,
-// the composite comes out in "linearScene" instead (and the return value is 0); otherwise "linearScene" is 0.
 #if TONEMAP_TYPE >= 1
 float3 ComposeFinalBloom(float3 scene, Texture2D<float4> bloomTex, Texture2D<float4> lumaBloomTex, float2 uv, float bloomScale, bool wantLinear, out float3 linearScene)
 {
@@ -225,7 +196,6 @@ float3 ComposeFinalBloom(float3 scene, Texture2D<float4> bloomTex, Texture2D<flo
 	}
 	else
 	{
-		// The game's bloom sampler is POINT, which showed the half resolution bloom as 2x2 blocks, so it's upscaled with "SampleBSplineBicubic()" instead
 		result = SampleBSplineBicubic(bloomTex, uv) * bloomScale + scene;
 	}
 	return result;

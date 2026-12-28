@@ -1,11 +1,9 @@
-// System Shock 2: 25th Anniversary Remaster - motion vector acceptance test (DEVELOPMENT only, see "mv_warp_test.h").
-// Warps last frame's scene by this frame's motion vectors and compares it with this frame's scene, in log luminance (exposure independent).
-// Output: x = error with the vectors, y = error without them, z = 1 valid (2 valid and an object moving independently of the camera, > 0.25 px) / 0.5 off screen (disocclusion) / 0 no vector written, w = vector length in pixels.
+// Development-only motion vector warp test (log-luminance error: x warped, y still, z status, w MV pixels).
 
 Texture2D<float4> currentScene : register(t0);
 Texture2D<float4> previousScene : register(t1);
-Texture2D<float2> motionVectors : register(t2); // UV space, previous minus current; >= 16384 where nothing wrote
-Texture2D<float> objectMotion : register(t3);   // Pixels a model moved beyond the camera's own motion (from the fill; stale where the view model drew after it)
+Texture2D<float2> motionVectors : register(t2);
+Texture2D<float> objectMotion : register(t3);
 SamplerState linearClampSampler : register(s0);
 RWTexture2D<float4> outputTexture : register(u0);
 

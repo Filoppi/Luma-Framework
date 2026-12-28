@@ -1,21 +1,6 @@
 #pragma once
 
-// Super resolution (DLSS and FSR 3, through Core's implementations) at the output resolution (DLAA / native AA). Runs once per frame right before the bloom
-// prefilter, which reads the scene: by then the scene colour, the motion vectors ("motion_vectors.h", "motion_fill.h") and the scene depth ("scene_depth.h")
-// are complete. The anti aliased image is copied back into the scene texture, so everything after (the prefilter, the final composite) reads it, and the
-// game's own SMAA is skipped (see "OnDrawOrDispatchSS2()"). Render size and output size are kept apart in the settings (a render scale would set them).
-// The jitter is only asked for while the upscaler actually runs (it ran last frame, or hasn't failed "kMaxFailedFrames" frames in a row): without a temporal
-// resolve a jittered image would shimmer. Every reason it doesn't run is logged once. It also doesn't run unless this frame's motion vectors were cleared and
-// filled (else it would get the sentinel, or an old frame's vectors, as motion): such a frame counts as one it didn't run.
-// The image it leaves in the scene texture may be deferred ("defer_copy"): the motion blur then reads the output directly, and the host copies it back
-// ("FlushOutput()") only if the blur didn't run.
-//
-// Conventions (Core: "motion vectors need positive values when moving towards the top left"):
-// - Motion vectors: "ss2.mv" is previous - current in UV space (unjittered), so the pixel scale is +width / +height (no flip).
-// - Jitter: "SS2Jitter::GetJitterPixels()" is the offset the image was shifted by (x right, y down, [-0.5, 0.5]), handed over as is.
-// The DEVELOPMENT toggles flip any of them live, to check them against the image if an upscaler ghosts.
-//
-// Threading: runs on the immediate context's thread (the upscalers need it), no mutex is held across a D3D call.
+// Native-resolution DLSS / FSR 3 super resolution pass (runs before bloom prefilter).
 
 #include <atomic>
 #include <cmath>
@@ -26,30 +11,27 @@ namespace SS2SR
    inline bool g_flip_jitter_y = false;
    inline bool g_flip_mv_x = false;
    inline bool g_flip_mv_y = false;
-   // Off by default: auto exposure on this gamma-encoded HDR input made DLSS overshoot for ~30 frames after sudden
-   // brightness changes (a light switching on), which Luma Bloom spread into a white flash. Exposure 1 / pre-exposure 1 is passed instead.
+   // Off by default: auto exposure on gamma-encoded HDR caused ~30-frame DLSS overshoot flashes after lighting changes.
    inline bool g_auto_exposure = false;
 
-   // The "sr.*" counters (MCP): totals since the start
    inline uint32_t g_draws = 0;
    inline uint32_t g_resets = 0;
    inline uint32_t g_failures = 0;
 
-   // Set when it ran this frame (any thread), reset at present
    inline std::atomic<bool> g_ran_this_frame = false;
    inline bool g_ran_last_frame = false;
-   inline uint32_t g_failed_frames = 0; // Frames in a row with a scene drawn where an upscaler was usable but didn't run (reset when it runs, or when none is usable)
-   inline bool g_jitter_wanted = false; // Set at present: the jitter request for the next frame (read by the host, which assigns every request in one place)
+   inline uint32_t g_failed_frames = 0;
+   inline bool g_jitter_wanted = false;
    inline constexpr uint32_t kMaxFailedFrames = 8;
 
    struct State
    {
-      ComPtr<ID3D11Texture2D> output; // The upscaler's output, same format and size as the scene
+      ComPtr<ID3D11Texture2D> output;
       ComPtr<ID3D11ShaderResourceView> output_srv;
-      bool copy_pending = false; // The output hasn't been copied into the scene texture yet (deferred, see "FlushOutput()")
+      bool copy_pending = false;
       UINT width = 0, height = 0;
-      uint64_t last_draw_frame = UINT64_MAX; // The game frame it last drew in
-      UINT last_width = 0, last_height = 0;  // The size of that draw (a change resets the history)
+      uint64_t last_draw_frame = UINT64_MAX;
+      UINT last_width = 0, last_height = 0;
       SR::Type last_type = SR::Type::None;
 
       void Release()
@@ -62,7 +44,6 @@ namespace SS2SR
       }
    };
 
-   // The upscaler to run on this device now, if it is initialized and supported
    inline SR::InstanceData* GetActiveInstance(DeviceData& device_data)
    {
       if (device_data.sr_type == SR::Type::None || device_data.sr_suppressed)
@@ -75,7 +56,6 @@ namespace SS2SR
 
    namespace Detail
    {
-      // Why Run did nothing, each logged once
       enum class BailOut : uint32_t
       {
          NoScene,
@@ -120,13 +100,11 @@ namespace SS2SR
       }
    } // namespace Detail
 
-   // The deferred output as a shader resource (null if the copy into the scene isn't pending this frame)
    inline ID3D11ShaderResourceView* GetPendingOutputSRV(const State& state)
    {
       return state.copy_pending ? state.output_srv.get() : nullptr;
    }
 
-   // Copies a deferred output into the scene texture if nothing else did (the host calls it after the motion blur, which writes the scene itself when it runs)
    inline void FlushOutput(ID3D11DeviceContext* native_device_context, State& state, ID3D11Resource* scene, bool consumed)
    {
       if (state.copy_pending && !consumed && scene && state.output)
@@ -134,10 +112,6 @@ namespace SS2SR
       state.copy_pending = false;
    }
 
-   // Once per frame, before the bloom prefilter draw. "scene" is the scene colour (R16G16B16A16_FLOAT), "depth_srv" the composited scene depth (null if it didn't
-   // run this frame), "motion_vectors" the "ss2.mv" texture, "motion_vectors_valid" whether this frame's vectors were cleared and filled, "frame" the game frame
-   // counter, "history" the camera history, "defer_copy" leaves the output in "state.output" (see "FlushOutput()"). The caller caches and restores the D3D state.
-   // Returns true if it ran (the anti aliased image is in the scene texture, or pending if deferred).
    inline bool Run(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data, State& state, ID3D11Resource* scene, ID3D11ShaderResourceView* depth_srv, ID3D11Resource* motion_vectors, bool motion_vectors_valid, const SS2MotionHistory::Camera& camera, const SS2MotionHistory::Camera& previous_camera, uint64_t frame, const SS2MotionHistory::DeviceState* history, bool defer_copy)
    {
       if (g_ran_this_frame.load())
@@ -186,14 +160,13 @@ namespace SS2SR
       const float vert_fov = row1y > 1e-6f ? 2.f * std::atan(1.f / row1y) : 0.f;
 
       const UINT output_width = scene_desc.Width, output_height = scene_desc.Height;
-      const UINT render_width = output_width, render_height = output_height; // Native for now (a render scale would set these, and the views' sizes)
+      const UINT render_width = output_width, render_height = output_height;
 
-      // The history can't be used on the first frame, after a gap (loading, menus: no scene was drawn), or when the size, the upscaler or the camera's history changed
       bool reset = device_data.force_reset_sr.exchange(false);
       reset |= state.last_draw_frame == UINT64_MAX || state.last_draw_frame + 1 != frame;
       reset |= state.last_width != output_width || state.last_height != output_height || state.last_type != device_data.sr_type;
       reset |= !previous_camera.valid;
-      reset |= history && SS2MotionHistory::IsCameraCut(*history); // A teleport or respawn: last frame's image and vectors say nothing about this one
+      reset |= history && SS2MotionHistory::IsCameraCut(*history);
 
       SR::SettingsData settings_data;
       settings_data.output_width = output_width;
@@ -201,8 +174,6 @@ namespace SS2SR
       settings_data.render_width = render_width;
       settings_data.render_height = render_height;
       settings_data.dynamic_resolution = false;
-      // The scene is gamma encoded with boosted values above 1 (see "DecodeForHDR()"), not linear. The flag is left on (values above 1 must not be clipped, and
-      // Dishonored 2's note says the DLSS flag only selects linear against gamma, which can't be judged without the game): A/B it live if the upscaler's highlights look off.
       settings_data.hdr = true;
       settings_data.inverted_depth = false;
       settings_data.mvs_jittered = false;
@@ -233,7 +204,6 @@ namespace SS2SR
 
       bool succeeded;
       {
-         // The scene is the bound render target (and can't be read while it is): the output merger is emptied for the upscaler (the caller puts it back after)
          native_device_context->OMSetRenderTargets(0, nullptr, nullptr);
          auto& implementation = sr_implementations[device_data.sr_type];
          implementation->UpdateSettings(instance, native_device_context, settings_data);
@@ -253,7 +223,7 @@ namespace SS2SR
       if (!succeeded)
       {
          g_failures++;
-         state.last_draw_frame = UINT64_MAX; // The history is not trusted next frame
+         state.last_draw_frame = UINT64_MAX;
          return Detail::Bail(Detail::BailOut::DrawFailed, "the upscaler's draw failed");
       }
       state.last_draw_frame = frame;
@@ -266,9 +236,6 @@ namespace SS2SR
       return true;
    }
 
-   // At present: whether an upscaler is selected and usable (returned), which the host turns into the requests of its inputs for the next frame (scene depth,
-   // motion vectors, and "g_jitter_wanted": the jitter only while it actually runs) and the mip bias. "world_seen": a scene was drawn this frame (menus, loading
-   // and videos are not failures of the upscaler).
    inline bool OnPresent(DeviceData& device_data, bool world_seen)
    {
       g_ran_last_frame = g_ran_this_frame.exchange(false);
@@ -283,7 +250,6 @@ namespace SS2SR
       {
          const int phases = sr_implementations[device_data.sr_type]->GetJitterPhases(device_data.GetSRInstanceData());
          SS2Jitter::g_phases_override = phases > 0 ? uint32_t(phases) : 0;
-         // Native resolution: -1 (the render height equals the output's)
          if (!custom_texture_mip_lod_bias_offset)
             device_data.texture_mip_lod_bias_offset = SR::GetMipLODBias(device_data.sr_type, float(device_data.output_resolution.y), float(device_data.output_resolution.y));
       }

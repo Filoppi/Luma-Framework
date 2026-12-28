@@ -1,25 +1,12 @@
 #pragma once
 
-// Per object motion blur: a compute shader port of Kino/Motion (MIT, https://github.com/keijiro/KinoMotion, see "Luma_SS2_MotionBlur.hlsl").
-// Passes: velocity setup -> TileMax -> NeighborMax -> reconstruction. Runs once per frame right before the bloom prefilter, after the super resolution:
-// by then the scene colour, the motion vectors ("motion_vectors.h", "motion_fill.h") and the scene depth with the view model mask ("scene_depth.h") are complete.
-// The result is copied back into the scene texture, so everything after (the prefilter, the final composite) reads it.
-// - Mode 1 (objects only): the camera's own motion, reprojected from the depth, is taken out of the vectors (the view model keeps its vectors, or turning would blur
-//   the weapon). Mode 2 (objects and camera): the vectors as they are.
-// - The OM is unbound for the dispatches (the motion vectors are a render target, the scene too); the caller restores every binding touched. The scene is read through
-//   its own shader resource view (a copy of it only if it can't have one); the blurred image goes to a mod texture and is copied back once.
-// - On a camera cut ("SS2MotionHistory::IsCameraCut()") the vectors of that frame are meaningless: no blur is applied (both strengths 0, so the passes are skipped).
-// - With the super resolution on, the scene is read from its output texture directly ("source_srv"): its copy into the scene texture is then skipped (see "SS2SR::FlushOutput()").
-// - The textures are released on the edge to inactive (see "OnPresent()").
-//
-// Threading: runs on the immediate context's thread, no mutex is held across a D3D call (the history and target are copied out first).
+// Per-object and camera motion blur (Kino/Motion / Jimenez compute shader port, see Luma_SS2_MotionBlur.hlsl).
 
 #include <algorithm>
 #include <atomic>
 
 namespace SS2MotionBlur
 {
-   // Defaults (init and the menu's reset buttons)
    inline constexpr int kDefaultMode = 1;
    inline constexpr float kDefaultShutter = 180.f;
    inline constexpr int kDefaultQuality = 1;
@@ -31,26 +18,25 @@ namespace SS2MotionBlur
    inline constexpr int kDefaultAlgorithm = 0;
    inline constexpr bool kDefaultCameraBlur = kDefaultMode == 2;
 
-   inline int g_mode = kDefaultMode;           // "MotionBlur": 0 off, 1 objects only, 2 objects and camera
-   inline bool g_camera_blur = kDefaultCameraBlur; // Menu only: the "Camera Blur" toggle's state, remembered while the motion blur is off (mode 2 when on)
-   inline float g_shutter = kDefaultShutter;  // "MotionBlurShutter": shutter angle in degrees (Kino's velocity scale is angle / 360)
-   inline int g_quality = kDefaultQuality;        // "MotionBlurQuality": index in "kSampleCounts"
-   inline bool g_frame_rate_independent = kDefaultFrameRateIndependent; // "MotionBlurFrameRateIndependent": the shutter follows the real frame time (as if at 60 fps)
-   inline float g_object_strength = kDefaultObjectStrength; // "MotionBlurObjectStrength" 0-4
-   inline float g_enemy_strength = kDefaultEnemyStrength;  // "MotionBlurEnemyStrength" 0-4: objects' strength on creature pixels (the character mask)
-   inline float g_camera_strength = kDefaultCameraStrength; // "MotionBlurCameraStrength" 0-2 (mode 2)
-   inline float g_max_radius = kDefaultMaxRadius;      // "MotionBlurMaxRadius": % of the screen height, 2-10
-   inline int g_algorithm = kDefaultAlgorithm;      // "MotionBlurAlgorithm": reconstruction filter, 0 Jimenez, 1 Kino/Motion (McGuire)
-   inline bool g_debug = false;     // DEVELOPMENT toggle "Motion Blur Debug": shows the velocity and the NeighborMax tiles
+   inline int g_mode = kDefaultMode; // 0: off, 1: objects only, 2: objects + camera
+   inline bool g_camera_blur = kDefaultCameraBlur;
+   inline float g_shutter = kDefaultShutter;
+   inline int g_quality = kDefaultQuality;
+   inline bool g_frame_rate_independent = kDefaultFrameRateIndependent;
+   inline float g_object_strength = kDefaultObjectStrength;
+   inline float g_enemy_strength = kDefaultEnemyStrength;
+   inline float g_camera_strength = kDefaultCameraStrength;
+   inline float g_max_radius = kDefaultMaxRadius; // % of screen height, 2-10
+   inline int g_algorithm = kDefaultAlgorithm;    // 0: Jimenez, 1: Kino/Motion (McGuire)
+   inline bool g_debug = false;
 
-   inline constexpr int kSampleCounts[] = {8, 16, 32, 64}; // Kino's sample count (its loop count is half of it)
+   inline constexpr int kSampleCounts[] = {8, 16, 32, 64};
    inline constexpr int kQualityCount = 4;
    inline constexpr float kReferenceFrameTime = 1.f / 60.f;
 
-   // The "mb.*" counters (MCP): the last finished frame's values
    inline uint32_t g_runs_frame = 0, g_runs_last_frame = 0;
-   inline uint32_t g_fps_factor_x100 = 100; // "mb.fps_factor_x100": the shutter's frame time factor
-   inline double g_frame_time = kReferenceFrameTime; // Smoothed present to present time, seconds
+   inline uint32_t g_fps_factor_x100 = 100;
+   inline double g_frame_time = kReferenceFrameTime;
    inline int64_t g_last_present_counter = 0;
 
    inline float GetFrameTimeFactor()
@@ -59,15 +45,13 @@ namespace SS2MotionBlur
    }
    inline float GetMaxRadiusPercent() { return (std::clamp)(g_max_radius, 2.f, 10.f); }
 
-   // Set by a run (any thread), reset at present
    inline std::atomic<bool> g_ran_this_frame = false;
 
    inline bool IsActive() { return g_mode > 0; }
 
-   // b0 as the shader reads it
    struct Constants
    {
-      SS2MotionFill::Reprojection reprojection; // The camera matrices, shared with the fill
+      SS2MotionFill::Reprojection reprojection;
       uint32_t size[2];
       uint32_t tile_count[2];
       float velocity_scale;
@@ -78,25 +62,25 @@ namespace SS2MotionBlur
       float enemy_strength;
       uint32_t debug_view;
       float time;
-      float depth_projection[4]; // A, B, C, D of depth = (A * z + B) / (C * z + D)
+      float depth_projection[4];
       float object_strength;
       float camera_strength;
-      float jitter_ndc[2];       // The NDC offset the scene depth was rasterised with (y up), see "Luma_SS2_MVFill.hlsl"
+      float jitter_ndc[2];
    };
    static_assert(sizeof(Constants) == 336, "b0 layout is fixed by the shader");
 
    struct State
    {
-      ComPtr<ID3D11ShaderResourceView> scene_srv; // A view of the scene texture itself
-      ComPtr<ID3D11Resource> scene_srv_resource;  // The texture it views (kept alive, so its address can't come back for another resource)
-      ComPtr<ID3D11Texture2D> scene_copy;         // Only when the scene can't be viewed: the scene before the blur
+      ComPtr<ID3D11ShaderResourceView> scene_srv;
+      ComPtr<ID3D11Resource> scene_srv_resource;
+      ComPtr<ID3D11Texture2D> scene_copy;
       ComPtr<ID3D11ShaderResourceView> scene_copy_srv;
-      ComPtr<ID3D11Texture2D> output; // The blurred scene
+      ComPtr<ID3D11Texture2D> output;
       ComPtr<ID3D11UnorderedAccessView> output_uav;
-      ComPtr<ID3D11Texture2D> velocity; // R16G16B16A16_FLOAT: xy velocity in pixels, z view space distance
+      ComPtr<ID3D11Texture2D> velocity;
       ComPtr<ID3D11UnorderedAccessView> velocity_uav;
       ComPtr<ID3D11ShaderResourceView> velocity_srv;
-      ComPtr<ID3D11Texture2D> tile_max; // R16G16_FLOAT, one texel per tile
+      ComPtr<ID3D11Texture2D> tile_max;
       ComPtr<ID3D11UnorderedAccessView> tile_max_uav;
       ComPtr<ID3D11ShaderResourceView> tile_max_srv;
       ComPtr<ID3D11Texture2D> neighbor_max;
@@ -105,7 +89,7 @@ namespace SS2MotionBlur
       ComPtr<ID3D11Buffer> constants;
       ComPtr<ID3D11SamplerState> sampler;
       UINT width = 0, height = 0, tile_size = 0, tiles_x = 0, tiles_y = 0;
-      float max_percent = 0.f; // The maximum blur radius the tiles were sized for
+      float max_percent = 0.f;
       bool logged_failure = false;
       bool logged_inverse = false;
 
@@ -122,7 +106,6 @@ namespace SS2MotionBlur
          reshade::log::message(level, ("[SS2 Motion Blur] " + text).c_str());
       }
 
-      // A texture with the views asked for (any of them can be null)
       inline bool CreateTexture(ID3D11Device* native_device, DXGI_FORMAT format, UINT width, UINT height, UINT bind_flags, ComPtr<ID3D11Texture2D>& texture, ComPtr<ID3D11ShaderResourceView>* srv, ComPtr<ID3D11UnorderedAccessView>* uav)
       {
          const CD3D11_TEXTURE2D_DESC desc(format, width, height, 1, 1, bind_flags);
@@ -135,19 +118,17 @@ namespace SS2MotionBlur
          return true;
       }
 
-      // The tile textures for the maximum blur radius (the only textures that depend on it)
       inline bool CreateTiles(ID3D11Device* native_device, State& target, UINT tiles_x, UINT tiles_y)
       {
          const UINT srv_uav = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
          return CreateTexture(native_device, DXGI_FORMAT_R16G16_FLOAT, tiles_x, tiles_y, srv_uav, target.tile_max, std::addressof(target.tile_max_srv), std::addressof(target.tile_max_uav)) && CreateTexture(native_device, DXGI_FORMAT_R16G16_FLOAT, tiles_x, tiles_y, srv_uav, target.neighbor_max, std::addressof(target.neighbor_max_srv), std::addressof(target.neighbor_max_uav));
       }
 
-      // The textures for a scene size (recreated on a size change), the tile textures for a blur radius (recreated on a change of the radius)
       inline bool EnsureResources(ID3D11Device* native_device, State& state, UINT width, UINT height)
       {
          const float max_percent = GetMaxRadiusPercent();
          const UINT max_blur_pixels = (std::max)(UINT(height * max_percent / 100.f), 1u);
-         const UINT tile_size = ((max_blur_pixels - 1) / 8 + 1) * 8; // A multiple of 8, larger than the maximum blur
+         const UINT tile_size = ((max_blur_pixels - 1) / 8 + 1) * 8;
          const UINT tiles_x = (width + tile_size - 1) / tile_size;
          const UINT tiles_y = (height + tile_size - 1) / tile_size;
          const bool full_ok = state.output && state.velocity && state.width == width && state.height == height && state.constants && state.sampler;
@@ -156,7 +137,6 @@ namespace SS2MotionBlur
 
          if (full_ok)
          {
-            // Only the radius changed: the tile textures alone are rebuilt
             State tiles;
             if (!CreateTiles(native_device, tiles, tiles_x, tiles_y))
             {
@@ -214,8 +194,6 @@ namespace SS2MotionBlur
          return true;
       }
 
-      // The scene colour as a shader resource: a view of the scene texture itself when it can have one without risk (a texture without the UAV bind flag can't be
-      // bound as a UAV, and its render target binding is removed for the passes), else a copy of it (made by the caller). Null for the copy.
       inline ID3D11ShaderResourceView* EnsureSceneSRV(ID3D11Device* native_device, State& state, ID3D11Resource* scene, const D3D11_TEXTURE2D_DESC& scene_desc)
       {
          if (state.scene_srv && state.scene_srv_resource.get() == scene)
@@ -232,7 +210,6 @@ namespace SS2MotionBlur
          return state.scene_srv.get();
       }
 
-      // The fallback copy of the scene (created on first use, kept with the size)
       inline bool EnsureSceneCopy(ID3D11Device* native_device, State& state, UINT width, UINT height)
       {
          if (state.scene_copy && state.scene_copy_srv)
@@ -243,12 +220,8 @@ namespace SS2MotionBlur
       }
    } // namespace Detail
 
-   // Runs the blur once per frame. "scene": the scene colour (R16G16B16A16_FLOAT), "source_srv": the image to blur if it isn't in the scene texture yet (the upscaler's
-   // output, same size and format; null: the scene itself), "cs": the 4 passes' compute shaders (velocity, TileMax, NeighborMax, reconstruction), "frame": the game frame
-   // counter. The caller caches and restores the D3D state. Returns whether the blurred image is in the scene texture.
    inline bool Run(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, SS2MotionHistory::DeviceState& history, SS2MotionVectors::State& mv_state, SS2SceneDepth::State& depth_state, State& state, ID3D11Resource* scene, ID3D11ShaderResourceView* source_srv, ID3D11ComputeShader* const (&cs)[4], uint64_t frame)
    {
-      // Nothing may read the motion vector target unless this frame's sentinel clear happened (else it holds an old frame)
       if (!IsActive() || !SS2MotionVectors::IsActive() || !mv_state.sentinel_cleared.load(std::memory_order_relaxed) || g_ran_this_frame.load() || !scene || !cs[0] || !cs[1] || !cs[2] || !cs[3])
          return false;
       if (native_device_context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
@@ -257,9 +230,9 @@ namespace SS2MotionBlur
       ID3D11ShaderResourceView* const depth_srv = SS2SceneDepth::GetSceneDepthSRV(depth_state);
       if (!depth_srv)
          return false;
-      ID3D11ShaderResourceView* const mask_srv = SS2SceneDepth::GetViewModelMaskSRV(depth_state); // Null: no view model pixels known
+      ID3D11ShaderResourceView* const mask_srv = SS2SceneDepth::GetViewModelMaskSRV(depth_state);
 
-      ComPtr<ID3D11ShaderResourceView> mv_srv, character_mask_srv; // The mask is null if it couldn't be made: no creature gets its own strength
+      ComPtr<ID3D11ShaderResourceView> mv_srv, character_mask_srv;
       UINT mv_width, mv_height;
       {
          const std::lock_guard lock(mv_state.mutex);
@@ -281,12 +254,10 @@ namespace SS2MotionBlur
       if (!Detail::EnsureResources(native_device, state, scene_desc.Width, scene_desc.Height))
          return false;
 
-      // The cameras of pass 0 (the world's), as the motion vector fill takes them
       SS2MotionHistory::Camera current, previous;
       if (!SS2MotionFill::Detail::SelectCameras(history, current, previous))
          return false;
-      const bool camera_cut = SS2MotionHistory::IsCameraCut(history); // Not under the history's lock (it may take it)
-      // A camera cut has no meaningful motion (a teleport, a level load without a gap): no blur that frame. Both strengths 0 leave the image as it is: nothing to do.
+      const bool camera_cut = SS2MotionHistory::IsCameraCut(history);
       const float object_strength = camera_cut ? 0.f : (std::clamp)(g_object_strength, 0.f, 4.f);
       const float enemy_strength = camera_cut ? 0.f : (std::clamp)(g_enemy_strength, 0.f, 4.f);
       const float camera_strength = g_mode == 2 && !camera_cut ? (std::clamp)(g_camera_strength, 0.f, 2.f) : 0.f;
@@ -311,8 +282,7 @@ namespace SS2MotionBlur
       constants.loop_count = float((std::clamp)(sample_count / 2, 1, 64));
       constants.tile_size = state.tile_size;
       constants.debug_view = g_debug ? 1 : 0;
-      constants.time = float(frame % 64) * (1.f / 60.f); // Moves the noise every frame, small values keep its precision
-      // Projection rows 2 and 3 of the world camera (clip = sum of view space components * rows), as the scene depth composite reads them
+      constants.time = float(frame % 64) * (1.f / 60.f);
       constants.depth_projection[0] = current.rows[2][2];
       constants.depth_projection[1] = current.rows[3][2];
       constants.depth_projection[2] = current.rows[2][3];
@@ -321,7 +291,6 @@ namespace SS2MotionBlur
       constants.enemy_strength = enemy_strength;
       constants.camera_strength = camera_strength;
       {
-         // The depth was rasterised shifted by the jitter (NDC y up): pixel offset 2 * x / width, -2 * y / height
          float jitter_x, jitter_y;
          SS2Jitter::GetJitterPixels(jitter_x, jitter_y);
          constants.jitter_ndc[0] = 2.f * jitter_x / float(state.width);
@@ -329,7 +298,6 @@ namespace SS2MotionBlur
       }
       native_device_context->UpdateSubresource(state.constants.get(), 0, nullptr, &constants, 0, 0);
 
-      // The image to blur as a shader resource: the upscaler's output if given, else the scene's own view, else a copy of the scene
       ID3D11ShaderResourceView* scene_srv = source_srv ? source_srv : Detail::EnsureSceneSRV(native_device, state, scene, scene_desc);
       if (!scene_srv)
       {
@@ -341,7 +309,6 @@ namespace SS2MotionBlur
 
       g_ran_this_frame = true;
       {
-         // The scene and the motion vectors are bound render targets (and can't be read while they are): the output merger is emptied (the caller puts it back after)
          native_device_context->OMSetRenderTargets(0, nullptr, nullptr);
 
          ID3D11Buffer* const constants_buffer = state.constants.get();
@@ -349,7 +316,6 @@ namespace SS2MotionBlur
          native_device_context->CSSetConstantBuffers(0, 1, &constants_buffer);
          native_device_context->CSSetSamplers(0, 1, &sampler);
 
-         // One pass: "srvs" bound at t0-t6, "uav" at u0
          auto dispatch = [&](int pass, [[maybe_unused]] const char* name, ID3D11ShaderResourceView* const (&srvs)[7], ID3D11UnorderedAccessView* uav, UINT groups_x, UINT groups_y)
          {
             native_device_context->CSSetShader(cs[pass], nullptr, 0);
@@ -380,8 +346,6 @@ namespace SS2MotionBlur
       return true;
    }
 
-   // At present: the frame's counters are published, the per frame flag reset, the textures released on the edge to inactive (they pin the game's scene texture
-   // and are at full resolution). The inputs the blur needs (motion vectors, scene depth, view model mask) are requested by the host, see "SS2Game::OnPresent()".
    inline void OnPresent(State& state)
    {
       static bool was_active = false;
@@ -396,7 +360,7 @@ namespace SS2MotionBlur
       if (g_last_present_counter != 0 && frequency.QuadPart > 0)
       {
          const double dt = double(counter.QuadPart - g_last_present_counter) / double(frequency.QuadPart);
-         if (dt > 0.0 && dt < 1.0) // Longer gaps (loading, menus) say nothing about the frame rate
+         if (dt > 0.0 && dt < 1.0)
             g_frame_time += (dt - g_frame_time) * 0.05;
       }
       g_last_present_counter = counter.QuadPart;

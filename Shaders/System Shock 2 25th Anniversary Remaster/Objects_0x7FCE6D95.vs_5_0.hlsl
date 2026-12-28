@@ -1,8 +1,4 @@
-// System Shock 2: 25th Anniversary Remaster - Dark model vertex shader, enhanced skinned characters (DarkEMMModel: 4 weighted bones with bind offsets and
-// shape keys). A faithful translation of the original (0x7FCE6D95): with "ENABLE_SS2_MOTION_VECTORS 0" (and SS2_MV_VANILLA_DIFF_ONLY) it compiles to the same instructions.
-// Luma: it also outputs the vertex's world position of the previous frame (PREVWORLDPOS0), from the previous draw command (shape key weights),
-// nodes and bind offsets of the same object (t8, t9, t10, t11), for the motion vectors written by the object pixel shaders. Objects without
-// history output the current one.
+// Dark model VS: enhanced skinned characters (DarkEMMModel, 0x7FCE6D95), with previous-frame world position output for motion vectors.
 #include "Includes/DarkModelVS.hlsl"
 
 StructuredBuffer<float4> quatArray : register(t3);

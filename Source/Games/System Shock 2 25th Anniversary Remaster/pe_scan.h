@@ -1,11 +1,6 @@
 #pragma once
 
-// Helpers for finding code in a loaded PE image (the game's main module): find a section by name, scan a byte pattern with wildcards inside a range, and
-// copy memory of the game with SEH protection. Header only, no state, no D3D or ReShade dependency.
-//
-// A pattern is written as hex bytes separated by spaces, "??" (or "?") is a wildcard: "48 89 5C 24 ?? 57". The scan looks for the first non wildcard byte with
-// memchr and only compares the rest at those positions, and a read fault inside the range (a decommitted page) ends the scan instead of crashing.
-// The functions with "__try" use no C++ objects with destructors (a requirement of SEH), they take raw pointers.
+// PE section lookup, wildcard byte pattern scanning, and SEH-guarded memory reads.
 
 #include <Windows.h>
 
@@ -22,17 +17,15 @@ namespace SS2PEScan
       size_t size = 0;
    };
 
-   // A parsed pattern: "mask[i]" is 0xFF for a byte that must match, 0 for a wildcard
    struct Pattern
    {
       std::vector<uint8_t> bytes;
       std::vector<uint8_t> mask;
-      size_t anchor = 0; // Index of the first non wildcard byte (the one memchr looks for)
+      size_t anchor = 0;
 
       bool Empty() const { return bytes.empty(); }
    };
 
-   // memcpy that returns false instead of faulting when the source (or the destination) is not readable (writable)
    inline bool SafeCopy(void* destination, const void* source, size_t size)
    {
       __try
@@ -46,7 +39,6 @@ namespace SS2PEScan
       }
    }
 
-   // Reads "count" elements of "element_size" bytes spaced "stride" apart, packed into "destination" (count * element_size bytes)
    inline bool SafeCopyStrided(void* destination, const void* source, size_t count, size_t element_size, size_t stride)
    {
       __try
@@ -74,7 +66,6 @@ namespace SS2PEScan
 
    namespace Detail
    {
-      // The PE walk, on raw pointers only (SEH). The headers are validated before anything is dereferenced through them.
       inline bool FindSectionRaw(const uint8_t* base, const char* name, const uint8_t** out_begin, size_t* out_size)
       {
          __try
@@ -103,7 +94,6 @@ namespace SS2PEScan
          }
       }
 
-      // Counts the matches of bytes/mask (length bytes) in [begin, begin + size), the first one in "first" (null if none). A read fault ends the scan (the matches so far are kept).
       inline size_t ScanRaw(const uint8_t* begin, size_t size, const uint8_t* bytes, const uint8_t* mask, size_t length, size_t anchor, size_t max_hits, const uint8_t** first)
       {
          size_t hits = 0;
@@ -113,9 +103,9 @@ namespace SS2PEScan
          __try
          {
             const uint8_t anchor_byte = bytes[anchor];
-            const uint8_t* const last_start = begin + (size - length); // The last position a match can start at
+            const uint8_t* const last_start = begin + (size - length);
             const uint8_t* search = begin + anchor;
-            const uint8_t* const search_end = last_start + anchor + 1; // One past the last anchor position
+            const uint8_t* const search_end = last_start + anchor + 1;
             while (search < search_end && hits < max_hits)
             {
                const uint8_t* found = static_cast<const uint8_t*>(memchr(search, anchor_byte, static_cast<size_t>(search_end - search)));
@@ -137,7 +127,6 @@ namespace SS2PEScan
       }
    } // namespace Detail
 
-   // The section "name" (up to 8 characters, e.g. ".text") of a loaded module (the module's base address, e.g. "GetModuleHandleW(nullptr)"). False if the headers are not a x64 PE or the section is missing.
    inline bool FindSection(const void* module_base, const char* name, Section& out)
    {
       out = Section{};
@@ -152,7 +141,6 @@ namespace SS2PEScan
       return true;
    }
 
-   // "48 89 ?? 5C": hex bytes, "??" or "?" is a wildcard. False (empty pattern) if the text is malformed or has no fixed byte.
    inline bool ParsePattern(const char* signature, Pattern& out)
    {
       out = Pattern{};
@@ -211,7 +199,6 @@ namespace SS2PEScan
       return true;
    }
 
-   // The number of matches of the pattern in the range (stopping at "max_hits"), the first one in "first" (null if none)
    inline size_t Scan(const uint8_t* begin, size_t size, const Pattern& pattern, const uint8_t*& first, size_t max_hits = SIZE_MAX)
    {
       first = nullptr;
@@ -225,7 +212,6 @@ namespace SS2PEScan
       return Scan(range.begin, range.size, pattern, first, max_hits);
    }
 
-   // Parses and scans in one go (0 hits for a malformed signature)
    inline size_t Scan(const Section& range, const char* signature, const uint8_t*& first, size_t max_hits = SIZE_MAX)
    {
       first = nullptr;

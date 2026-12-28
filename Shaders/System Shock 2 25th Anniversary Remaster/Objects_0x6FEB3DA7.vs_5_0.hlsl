@@ -1,15 +1,9 @@
-// System Shock 2: 25th Anniversary Remaster - Dark model vertex shader, rigid/jointed objects (DarkMDModel with shape keys): doors, items, weapons...
-// A faithful translation of the original (0x6FEB3DA7): with "ENABLE_SS2_MOTION_VECTORS 0" (and SS2_MV_VANILLA_DIFF_ONLY) it compiles to the same instructions.
-// Luma: it also outputs the vertex's world position of the previous frame (PREVWORLDPOS0), from the previous draw commands, nodes and shape key
-// weights of the same object (t8, t9, t11), for the motion vectors written by the object pixel shaders. Objects without history output the current one.
+// Dark model VS: rigid/jointed objects (DarkMDModel, 0x6FEB3DA7), with previous-frame world position output for motion vectors.
 #include "Includes/DarkModelVS.hlsl"
 
 StructuredBuffer<float4x4> normalNodesArray : register(t3);
 
 #if ENABLE_SS2_MOTION_VECTORS
-// The vertex's world position of the previous frame (same skinning as below, previous draw command and nodes).
-// "currentOffsetPosition" is this frame's shape key offset of the vertex: when the previous draw command has the same shape key parameters (uniform per
-// draw, the common case) it is reused instead of loading and blending the shape keys a second time.
 float3 PreviousWorldPosition(int prevIndex, float3 position, uint nTransformID, uint shapeKeyIndex, float3 currentOffsetPosition)
 {
 	const darkMDDrawCmd_s cmd = prevDrawCommandsArray[prevIndex];

@@ -1,7 +1,4 @@
-// System Shock 2: 25th Anniversary Remaster - sprite and particle motion vectors (see "sprite_motion_vectors.h").
-// The game's DarkWS shaders (VS 0x9A7F695E; PS 0x3D545ECB alpha test off, 0x56F299D6 alpha test on) plus the motion vector output: the batcher's vertices are
-// already in world space, a second vertex stream (slot 1, PREVPOS) holds where each one was last frame. Same colour output as the game's shaders.
-// Entry points: "sprite_vs", "sprite_ps" (SS2_SPRITE_ALPHATEST 0 or 1).
+// Sprite and particle motion vectors (DarkWS VS 0x9A7F695E + PS 0x3D545ECB / 0x56F299D6 with PREVPOS stream and SV_Target1).
 
 #include "Includes/SS2MotionVectors.hlsl"
 
@@ -9,7 +6,6 @@
 #define SS2_SPRITE_ALPHATEST 0
 #endif
 
-// The game's RenderView (rows 0-3 projection, 4-7 view, as its VS reads them)
 cbuffer RenderView : register(b0)
 {
 	float4 ViewRows[8];

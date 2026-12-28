@@ -1,15 +1,12 @@
-// System Shock 2: 25th Anniversary Remaster - full scene depth (see "scene_depth.h").
-// The depth buffer at the end of the scene only holds the first person view model (the game clears the depth before drawing it). Pixels it wrote (depth < 1)
-// are converted from the view model's projection to the world's along the same view space z and patched into the world depth saved before the clear, in place:
-// every other pixel keeps the saved value. Without a saved world depth this frame the host copied the current depth over it, so only the mask is left to write.
+// Composites view-model depth (converted to world projection) into saved world depth and writes the view-model mask.
 
 Texture2D<float> currentDepth : register(t0);
-RWTexture2D<float> sceneDepth : register(u0);          // The saved world depth (patched in place)
-RWTexture2D<unorm float> viewModelMask : register(u1); // 1 where the view model drew (its depth was converted), for the motion blur (see "motion_blur.h"). Written if WriteMask
+RWTexture2D<float> sceneDepth : register(u0);
+RWTexture2D<unorm float> viewModelMask : register(u1);
 
 cbuffer SceneDepthConstants : register(b0)
 {
-	float4 ViewModelProjection; // x, y, z, w: A, B, C, D of z_clip = A * z + B, w_clip = C * z + D (view space z)
+	float4 ViewModelProjection;
 	float4 WorldProjection;
 	uint2 Size;
 	uint HasWorld;

@@ -1,10 +1,6 @@
 #pragma once
 
-// Sub-pixel camera jitter (Halton 2,3) for the DLSS/FSR consumer ("super_resolution.h"). Only the GPU copy of the game's "RenderView" constant buffer (VS cb0) is jittered,
-// in "motion_history.h" where its writes are redirected: the CPU shadow keeps the game's unjittered values, so every motion vector path stays unjittered.
-// Rows 0-3 are the projection (clip = sum over view space components k of viewPos[k] * row_k): adding ndc * row_k.w to row_k.xy shifts the clip position by
-// ndc * clip.w, a constant NDC shift after the divide. Only perspective projections (row2.w == -1, row3.w == 0) are touched, never the HUD's orthographic one.
-// Row 52.w = view width and row 53.x = view height (pixels) of the write being patched.
+// Halton (2,3) camera jitter applied to the GPU copy of RenderView (VS cb0) so CPU motion vector history stays unjittered.
 
 #include <atomic>
 #include <cmath>
@@ -12,13 +8,12 @@
 
 namespace SS2Jitter
 {
-   inline std::atomic<bool> g_requested = false; // Set at present by the host (from "SS2SR::g_jitter_wanted") while the super resolution actually runs ("super_resolution.h")
-   inline bool g_toggle = false;    // DEVELOPMENT "MV Jitter": jitter without an upscaler makes the image shake
-   inline uint32_t g_phases_override = 0; // The upscaler's own phase count (0 = the NVIDIA formula below)
-   inline float g_fallback_width = 0.f; // The scene size, used if the view size rows of a write are unusable
+   inline std::atomic<bool> g_requested = false;
+   inline bool g_toggle = false;
+   inline uint32_t g_phases_override = 0;
+   inline float g_fallback_width = 0.f;
    inline float g_fallback_height = 0.f;
 
-   // The "jitter.*" counters (MCP): the last finished frame's values
    inline uint32_t g_patched_writes_last_frame = 0;
    inline uint32_t g_skipped_ortho_last_frame = 0;
    inline uint32_t g_index_last_frame = 0;
@@ -36,19 +31,16 @@ namespace SS2Jitter
    inline bool IsActive() { return g_requested.load(std::memory_order_relaxed) || g_toggle; }
 
    inline uint32_t GetJitterPhases() { return g_current.phases; }
-   // This frame's offset in pixels ([-0.5, 0.5], x right, y down). The NDC shift (y up) of a view is 2 * x / width and -2 * y / height.
+   // Pixel offset in [-0.5, 0.5] (x right, y down).
    inline void GetJitterPixels(float& x, float& y) { x = g_current.pixels[0]; y = g_current.pixels[1]; }
 
-   // The NVIDIA suggested count: 8 * (output height / render height)^2 (8 at native resolution)
    inline uint32_t ComputePhases()
    {
       if (g_phases_override > 0)
          return g_phases_override;
-      // Native resolution (render height = output height): the ratio is 1
       return uint32_t((std::max)(std::lrintf(float(SR::GetDefaultJitterPhases())), 1l));
    }
 
-   // Per presented frame. The offset is computed from the pixel offset and the view size at patch time (the view size is per write).
    inline void OnPresent(float scene_width, float scene_height)
    {
       g_patched_writes_last_frame = g_patched_writes.exchange(0);
@@ -72,7 +64,7 @@ namespace SS2Jitter
       g_index_last_frame = index;
    }
 
-   // "rows" = rows 0-3 of a RenderView write (16 floats), "view_width"/"view_height" = rows 52.w / 53.x of that write. Returns true if it was jittered.
+   // Only patch perspective projections (row2.w == -1, row3.w == 0), skipping orthographic HUD projections.
    inline bool PatchProjectionRows(float* rows, float view_width, float view_height)
    {
       if (!IsActive())

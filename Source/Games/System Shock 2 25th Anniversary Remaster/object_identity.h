@@ -1,13 +1,6 @@
 #pragma once
 
-// CPU side object identity for the motion vectors: the game's model renderers ("darkMDRendererLocal" for the objects, "darkMMRendererLocal" for the
-// world models) upload an array of entries once per upload, each holding the engine's object id and the index of the draw command it fills. The
-// command index of a given object differs frame to frame, so this snapshots the entries at the upload and maps the previous frame's command index
-// of the same object to the current one ("GetRemap()"). It touches no D3D object. "motion_history.h" uploads the remap, the object pixel shaders'
-// vertex shaders read it (see "PLAN_ss2-motion-vectors.md", "Design").
-//
-// The renderers' vtables are found through RTTI and the shared upload helper through a signature, both in the game's main module, so a game update
-// that moves or reshapes them disables the hook (with a warning in the log) instead of crashing.
+// CPU-side object identity tracking for model motion vectors (hooks darkMDRendererLocal / darkMMRendererLocal uploads).
 
 #include <Windows.h>
 
@@ -23,11 +16,10 @@
 #include <utility>
 #include <vector>
 
-#include "pe_scan.h" // Section finder, signature scan and SEH copy (shared with sprite_history.h). "core.hpp" (reshade, safetyhook) comes first.
+#include "pe_scan.h"
 
 namespace SS2ObjectIdentity
 {
-   // Published at every present, so the MCP reads a finished frame's numbers
    inline uint32_t g_hook_installed = 0;
    inline uint32_t g_uploads_last_frame[2] = {};
    inline uint32_t g_objects_last_frame[2] = {};
@@ -37,8 +29,6 @@ namespace SS2ObjectIdentity
    inline uint32_t g_invalid_last_frame = 0;
    inline uint32_t g_unknown_this_last_frame = 0;
 
-   // Set by "SS2MotionVectors::RegisterEvents()": whether the motion vectors are needed (null = always). While they aren't, the upload hook does nothing
-   // (the original helper still runs) and the snapshots are dropped at present, so the first frame after an activation has no history to match against.
    inline bool (*g_is_active)() = nullptr;
 
 #if ENABLE_SAFETYHOOK
@@ -51,17 +41,16 @@ namespace SS2ObjectIdentity
       constexpr uint32_t kMaxEntries = 65536;
       constexpr uint32_t kMaxCommands = 1u << 22;
 
-      // (object id, model index, occurrence) of an entry in one upload
-      using Key = std::tuple<int32_t, int32_t, uint32_t>;
-      using Snapshot = std::vector<std::pair<Key, int32_t>>; // Sorted by key -> command index (keys are unique within an upload)
+      using Key = std::tuple<int32_t, int32_t, uint32_t>; // (object_id, model_index, occurrence)
+      using Snapshot = std::vector<std::pair<Key, int32_t>>;
 
       struct RendererState
       {
          const void* vtable = nullptr;
-         std::vector<Snapshot> current;                 // Per upload ordinal of this frame
-         std::vector<Snapshot> previous;                // Per upload ordinal of the last frame that had uploads
-         std::vector<std::vector<int32_t>> remaps;      // Per upload ordinal of this frame
-         uint32_t uploads = 0, objects = 0;             // This frame's accumulators
+         std::vector<Snapshot> current;
+         std::vector<Snapshot> previous;
+         std::vector<std::vector<int32_t>> remaps;
+         uint32_t uploads = 0, objects = 0;
       };
 
       struct Header
@@ -73,16 +62,15 @@ namespace SS2ObjectIdentity
 
       inline std::mutex mutex;
       inline RendererState renderers[2];
-      inline uint32_t matched = 0, no_history = 0, dupes = 0, invalid = 0, unknown_this = 0; // This frame's accumulators
+      inline uint32_t matched = 0, no_history = 0, dupes = 0, invalid = 0, unknown_this = 0;
 #if DEVELOPMENT
-      inline uint32_t frame = 0; // Only for the periodic log
+      inline uint32_t frame = 0;
 #endif
-      inline std::vector<uint8_t> copy_buffer; // The entries of the biggest upload so far (grown on demand)
-      inline std::unordered_map<uint64_t, uint32_t> occurrences; // (object, model) -> entries seen so far in the upload being snapshot (scratch, under "mutex")
+      inline std::vector<uint8_t> copy_buffer;
+      inline std::unordered_map<uint64_t, uint32_t> occurrences;
       inline safetyhook::MidHook hook;
-      inline std::atomic<bool> skipped_this_frame = false; // An upload was left unsnapshotted this frame (not needed): the frame's ordinals are incomplete
+      inline std::atomic<bool> skipped_this_frame = false;
 
-      // The reads below touch the game's memory, so they are in functions of their own with no C++ objects (required by __try)
       inline bool SafeReadHeader(const uint8_t* self, const void* md_vtable, const void* mm_vtable, Header& out)
       {
          __try
@@ -107,7 +95,6 @@ namespace SS2ObjectIdentity
          reshade::log::message(level, ("[SS2 Object Identity] " + text).c_str());
       }
 
-      // The hooked helper's entry: rcx is the renderer
       inline void OnUpload(safetyhook::Context& ctx)
       {
          if (g_is_active && !g_is_active())
@@ -175,7 +162,7 @@ namespace SS2ObjectIdentity
             }
             else
             {
-               ++no_history; // Not a valid command index: counted as an object without history, so that objects == matched + no history
+               ++no_history;
                continue;
             }
 
@@ -195,12 +182,11 @@ namespace SS2ObjectIdentity
          renderer.objects += header.count;
       }
 
-      // The vtable of a class through its RTTI (x64 MSVC): type descriptor name -> complete object locator -> the vtable's slot -1
+      // Locate MSVC x64 vtable via RTTI (TypeDescriptor -> CompleteObjectLocator -> vtable[-1]).
       inline const uint8_t* FindVTable(const uint8_t* base, const IMAGE_SECTION_HEADER* sections, WORD section_count, const SS2PEScan::Section& rdata, const char* mangled_name)
       {
          const size_t name_length = strlen(mangled_name);
          const uint8_t* type_descriptor = nullptr;
-         // The type descriptor usually sits in .data, search every section that holds data (all but code)
          for (WORD s = 0; s < section_count && type_descriptor == nullptr; s++)
          {
             if (sections[s].Characteristics & IMAGE_SCN_CNT_CODE)
@@ -242,7 +228,6 @@ namespace SS2ObjectIdentity
          return nullptr;
       }
 
-      // Warning only: does the renderer's slot 5 jump to / call the helper in its first bytes?
       inline bool SlotReachesHelper(const uint8_t* vtable, const uint8_t* base, size_t image_size, const uint8_t* helper)
       {
          const uint8_t* function = reinterpret_cast<const uint8_t* const*>(vtable)[5];
@@ -262,7 +247,6 @@ namespace SS2ObjectIdentity
       }
    } // namespace Detail
 
-   // Once, from "OnInit()" (all builds). Any failure leaves the hook off.
    inline void Install()
    {
       static bool attempted = false;
@@ -330,13 +314,11 @@ namespace SS2ObjectIdentity
       Detail::Log(reshade::log::level::info, "hook installed");
    }
 
-   // Called from "OnPresent()": this frame's snapshots become the previous ones, the counters are published
    inline void OnFramePresented()
    {
       if (g_hook_installed == 0)
          return;
       const std::lock_guard lock(Detail::mutex);
-      // A frame with skipped uploads (or one the vectors aren't needed in) leaves no history: the next active frame must not pair with older snapshots
       const bool incomplete = Detail::skipped_this_frame.exchange(false) || (g_is_active && !g_is_active());
       for (int r = 0; r < 2; r++)
       {
@@ -345,7 +327,7 @@ namespace SS2ObjectIdentity
          g_objects_last_frame[r] = renderer.objects;
          if (incomplete)
             renderer.previous.clear();
-         else if (renderer.uploads > 0) // No upload this frame keeps the last known history
+         else if (renderer.uploads > 0)
          {
             renderer.current.resize(renderer.uploads);
             renderer.previous = std::move(renderer.current);
@@ -371,7 +353,7 @@ namespace SS2ObjectIdentity
       Detail::matched = Detail::no_history = Detail::dupes = Detail::invalid = Detail::unknown_this = 0;
    }
 
-   // This frame's previous-to-current command index map of an upload (renderer 0 = MD, 1 = MM). Entries are -1 without a match.
+   // Returns previous-to-current command index remap (-1 = no match). renderer: 0 = MD, 1 = MM.
    inline bool GetRemap(int renderer, uint32_t ordinal, std::vector<int32_t>& out)
    {
       if (renderer < 0 || renderer > 1)
@@ -384,7 +366,7 @@ namespace SS2ObjectIdentity
       return true;
    }
 
-#else // Without SafetyHook nothing is hooked
+#else
 
    inline void Install() {}
    inline void OnFramePresented() {}

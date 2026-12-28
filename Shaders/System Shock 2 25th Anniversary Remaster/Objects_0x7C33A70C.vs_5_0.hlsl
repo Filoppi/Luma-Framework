@@ -1,7 +1,4 @@
-// System Shock 2: 25th Anniversary Remaster - Dark model vertex shader, stretchy skinned characters (DarkMMModel, quaternion rotated vertices).
-// A faithful translation of the original (0x7C33A70C): with "ENABLE_SS2_MOTION_VECTORS 0" (and SS2_MV_VANILLA_DIFF_ONLY) it compiles to the same instructions.
-// Luma: it also outputs the vertex's world position of the previous frame (PREVWORLDPOS0), from the previous draw command, nodes and quaternions
-// of the same object (t8, t9, t10, t11), for the motion vectors written by the object pixel shaders. Objects without history output the current one.
+// Dark model VS: stretchy skinned characters (DarkMMModel, 0x7C33A70C), with previous-frame world position output for motion vectors.
 #include "Includes/DarkModelVS.hlsl"
 
 StructuredBuffer<float4> quatArray : register(t3);

@@ -37,24 +37,16 @@
 
 struct SS2GameDeviceData final : public GameDeviceData
 {
-   // Last frame's model buffers, remaps and camera, for the motion vectors (see "motion_history.h")
    SS2MotionHistory::DeviceState motion_history;
-   // The motion vector target and the per renderer b10 (see "motion_vectors.h")
    SS2MotionVectors::State motion_vectors;
-   // The sprites' previous position stream and cloned input layouts (see "sprite_motion_vectors.h")
    SS2SpriteMotionVectors::State sprite_motion_vectors;
-   // The camera motion fill of the pixels no model wrote (see "motion_fill.h")
    SS2MotionFill::State motion_fill;
-   // The full scene depth for the upscaler: the world depth saved before the mid frame clear, composited with the view model's (see "scene_depth.h")
    SS2SceneDepth::State scene_depth;
-   // The upscaler's output texture and history bookkeeping (see "super_resolution.h")
    SS2SR::State super_resolution;
-   // The per object motion blur's textures (see "motion_blur.h")
    SS2MotionBlur::State motion_blur;
 #if DEVELOPMENT
-   // The motion vector acceptance test (see "mv_warp_test.h")
    SS2MVWarpTest::State mv_warp_test;
-   uint64_t mv_warp_test_frame = UINT64_MAX; // The frame it last ran in
+   uint64_t mv_warp_test_frame = UINT64_MAX;
 #endif
 
    // Guards the lazily created textures and "lightmap_clipped_distances" (never held across draws)
@@ -180,21 +172,15 @@ namespace
       constexpr uint32_t video_yuv_3_planes = 0x23763395;
       constexpr uint32_t video_yuv_2_planes = 0xB7DA5C77;
    } // namespace shader_hash
-   // DEVELOPMENT slider: XeGTAO's darkness dial (visibility ^ power), to calibrate against the game's ASSAO live
    float g_xegtao_final_value_power = 1.f;
-   // "Asset Highlight Boost": the boosts above SDR white (light pools, reflections, lamps and screens); off is vanilla
    constexpr bool kDefaultHighlightBoosts = true;
    bool g_highlight_boosts = kDefaultHighlightBoosts;
-   // "Auto Boost": the tuned defaults instead of the sliders (both carried over to the display, see "UpdateAppliedHighlightBoosts()")
    constexpr bool kDefaultAutoHighlightBoosts = true;
    bool g_auto_highlight_boosts = kDefaultAutoHighlightBoosts;
-   // "Enthusiast Tooltips": technical tooltips instead of the plain ones
    bool g_enthusiast_tooltips = false;
-   // HDR output is always HDR10 (PQ BT.2020, 10 bit). The swapchain gets it when a display is in HDR at device creation ("OnInitDevice()"): with Windows
-   // HDR off, a PQ swapchain would show a washed out picture, so SDR keeps a 16 bit float (scRGB) one, which Windows shows as SDR.
-   bool g_output_hdr10_active = false; // What the swapchain was created with
+   // HDR output uses 10-bit PQ HDR10; SDR stays on 16-bit float scRGB.
+   bool g_output_hdr10_active = false;
 
-   // Whether one of the adapter's displays is in HDR (Windows HDR on). Multi monitor: any display of the game's GPU counts.
    bool IsAdapterOutputInHDR(ID3D11Device* native_device)
    {
       ComPtr<IDXGIDevice> dxgi_device;
@@ -216,25 +202,20 @@ namespace
 
    constexpr uint32_t tonemap_type_hash = char_ptr_crc32("TONEMAP_TYPE");
 
-   // The video Auto HDR and deband are toggles: their strength when on
    constexpr float video_auto_hdr_on = 1.f;
    constexpr float video_deband_on = 0.5f;
 
-   // The settings the game's shaders don't read: plain C++ state, saved in ReShade.ini like the others. The Applied* boosts carry the light pool,
-   // reflection and emissive ones over to the shaders (see "UpdateAppliedHighlightBoosts()"), and "AmbientOcclusion" picks the AO the apply reads.
    struct SS2UserSettings
    {
-      float HDRLighting;        // 0-1: clipped lightmap reconstruction, boost 0-2 (the dome tends to 1 + boost; the 12 texel distance cap stops it at ~1.51x at 0.5, ~1.60x at 1)
-      float HDRReflections;     // 0-1: cube map reflection expansion, max boost 0-2
-      float EmissiveBrightness; // 1-4: linear scale of the self-illuminated objects' own light (1 = vanilla)
-      float EmissiveHighlights; // 1-10: linear brightness their whitest texels reach (1 = vanilla), see "GetEmissiveBoost()" in the shader includes
-      float AmbientOcclusion;   // 0 = the game's ASSAO, 1 = XeGTAO (the user's toggle)
+      float HDRLighting;
+      float HDRReflections;
+      float EmissiveBrightness;
+      float EmissiveHighlights;
+      float AmbientOcclusion; // 0 = game ASSAO, 1 = XeGTAO
    };
    SS2UserSettings default_user_settings = {};
    SS2UserSettings user_settings = {};
 
-   // Sets the boosts the shaders apply ("Applied*"), scene referred (the Prism tone mapper maps them to the display): none with the Asset Highlight Boost off,
-   // the tuned defaults with Auto Boost on, the sliders otherwise.
    void UpdateAppliedHighlightBoostsValues(const SS2UserSettings& user, CB::LumaGameSettings& settings)
    {
       const SS2UserSettings& source = g_auto_highlight_boosts ? default_user_settings : user;
@@ -244,7 +225,6 @@ namespace
       settings.AppliedEmissiveHighlights = g_highlight_boosts ? (std::max)(source.EmissiveHighlights, 1.f) : 1.f;
    }
 
-   // Carries the boosts over to "settings" (see "UpdateAppliedHighlightBoostsValues()"). Returns whether any Applied* value changed (the cbuffer then needs an upload).
    bool UpdateAppliedHighlightBoosts(const SS2UserSettings& user, CB::LumaGameSettings& settings)
    {
       const CB::LumaGameSettings previous = settings;
@@ -794,13 +774,11 @@ public:
       default_luma_global_game_settings.SuperResolutionActive = cb_luma_global_settings.GameSettings.SuperResolutionActive = 0.f;   // Set per frame
 
       native_shaders_definitions.emplace("SS2 Bloom Source CS"_h, ShaderDefinition{"Luma_SS2_BloomSource", reshade::api::pipeline_subobject_type::compute_shader});
-      // The sprites' motion vector draw: the game's DarkWS VS/PS plus the previous position input and SV_Target1 (see "sprite_motion_vectors.h")
       native_shaders_definitions.emplace(SS2SpriteMotionVectors::kVertexShaderName, ShaderDefinition{"Luma_SS2_SpriteMV", reshade::api::pipeline_subobject_type::vertex_shader, nullptr, "sprite_vs"});
       native_shaders_definitions.emplace(SS2SpriteMotionVectors::kPixelShaderNames[0], ShaderDefinition{"Luma_SS2_SpriteMV", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "sprite_ps", {{"SS2_SPRITE_ALPHATEST", "0"}}});
       native_shaders_definitions.emplace(SS2SpriteMotionVectors::kPixelShaderNames[1], ShaderDefinition{"Luma_SS2_SpriteMV", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "sprite_ps", {{"SS2_SPRITE_ALPHATEST", "1"}}});
       native_shaders_definitions.emplace("SS2 MV Fill CS"_h, ShaderDefinition{"Luma_SS2_MVFill", reshade::api::pipeline_subobject_type::compute_shader});
       native_shaders_definitions.emplace("SS2 Scene Depth CS"_h, ShaderDefinition{"Luma_SS2_SceneDepth", reshade::api::pipeline_subobject_type::compute_shader});
-      // The motion blur, a port of Kino/Motion (compute passes out of one file, picked by MB_PASS, see "motion_blur.h")
       native_shaders_definitions.emplace("SS2 Motion Blur Velocity CS"_h, ShaderDefinition{"Luma_SS2_MotionBlur", reshade::api::pipeline_subobject_type::compute_shader, nullptr, nullptr, {{"MB_PASS", "0"}}});
       native_shaders_definitions.emplace("SS2 Motion Blur TileMax CS"_h, ShaderDefinition{"Luma_SS2_MotionBlur", reshade::api::pipeline_subobject_type::compute_shader, nullptr, nullptr, {{"MB_PASS", "1"}}});
       native_shaders_definitions.emplace("SS2 Motion Blur NeighborMax CS"_h, ShaderDefinition{"Luma_SS2_MotionBlur", reshade::api::pipeline_subobject_type::compute_shader, nullptr, nullptr, {{"MB_PASS", "2"}}});
@@ -809,34 +787,25 @@ public:
 #if DEVELOPMENT
       native_shaders_definitions.emplace("SS2 MV Warp Test CS"_h, ShaderDefinition{"Luma_SS2_MVWarpTest", reshade::api::pipeline_subobject_type::compute_shader});
 #endif
-      // The display composition: Luma's (included unchanged) plus the HDR10 encoding and the output dithering ("Luma_SS2_DisplayComposition.hlsl")
-      // Its HDR10 variant (PQ, reading the mod's float scene) is swapped in once the swapchain is known to be HDR10 (see the HDR10 redirect in "OnDrawOrDispatch()"):
-      // the shaders compile at boot, before the display (and so the swapchain format) is known.
       native_shaders_definitions.erase(CompileTimeStringHash("Display Composition"));
       native_shaders_definitions.emplace(CompileTimeStringHash("Display Composition"), ShaderDefinition{"Luma_SS2_DisplayComposition", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, nullptr, {{"SS2_HDR10_OUTPUT", "0"}}});
       native_shaders_definitions.emplace(CompileTimeStringHash("SS2 Display Composition HDR10"), ShaderDefinition{"Luma_SS2_DisplayComposition", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, nullptr, {{"SS2_HDR10_OUTPUT", "1"}}});
       native_shaders_definitions.emplace("SS2 Lightmap Reconstruct CS"_h, ShaderDefinition{"Luma_SS2_LightmapReconstruct", reshade::api::pipeline_subobject_type::compute_shader});
-      // XeGTAO over the game's ASSAO (compute passes out of one file; the two denoise variants differ only by XE_GTAO_FINAL_APPLY)
       native_shaders_definitions.emplace("SS2 XeGTAO Prefilter Depths CS"_h, ShaderDefinition{"Luma_SS2_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "prefilter_depths16x16_cs"});
       native_shaders_definitions.emplace("SS2 XeGTAO Main Pass CS"_h, ShaderDefinition{"Luma_SS2_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "main_pass_cs"});
       native_shaders_definitions.emplace("SS2 XeGTAO Denoise Pass 1 CS"_h, ShaderDefinition{"Luma_SS2_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "denoise_pass_cs", {{"XE_GTAO_FINAL_APPLY", "0"}}});
       native_shaders_definitions.emplace("SS2 XeGTAO Denoise Pass 2 CS"_h, ShaderDefinition{"Luma_SS2_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "denoise_pass_cs", {{"XE_GTAO_FINAL_APPLY", "1"}}});
 
-      // CPU hook on the game's model renderers' upload, for the objects' motion vectors (see "object_identity.h"). It touches no D3D object.
       SS2ObjectIdentity::Install();
-      // CPU hooks on the game's sprite / particle batcher, for the sprites' motion vectors (see "sprite_history.h"). They touch no D3D object.
       SS2SpriteHistory::Install();
-      // The camera's constant buffer shadow (see "motion_history.h"), in all builds
       SS2MotionHistory::RegisterEvents();
       SS2MotionVectors::RegisterEvents();
       SS2SpriteMotionVectors::RegisterEvents();
-      // The fill runs right before the mid frame depth clear (the world depth is destroyed by it), see "motion_fill.h"
       SS2MotionVectors::g_before_pass_one_clear = [](reshade::api::command_list* cmd_list, reshade::api::resource_view dsv)
       {
          reshade::api::device* device = cmd_list->get_device();
          DeviceData& device_data = *device->get_private_data<DeviceData>();
          auto& game_device_data = GetGameDeviceData(device_data);
-         // The world depth is saved for the scene depth composite (see "scene_depth.h")
          SS2SceneDepth::SaveWorldDepth(reinterpret_cast<ID3D11Device*>(device->get_native()), reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native()), game_device_data.scene_depth, reinterpret_cast<ID3D11DepthStencilView*>(dsv.handle));
          const auto fill_cs = device_data.native_compute_shaders.find("SS2 MV Fill CS"_h);
          if (fill_cs == device_data.native_compute_shaders.end())
@@ -1243,16 +1212,12 @@ public:
          native_device_context->PSSetShaderResources(boost_mask_composite_slot, 1, &srv_mask);
       }
 
-      // Luma Bloom replaces the game's bloom, which the final composite then never samples: skip its prefilter and its blurs (they only feed it).
-      // The blurs ("PostProcess_DarkGaussian") are only skipped between a skipped prefilter and the final composite, in case they're used elsewhere.
       static constexpr uint32_t bloom_prefilter_hashes[] = {shader_hash::bloom_prefilter_dark, shader_hash::bloom_prefilter};
       static constexpr uint32_t bloom_blur_hash = shader_hash::bloom_blur_dark_gaussian;
-      // The game's SMAA is skipped when super resolution ran (its blend becomes a copy, see its shader): edge detection and blend weights only feed the blend
       static constexpr uint32_t smaa_edge_hash = shader_hash::smaa_edge;
       static constexpr uint32_t smaa_weights_hash = shader_hash::smaa_weights;
       static constexpr uint32_t smaa_blend_hash = shader_hash::smaa_blend;
-      // Once per frame passes (motion vector fill, depth composite, super resolution, motion blur) run at the first of these draws, the earliest points after the scene is complete:
-      // either bloom prefilter (frames with bloom), the SMAA edge pass, or a final composite (frames without bloom or SMAA). Whichever comes first wins, the per pass guards make the others no-ops.
+      // Trigger once-per-frame post passes at the first post-scene draw (bloom prefilter, SMAA edge, or final composite).
       uint32_t post_trigger_hash = 0;
       for (uint32_t hash : {bloom_prefilter_hashes[0], bloom_prefilter_hashes[1], smaa_edge_hash})
       {
@@ -1278,13 +1243,10 @@ public:
             reshade::log::message(reshade::log::level::info, message.c_str());
          }
       }
-      // The four passes below (motion vector fill, scene depth composite, super resolution, motion blur) all empty the output merger and bind compute resources:
-      // the state is cached once before the first one that will actually run and restored once after the last, instead of one full cycle each. "pending" means the
-      // pass can run now (its consumer is on, its inputs are ready or being made by an earlier pass of this same draw): a draw where none can costs nothing.
       ID3D11ComputeShader* fill_cs = nullptr;
       ID3D11ComputeShader* depth_cs = nullptr;
       ComPtr<ID3D11DepthStencilView> scene_dsv;
-      ComPtr<ID3D11Resource> scene_target; // The scene colour (the motion vector state's), read once under its lock
+      ComPtr<ID3D11Resource> scene_target;
       bool fill_pending = false, depth_pending = false, sr_pending = false, blur_pending = false;
       if (post_trigger)
       {
@@ -1295,9 +1257,8 @@ public:
          {
             const std::lock_guard lock(game_device_data.motion_vectors.mutex);
             scene_dsv = game_device_data.motion_vectors.scene_dsv;
-            scene_target = game_device_data.motion_vectors.scene_resource; // The first world draw's target, the one the vectors and the depth view belong to
+            scene_target = game_device_data.motion_vectors.scene_resource;
          }
-         // The vectors hold this frame's sentinel (nothing may read them otherwise), and the fill is done or about to run (it fills every pixel no model or sprite drew)
          const bool mv_active = SS2MotionVectors::IsActive() && game_device_data.motion_vectors.sentinel_cleared.load(std::memory_order_relaxed);
          fill_pending = mv_active && SS2MotionFill::g_enable && !SS2MotionFill::g_ran_this_frame.load() && fill_cs && scene_dsv;
          const bool mv_ready = mv_active && (SS2MotionFill::g_ran_this_frame.load() || fill_pending);
@@ -1314,14 +1275,10 @@ public:
          passes_graphics_state.Cache(native_device_context, device_data.uav_max_count);
          passes_compute_state.Cache(native_device_context, device_data.uav_max_count);
       }
-      // Motion vector fill, if the mid frame depth clear didn't already run it this frame (before the acceptance test, which reads the vectors)
       if (fill_pending)
          SS2MotionFill::Run(native_device, native_device_context, game_device_data.motion_history, game_device_data.motion_vectors, game_device_data.motion_fill, fill_cs, scene_dsv.get(), device_data.uav_max_count, false, true);
-      // Scene depth composite (view model depth converted to the world's, over the depth saved before the mid frame clear), once per frame
       if (depth_pending)
          SS2SceneDepth::Composite(native_device, native_device_context, game_device_data.motion_history, game_device_data.scene_depth, depth_cs, scene_dsv.get());
-      // Super resolution, once per frame right before the prefilter (after the depth composite and the motion vector fill above). The scene it leaves is anti aliased.
-      // With the motion blur coming next, its output is handed over to it (no copy into the scene first).
       if (sr_pending && !SS2SR::g_ran_this_frame.load())
       {
          ComPtr<ID3D11Texture2D> mv_texture;
@@ -1334,7 +1291,6 @@ public:
          const SS2MotionHistory::Camera previous_camera = SS2MotionHistory::GetPreviousCamera(game_device_data.motion_history);
          SS2SR::Run(native_device, native_device_context, device_data, game_device_data.super_resolution, scene_target.get(), SS2SceneDepth::GetSceneDepthSRV(game_device_data.scene_depth), mv_texture.get(), mv_valid, camera, previous_camera, game_device_data.frame, &game_device_data.motion_history, blur_pending);
       }
-      // Motion blur, once per frame right after the super resolution (so it blurs the anti aliased image), before the prefilter. The scene it leaves is blurred.
       if (blur_pending && !SS2MotionBlur::g_ran_this_frame.load())
       {
          ID3D11ComputeShader* blur_cs[4] = {};
@@ -1345,7 +1301,6 @@ public:
             if (it != device_data.native_compute_shaders.end())
                blur_cs[i] = it->second.get();
          }
-         // The reconstruction is the chosen algorithm's shader, or the other one if it did not compile
          {
             const auto jimenez = device_data.native_compute_shaders.find("SS2 Motion Blur Reconstruction CS"_h);
             const auto kino = device_data.native_compute_shaders.find("SS2 Motion Blur Reconstruction Kino CS"_h);
@@ -1360,7 +1315,6 @@ public:
       }
       if (passes_pending)
       {
-         // The upscaler's output goes into the scene unless the blur took it as its source and wrote the scene itself
          SS2SR::FlushOutput(native_device_context, game_device_data.super_resolution, scene_target.get(), blur_pending && SS2MotionBlur::g_ran_this_frame.load());
          passes_compute_state.Restore(native_device_context);
          passes_graphics_state.Restore(native_device_context);
@@ -1476,10 +1430,8 @@ public:
          native_device_context->PSSetShaderResources(ao_apply_scene_slot, 1, &srv_scene);
       }
 
-      // Opaque model draws also write the motion vectors (a replaced draw skips the core's per draw setup, so it is repeated right before the draw)
       if (original_draw_dispatch_func && (stages & reshade::api::shader_stage::all_graphics) != 0)
       {
-         // Depth writing sprites and particles too (the game's DarkWS draws, see "sprite_motion_vectors.h")
          if (SS2SpriteMotionVectors::TryDraw(native_device, native_device_context, device_data, game_device_data.motion_history, game_device_data.motion_vectors, game_device_data.sprite_motion_vectors, original_shader_hashes, *original_draw_dispatch_func) == DrawOrDispatchOverrideType::Replaced)
             return DrawOrDispatchOverrideType::Replaced;
          const auto before_draw_setup = [&]()
@@ -1491,8 +1443,7 @@ public:
                updated_cbuffers = true;
             }
          };
-         // One pointer captured: the std::function stays in its small buffer, instead of a heap allocation per draw for the seven references of the lambda above
-         // Empty (nothing to do) unless this draw still has to upload the Luma buffers: the model draw path only calls it when set
+         // Capture a single pointer so std::function stays within SBO (avoids per-draw heap allocation).
          const std::function<void()> before_draw = (is_custom_pass && !updated_cbuffers) ? std::function<void()>([setup = &before_draw_setup]()
                                                                                                                    { (*setup)(); })
                                                                                          : std::function<void()>();
@@ -1512,17 +1463,15 @@ public:
       SS2SpriteMotionVectors::OnPresent(game_device_data.sprite_motion_vectors);
       SS2MotionFill::OnPresent();
       const bool sr_active = SS2SR::OnPresent(device_data, world_seen);
-      // What the consumers need next frame, assigned once here: the motion vectors and the scene depth for either consumer, the jitter while the upscaler runs, the view model mask for the blur
       const bool blur_active = SS2MotionBlur::IsActive();
       SS2Jitter::g_requested = SS2SR::g_jitter_wanted;
       SS2SceneDepth::g_requested = sr_active || blur_active;
       SS2SceneDepth::g_mask_requested = blur_active;
-      SS2MotionVectors::g_requested = sr_active || blur_active || SS2SceneDepth::g_toggle; // The depth composite needs the vectors' "scene_dsv" (also for its DEVELOPMENT toggle alone)
+      SS2MotionVectors::g_requested = sr_active || blur_active || SS2SceneDepth::g_toggle;
       SS2Jitter::OnPresent(float(device_data.output_resolution.x), float(device_data.output_resolution.y));
       SS2SceneDepth::OnPresent(game_device_data.scene_depth);
       SS2MotionBlur::OnPresent(game_device_data.motion_blur);
 
-      // Release visible summary of the motion vector system (all builds), once every 600 frames, last finished frame's values
       {
          static uint32_t summary_frame = 0;
          if (++summary_frame % 600 == 0)
@@ -1644,7 +1593,6 @@ public:
       const bool luma_tonemap = GetShaderDefineCompiledNumericalValue(tonemap_type_hash) >= 1;
       const bool hdr = cb_luma_global_settings.DisplayMode == DisplayModeType::HDR;
 
-      // A titled section with a short description, greyed out (with the reason) when its settings can't apply. Close it with "ImGui::EndDisabled()".
       auto begin_section = [](const char* title, bool available, const char* unavailable_reason, const char* description, bool first = false)
       {
          if (!first)
@@ -1661,7 +1609,6 @@ public:
          ImGui::BeginDisabled(!available);
       };
 
-      // Two column rows (label | control), with the label column as wide as the widest label of the whole menu so all sections line up
       static const char* const row_labels[] = {
          "Asset Highlight Boost", "Light Pools", "Reflections", "Lamps & Screens Brightness", "Lamps & Screens Highlights",
          "Gamut Guard", "Highlights", "Highlight Definition", "Shadows", "Shadow Softness", "Contrast", "Saturation", "Highlight Saturation",
@@ -1694,7 +1641,6 @@ public:
             ImGui::EndTable();
          table_open = false;
       };
-      // Starts a row: the label in the left column, leaves the cursor in the right one for the control
       auto row = [&](const char* label, bool indented = false)
       {
          if (table_open)
@@ -1714,7 +1660,6 @@ public:
          else
             ImGui::SameLine();
       };
-      // Sliders fill the control column, leaving room for the reset button at its right edge
       auto slider_width = [&]() { ImGui::SetNextItemWidth(-reset_button_width); };
       const char* const needs_luma_tonemap = "Off: needs the Luma HDR (Vanilla+) tonemap type (Advanced Settings).";
       const char* const needs_hdr = luma_tonemap ? "Off: needs HDR output." : needs_luma_tonemap;
@@ -1723,7 +1668,6 @@ public:
          reshade::set_config_value(runtime, NAME, name, value);
          device_data.cb_luma_global_settings_dirty = true;
       };
-      // The plain tooltip, or the technical one with "Enthusiast Tooltips" on
       auto tooltip = [&](const char* text, const char* enthusiast_text)
       {
          if (label_hovered || ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
@@ -1739,7 +1683,6 @@ public:
          reshade::set_config_value(runtime, NAME, name, value);
          device_data.cb_luma_global_settings_dirty = true;
       };
-      // Reset buttons for the non float settings (saved like the others)
       auto reset_toggle = [&](bool& value, bool default_value, const char* name)
       {
          return DrawResetButton(value, default_value, name, runtime);
@@ -1751,7 +1694,6 @@ public:
 
       ImGui::TextDisabled("Hover over a setting to see what it does. Changes apply immediately.");
 
-      // Highlights: the boosts above SDR white
       begin_section("Highlights", luma_tonemap && hdr, needs_hdr, "Extra HDR brightness for lights, screens and reflections.", true);
       begin_rows("##HighlightsRows");
       row("Asset Highlight Boost");

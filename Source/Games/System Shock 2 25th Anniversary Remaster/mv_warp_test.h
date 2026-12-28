@@ -1,37 +1,32 @@
 #pragma once
 
-// Motion vectors, step e (DEVELOPMENT only): the acceptance test. Once per frame, right before the bloom prefilter, last frame's scene colour is warped
-// by this frame's motion vectors and compared with this frame's scene (see "Luma_SS2_MVWarpTest.hlsl"). The per pixel log luminance error, with the
-// vectors and without them, is written to "ss2.mv_warp" (MCP): x = error warped, y = error not warped, z = 2 valid and moving independently of the camera (fill's object motion > 0.25 px) / 1 valid / 0.5 off screen / 0 no vector
-// written, w = vector length in pixels. Where the vectors are right, x stays well below y except on disocclusions.
-// Everything here is compiled out of release builds, and does nothing while "MV Warp Test" is off.
+// Development-only motion vector warp test (see Luma_SS2_MVWarpTest.hlsl).
 
 #if DEVELOPMENT
 
 namespace SS2MVWarpTest
 {
-   inline bool& g_enable = SS2MotionFill::g_object_motion_enable; // "MV Warp Test" (the fill also writes the object motion while it's on)
-   inline uint32_t g_runs = 0;   // "mv.warp_runs": dispatches so far
+   inline bool& g_enable = SS2MotionFill::g_object_motion_enable;
+   inline uint32_t g_runs = 0;
 
    struct State
    {
-      ComPtr<ID3D11Texture2D> previous_scene; // Last frame's scene, same size and format as the scene
+      ComPtr<ID3D11Texture2D> previous_scene;
       ComPtr<ID3D11ShaderResourceView> previous_scene_srv;
-      ComPtr<ID3D11ShaderResourceView> current_scene_srv; // A view of the scene texture itself (cached per resource)
-      ComPtr<ID3D11Resource> current_scene_resource;      // The texture it views (kept alive, so its address can't come back for another resource)
-      ComPtr<ID3D11Texture2D> current_scene_copy; // Only when the scene can't be read as a shader resource
+      ComPtr<ID3D11ShaderResourceView> current_scene_srv;
+      ComPtr<ID3D11Resource> current_scene_resource;
+      ComPtr<ID3D11Texture2D> current_scene_copy;
       ComPtr<ID3D11ShaderResourceView> current_scene_copy_srv;
       ComPtr<ID3D11Texture2D> output;
       ComPtr<ID3D11UnorderedAccessView> output_uav;
       ComPtr<ID3D11Buffer> constants;
       UINT width = 0, height = 0;
       DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-      bool has_previous = false; // previous_scene holds a frame
+      bool has_previous = false;
    };
 
    namespace Detail
    {
-      // (Re)creates the textures at the scene's size and format. Nothing is held across the D3D calls, this is only touched from the draw thread.
       inline bool EnsureTextures(ID3D11Device* native_device, State& state, const D3D11_TEXTURE2D_DESC& scene_desc)
       {
          if (state.previous_scene && state.output && state.constants && state.width == scene_desc.Width && state.height == scene_desc.Height && state.format == scene_desc.Format)
@@ -63,10 +58,8 @@ namespace SS2MVWarpTest
       }
    } // namespace Detail
 
-   // "scene_resource": the frame's scene render target. "mv_srv": the motion vector target (its size is checked against the scene's), "mv_state": its state (optional: when given, the sentinel clear is required).
    inline void Run(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, State& state, ID3D11Resource* scene_resource, ID3D11ShaderResourceView* mv_srv, ID3D11ShaderResourceView* object_motion_srv, ID3D11ComputeShader* cs, ID3D11SamplerState* linear_clamp_sampler, const SS2MotionVectors::State* mv_state = nullptr)
    {
-      // The motion vectors are only valid while they are produced (the host also passes a target only after this frame's sentinel clear)
       if (!g_enable || !SS2MotionVectors::IsActive() || (mv_state && !mv_state->sentinel_cleared.load(std::memory_order_relaxed)) || !scene_resource || !mv_srv || !object_motion_srv || !cs || !linear_clamp_sampler)
          return;
 
@@ -91,8 +84,6 @@ namespace SS2MVWarpTest
       if (!Detail::EnsureTextures(native_device, state, scene_desc))
          return;
 
-      // The current scene as a shader resource (the view is cached per texture): the previous copy has the same desc, so when the scene can't be read directly
-      // it's copied to a readable texture first
       ID3D11ShaderResourceView* current_srv = nullptr;
       if (state.current_scene_srv && state.current_scene_resource.get() == scene_texture.get())
          current_srv = state.current_scene_srv.get();
@@ -130,12 +121,11 @@ namespace SS2MVWarpTest
          const uint32_t constants[4] = {scene_desc.Width, scene_desc.Height, 0, 0};
          native_device_context->UpdateSubresource(state.constants.get(), 0, nullptr, constants, 0, 0);
 
-         // The scene and the motion vectors are bound render targets (and can't be read while they are): the output merger is emptied and put back after
          const UINT uav_max_count = (native_device->GetFeatureLevel() >= D3D_FEATURE_LEVEL_11_1) ? D3D11_1_UAV_SLOT_COUNT : D3D11_PS_CS_UAV_REGISTER_COUNT;
          DrawStateStack<DrawStateStackType::FullGraphics> graphics_state;
          graphics_state.Cache(native_device_context, uav_max_count);
          DrawStateStack<DrawStateStackType::Compute> compute_state;
-         compute_state.Cache(native_device_context, 4); // Only u0 is touched
+         compute_state.Cache(native_device_context, 4);
 
          native_device_context->OMSetRenderTargets(0, nullptr, nullptr);
          ID3D11ShaderResourceView* const srvs[4] = {current_srv, state.previous_scene_srv.get(), mv_srv, object_motion_srv};
