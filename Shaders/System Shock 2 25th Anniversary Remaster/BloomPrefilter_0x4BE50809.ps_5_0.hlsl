@@ -2,7 +2,7 @@
 // The vanilla scene buffer was 8 bit (inferred), so the prefilter never saw values above 1. Luma's upgraded buffers keep them, which gave ~1.5x the
 // vanilla bloom energy: clamp the input back to the vanilla range.
 #include "Includes/Common.hlsl"
-#include "Includes/HDR.hlsl"
+#include "Includes/DevFlags.hlsl" // "IsBypassed()"
 
 cbuffer PostProcess_DarkBloom : register(b0)
 {

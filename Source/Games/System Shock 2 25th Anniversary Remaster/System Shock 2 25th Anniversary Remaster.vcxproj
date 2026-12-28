@@ -33,6 +33,11 @@
   </PropertyGroup>
   <PropertyGroup>
     <!-- Packaging defaults to off; enable via Project Properties -> Luma Properties -> Package after build. -->
+    <!-- The object identity hook on the game's model renderers (object_identity.h) -->
+    <!-- DLSS and FSR 3 super resolution (native resolution for now, see "super_resolution.h") -->
+    <UseLumaNGX>true</UseLumaNGX>
+    <UseLumaFSR>true</UseLumaFSR>
+    <UseLumaSafetyHook>true</UseLumaSafetyHook>
     <LumaPackage>false</LumaPackage>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
@@ -318,6 +323,20 @@
   <ItemGroup>
     <ClCompile Include="..\..\Core\unity_build.cpp" />
     <ClCompile Include="main.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="object_identity.h" />
+    <ClInclude Include="jitter.h" />
+    <ClInclude Include="motion_history.h" />
+    <ClInclude Include="sprite_history.h" />
+    <ClInclude Include="motion_vectors.h" />
+    <ClInclude Include="sprite_motion_vectors.h" />
+    <ClInclude Include="motion_fill.h" />
+    <ClInclude Include="mv_warp_test.h" />
+    <ClInclude Include="scene_depth.h" />
+    <ClInclude Include="motion_blur.h" />
+    <ClInclude Include="super_resolution.h" />
+    <ClInclude Include="pe_scan.h" />
   </ItemGroup>
   <!-- Apply feature settings after the final per-configuration properties. -->
   <Import Project="..\Luma.DXP.props" Condition="Exists('..\Luma.DXP.props')" />

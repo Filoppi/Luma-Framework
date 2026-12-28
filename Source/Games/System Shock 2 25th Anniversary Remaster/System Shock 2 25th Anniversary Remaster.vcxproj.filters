@@ -4,4 +4,18 @@
     <ClCompile Include="main.cpp" />
     <ClCompile Include="..\..\Core\unity_build.cpp" />
   </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="object_identity.h" />
+    <ClInclude Include="jitter.h" />
+    <ClInclude Include="motion_history.h" />
+    <ClInclude Include="sprite_history.h" />
+    <ClInclude Include="motion_vectors.h" />
+    <ClInclude Include="sprite_motion_vectors.h" />
+    <ClInclude Include="motion_fill.h" />
+    <ClInclude Include="mv_warp_test.h" />
+    <ClInclude Include="scene_depth.h" />
+    <ClInclude Include="motion_blur.h" />
+    <ClInclude Include="super_resolution.h" />
+    <ClInclude Include="pe_scan.h" />
+  </ItemGroup>
 </Project>

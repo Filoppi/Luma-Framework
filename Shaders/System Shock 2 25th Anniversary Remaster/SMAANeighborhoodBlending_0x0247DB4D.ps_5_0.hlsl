@@ -20,6 +20,13 @@ void main(
 	float4 v2 : TEXCOORD1,
 	out float4 o0 : SV_TARGET0)
 {
+	// Super resolution anti aliased the scene already (the edge and weights passes were skipped): pass it through
+	if (LumaSettings.GameSettings.SuperResolutionActive > 0.f)
+	{
+		o0 = uTex_tSMAADest.SampleLevel(uSampletSMAADest, v1.xy, 0);
+		return;
+	}
+
 	float4 a;
 	a.x = uTex_tBlendWeights.SampleLevel(uSampletBlendWeights, v2.xy, 0).w; // Right
 	a.y = uTex_tBlendWeights.SampleLevel(uSampletBlendWeights, v2.zw, 0).y; // Bottom

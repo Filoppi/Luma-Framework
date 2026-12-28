@@ -1,13 +1,9 @@
-// System Shock 2: 25th Anniversary Remaster - Dark material, objects: base texture or cube map reflection, times the vertex lighting (unclamped,
-// see VS 0x6FEB3DA7), times the incidence maps, then fog.
-// Luma (HDR only): expands the cube map reflections ("HDR Reflections") and the self-illumination of lamps, screens and indicator lights
-// ("Emissive Brightness" and "Emissive Highlights"), and writes how much of the pixel these boosts make up to the boost mask.
-// Variants: _F9570072 = plain objects (0xF9570072), _B93962EF = alpha test objects (0xB93962EF): they also discard below the draw's alpha reference,
-// and their boost mask write only happens where boosted (they discard, so they can't use early depth, and their hidden pixels run too).
+// Dark material PS: objects (_F9570072 plain, _B93962EF alpha test), HDR reflections/emissives, boost mask, and motion vectors (SV_Target1/2).
 #include "Includes/Common.hlsl"
 #if _B93962EF
 #define DARK_MATERIAL_PARAMS_REGISTER b2
 #endif
+#include "Includes/SS2MotionVectors.hlsl"
 #include "Includes/DarkMaterial.hlsl"
 
 #if _B93962EF
@@ -59,7 +55,15 @@ void main(
 	float2 v3 : TEXCOORD0,
 	float4 v4 : COLOR0,
 	float4 v5 : FOG0,
-	out float4 o0 : SV_TARGET0)
+#if ENABLE_SS2_MOTION_VECTORS
+	float3 vPrevWorldPos : PREVWORLDPOS0,
+#endif
+	out float4 o0 : SV_TARGET0
+#if ENABLE_SS2_MOTION_VECTORS
+	, out float2 oMotion : SV_TARGET1
+	, out float oCharacter : SV_TARGET2 // The character mask (see "SS2MV_Character"): the motion blur gives creatures their own strength
+#endif
+	)
 {
 	float4 base;
 #if TONEMAP_TYPE >= 1
@@ -100,12 +104,23 @@ void main(
 	}
 #endif
 
+#if TONEMAP_TYPE >= 1
+	// Both incidence maps share the angle and the distance, only their max distance differs
+	float2 incidenceBase = 0.0;
+	if (uAlphaIncidenceMap == 1 || uColorIncidenceMap == 1)
+		incidenceBase = DarkIncidenceBase(v1, v2);
+#define ALPHA_INCIDENCE_COORDS DarkIncidenceCoordsFromBase(incidenceBase, uAlphaIncidenceMaxDist)
+#define COLOR_INCIDENCE_COORDS DarkIncidenceCoordsFromBase(incidenceBase, uColorIncidenceMaxDist)
+#else
+#define ALPHA_INCIDENCE_COORDS DarkIncidenceCoords(v1, v2, uAlphaIncidenceMaxDist)
+#define COLOR_INCIDENCE_COORDS DarkIncidenceCoords(v1, v2, uColorIncidenceMaxDist)
+#endif
 	float alphaIncidence = 1.0;
 	if (uAlphaIncidenceMap == 1)
-		alphaIncidence = uTex_tAlphaIncidenceMap.SampleLevel(uSampletAlphaIncidenceMap, DarkIncidenceCoords(v1, v2, uAlphaIncidenceMaxDist), 0).x;
+		alphaIncidence = uTex_tAlphaIncidenceMap.SampleLevel(uSampletAlphaIncidenceMap, ALPHA_INCIDENCE_COORDS, 0).x;
 	float3 colorIncidence = 1.0;
 	if (uColorIncidenceMap == 1)
-		colorIncidence = uTex_tColorIncidenceMap.SampleLevel(uSampletColorIncidenceMap, DarkIncidenceCoords(v1, v2, uColorIncidenceMaxDist), 0).xyz;
+		colorIncidence = uTex_tColorIncidenceMap.SampleLevel(uSampletColorIncidenceMap, COLOR_INCIDENCE_COORDS, 0).xyz;
 
 	o0.w = alphaIncidence * base.w;
 	const float3 color = base.xyz * colorIncidence - v5.xyz;
@@ -118,5 +133,12 @@ void main(
 #else
 	WriteBoostMask(v0, o0.xyz, vanillaColor, o0.w);
 #endif
+#endif
+
+#if ENABLE_SS2_MOTION_VECTORS
+	oMotion = 0.0;
+	oCharacter = SS2MV_Character != 0 ? 1.0 : 0.0;
+	if (SS2MV_Enabled != 0)
+		oMotion = SS2MV_Motion(v2, vPrevWorldPos);
 #endif
 }

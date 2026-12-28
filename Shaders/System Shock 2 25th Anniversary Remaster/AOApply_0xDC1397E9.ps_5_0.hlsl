@@ -8,6 +8,7 @@
 //   SDR white), so highlights brighter than that keep their light: factor = (ao + (s - 1)) / s with s the brightest channel, which is
 //   the AO below s = 1 (continuous there), and hue preserving since it's one factor for all channels.
 #include "Includes/Common.hlsl"
+#include "Includes/SDRTonemap.hlsl"
 
 struct ASSAOConstants
 {
@@ -110,7 +111,7 @@ void main(
    }
 
 #if TONEMAP_TYPE >= 1
-   if (LumaSettings.DisplayMode == 1 || LumaSettings.GameSettings.SDRTonemap > 0.0) // HDR (or the SDR Tonemap option, which keeps it too): keep the AO off what's brighter than SDR white
+   if (SceneKeepsAboveSDRWhite()) // HDR (or the SDR Tonemap option, which keeps it too): keep the AO off what's brighter than SDR white
    {
       const float3 scene = tScene.Load(int3(pixel, 0)).rgb;
       const float peak = max(scene.r, max(scene.g, scene.b));
