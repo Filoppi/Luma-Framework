@@ -50,6 +50,9 @@
   <PropertyGroup>
     <!-- Packaging defaults to off; enable via Project Properties -> Luma Properties -> Package after build. -->
     <LumaPackage>false</LumaPackage>
+    <UseLumaNGX>true</UseLumaNGX>
+    <UseLumaFSR>true</UseLumaFSR>
+    <UseLumaSafetyHook>true</UseLumaSafetyHook>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Development-Debug|x64'" Label="Configuration">
@@ -592,6 +595,15 @@
   <ItemGroup>
     <ClCompile Include="..\..\Core\unity_build.cpp" />
     <ClCompile Include="main.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="camera_history.h" />
+    <ClInclude Include="engine_cvars.h" />
+    <ClInclude Include="jitter.h" />
+    <ClInclude Include="motion_blur.h" />
+    <ClInclude Include="motion_vectors.h" />
+    <ClInclude Include="mv_warp_test.h" />
+    <ClInclude Include="super_resolution.h" />
   </ItemGroup>
   <!-- Apply feature settings after the final per-configuration properties. -->
   <Import Project="..\Luma.DXP.props" Condition="Exists('..\Luma.DXP.props')" />
