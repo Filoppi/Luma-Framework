@@ -65,8 +65,7 @@ namespace BatmanPrepassFamily
                   has_position |= int64_t(tokens[first_index_position]) == position_register;
                else if (type == D3D10_SB_OPERAND_TYPE_CONSTANT_BUFFER && first_index_position != DXBC::NO_INDEX && first_index_position + 1 < tokens.size())
                   has_constants |= tokens[first_index_position] == kInvSizeConstantBuffer && tokens[first_index_position + 1] == kInvSizeConstantRow;
-               return true;
-            });
+               return true; });
          if (!has_position || !has_constants)
             continue;
          const size_t end = mad.begin + mad.length;

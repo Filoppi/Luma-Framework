@@ -73,9 +73,15 @@ namespace BatmanPerf
 #else
    struct Scope
    {
-      explicit Scope(Timer) {}
+      explicit Scope(Timer)
+      {
+      }
    };
-   inline void CountDraw() {}
-   inline void OnPresent() {}
+   inline void CountDraw()
+   {
+   }
+   inline void OnPresent()
+   {
+   }
 #endif
 } // namespace BatmanPerf

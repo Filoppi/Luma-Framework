@@ -27,9 +27,9 @@ namespace ConstantCapture
    constexpr uint32_t kShadowPruneFrames = 300;
 
    // The "mv.*" counters (MCP): the last finished frame's values
-   inline uint32_t g_cb_shadows_last_frame = 0; // buffers with shadow data (sampled at present)
-   inline uint32_t g_records_last_frame = 0;    // scene draws recorded
-   inline uint32_t g_prev_found_last_frame = 0; // draws with a record at the same occurrence index last frame
+   inline uint32_t g_cb_shadows_last_frame = 0;               // buffers with shadow data (sampled at present)
+   inline uint32_t g_records_last_frame = 0;                  // scene draws recorded
+   inline uint32_t g_prev_found_last_frame = 0;               // draws with a record at the same occurrence index last frame
    inline uint32_t g_no_shadow_last_frame[kVertexSlots] = {}; // per slot: bound dynamic constant buffers without shadow data
    inline uint32_t g_cb_static_bound_last_frame = 0;          // bound non-dynamic constant buffers without shadow data
    inline uint32_t g_map_write_only_last_frame = 0;           // constant buffer maps with write_only (NO_OVERWRITE)
@@ -52,10 +52,10 @@ namespace ConstantCapture
    {
       std::vector<uint8_t> bytes;
       std::vector<uint8_t> staging;
-      void* mapped = nullptr; // the real mapped pointer while the game has the buffer mapped
+      void* mapped = nullptr;     // the real mapped pointer while the game has the buffer mapped
       uint64_t mapped_offset = 0; // the mapped range: "staging" is its copy, at "bytes[mapped_offset...]"
       size_t mapped_length = 0;
-      bool valid = false;     // "bytes" hold an upload (or a complete map cycle) since the entry was created
+      bool valid = false; // "bytes" hold an upload (or a complete map cycle) since the entry was created
       uint32_t last_written = 0;
       uint32_t last_used = 0; // last frame a recorded draw bound it
    };
@@ -543,4 +543,4 @@ namespace ConstantCapture
       g_bloom_prefilter_seen = false;
       g_frame++;
    }
-}
+} // namespace ConstantCapture

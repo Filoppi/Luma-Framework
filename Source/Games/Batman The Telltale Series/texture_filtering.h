@@ -48,7 +48,10 @@ namespace BatmanTexFilter
          ID3D11SamplerState* original;
          int32_t bias_steps; // In 1/64
          bool anisotropic;
-         bool operator==(const VariantKey& other) const { return original == other.original && bias_steps == other.bias_steps && anisotropic == other.anisotropic; }
+         bool operator==(const VariantKey& other) const
+         {
+            return original == other.original && bias_steps == other.bias_steps && anisotropic == other.anisotropic;
+         }
       };
       struct VariantKeyHash
       {
@@ -67,7 +70,8 @@ namespace BatmanTexFilter
    inline bool IsEligible(const D3D11_SAMPLER_DESC& desc)
    {
       const bool filter_ok = desc.Filter == D3D11_FILTER_ANISOTROPIC || desc.Filter == D3D11_FILTER_MIN_MAG_MIP_LINEAR || desc.Filter == D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
-      const auto repeats = [](D3D11_TEXTURE_ADDRESS_MODE mode) { return mode == D3D11_TEXTURE_ADDRESS_WRAP || mode == D3D11_TEXTURE_ADDRESS_MIRROR; };
+      const auto repeats = [](D3D11_TEXTURE_ADDRESS_MODE mode)
+      { return mode == D3D11_TEXTURE_ADDRESS_WRAP || mode == D3D11_TEXTURE_ADDRESS_MIRROR; };
       return filter_ok && repeats(desc.AddressU) && repeats(desc.AddressV);
    }
 
@@ -179,4 +183,4 @@ namespace BatmanTexFilter
             sampler->Release();
       }
    }
-}
+} // namespace BatmanTexFilter

@@ -11,8 +11,8 @@ namespace BatmanEmissiveAuto
 {
    constexpr double reference_peak_nits = 1000.0;
    constexpr double reference_white_nits = 203.0;
-   constexpr double reference_neon_scale = 1.5;  // Neon brightness in paper whites, at the boost 1
-   constexpr double reference_boost = 2.0;       // The default Emissive Boost, tuned on the reference display
+   constexpr double reference_neon_scale = 1.5; // Neon brightness in paper whites, at the boost 1
+   constexpr double reference_boost = 2.0;      // The default Emissive Boost, tuned on the reference display
    constexpr double min_boost = 1.0;
    constexpr double max_boost = 4.0;
 

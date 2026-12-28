@@ -32,8 +32,14 @@ namespace BatmanMotionVectors
    struct CreatingOwnObjects
    {
       bool previous = g_creating_own_objects;
-      CreatingOwnObjects() { g_creating_own_objects = true; }
-      ~CreatingOwnObjects() { g_creating_own_objects = previous; }
+      CreatingOwnObjects()
+      {
+         g_creating_own_objects = true;
+      }
+      ~CreatingOwnObjects()
+      {
+         g_creating_own_objects = previous;
+      }
       CreatingOwnObjects(const CreatingOwnObjects&) = delete;
       CreatingOwnObjects& operator=(const CreatingOwnObjects&) = delete;
    };
@@ -1029,4 +1035,3 @@ namespace BatmanMotionVectors
          g_prepass_family_shaders--;
    }
 } // namespace BatmanMotionVectors
-
