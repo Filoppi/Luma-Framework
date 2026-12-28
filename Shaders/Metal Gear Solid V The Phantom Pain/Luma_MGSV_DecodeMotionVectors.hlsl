@@ -31,18 +31,13 @@ void main(uint2 pixel : SV_DispatchThreadID)
 	const float2 prevClipXY = float2(dot(LumaData.GameData.ViewToPrevClip[0], viewPos), dot(LumaData.GameData.ViewToPrevClip[1], viewPos));
 	const float prevClipW = dot(LumaData.GameData.ViewToPrevClip[3], viewPos);
 
-	// NDC to pixels (y flips). Points that were behind the previous camera have no valid previous position (and would give inf or NaN,
-	// which would poison SR's history): no motion, SR treats them as disoccluded.
+	// NDC to pixels (y flips). Points that were behind the previous camera have no valid previous position: no motion, SR treats them as
+	// disoccluded. Points that were almost at its plane moved further than a 16 bit float holds: clamped, an inf would poison SR's history.
 	float2 motionVector = 0.0;
 	if (prevClipW > 1e-6)
 	{
 		const float2 prevNdc = prevClipXY / prevClipW;
-		motionVector = (prevNdc - clipXY) * renderSize * float2(0.5, -0.5);
-	}
-	// A depth that gives no finite view position (e.g. exactly on the projection's pole) gives no motion too, rather than inf or NaN
-	if (any(!isfinite(motionVector)))
-	{
-		motionVector = 0.0;
+		motionVector = clamp((prevNdc - clipXY) * renderSize * float2(0.5, -0.5), -32768.0, 32768.0);
 	}
 
 	// Where objects drew, the game stored their own velocity, in the same 8 bit encoding as its camera motion:

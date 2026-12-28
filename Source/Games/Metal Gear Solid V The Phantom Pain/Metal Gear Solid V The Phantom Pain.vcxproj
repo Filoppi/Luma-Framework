@@ -37,6 +37,7 @@
     <UseLumaFSR4>true</UseLumaFSR4>
     <!-- DLSS (built, untested here: no NVIDIA GPU) -->
     <UseLumaNGX>true</UseLumaNGX>
+    <UseLumaXeSS>true</UseLumaXeSS>
     <!-- The game's device check fix (main.cpp, "InstallDeviceCheckFix()"); FSR 4 also turns it on -->
     <UseLumaSafetyHook>true</UseLumaSafetyHook>
     <LumaPackage>false</LumaPackage>
