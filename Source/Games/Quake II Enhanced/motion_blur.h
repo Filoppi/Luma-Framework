@@ -50,12 +50,18 @@ namespace Q2MotionBlur
 
    inline std::atomic<bool> g_ran_this_frame = false;
 
-   inline bool IsActive() { return g_mode > 0; }
+   inline bool IsActive()
+   {
+      return g_mode > 0;
+   }
    inline float GetFrameTimeFactor()
    {
       return g_frame_rate_independent ? (std::clamp)(float(kReferenceFrameTime / (std::max)(g_frame_time, 1e-5)), 0.25f, 4.f) : 1.f;
    }
-   inline float GetMaxRadiusPercent() { return (std::clamp)(g_max_radius, 2.f, 10.f); }
+   inline float GetMaxRadiusPercent()
+   {
+      return (std::clamp)(g_max_radius, 2.f, 10.f);
+   }
 
    struct Constants
    {
@@ -120,7 +126,10 @@ namespace Q2MotionBlur
       UINT q_cursor = 0;
 #endif
 
-      void Release() { *this = State(); }
+      void Release()
+      {
+         *this = State();
+      }
    };
 
    namespace Detail
@@ -186,7 +195,7 @@ namespace Q2MotionBlur
                    CreateTex2D(device, DXGI_FORMAT_R16G16_FLOAT, w, h, srv_uav, fresh.velocity, std::addressof(fresh.velocity_srv), std::addressof(fresh.velocity_uav)) &&
                    CreateTex2D(device, DXGI_FORMAT_R16G16_FLOAT, w, h, srv_uav, fresh.len_depth, std::addressof(fresh.len_depth_srv), std::addressof(fresh.len_depth_uav)) &&
                    (CreateTex2D(device, DXGI_FORMAT_R11G11B10_FLOAT, w, h, srv_uav, fresh.scene_linear, std::addressof(fresh.scene_linear_srv), std::addressof(fresh.scene_linear_uav)) ||
-                    CreateTex2D(device, DXGI_FORMAT_R16G16B16A16_FLOAT, w, h, srv_uav, fresh.scene_linear, std::addressof(fresh.scene_linear_srv), std::addressof(fresh.scene_linear_uav))) &&
+                      CreateTex2D(device, DXGI_FORMAT_R16G16B16A16_FLOAT, w, h, srv_uav, fresh.scene_linear, std::addressof(fresh.scene_linear_srv), std::addressof(fresh.scene_linear_uav))) &&
                    CreateTiles(device, fresh, tx, ty, h);
          if (ok)
          {
@@ -329,7 +338,7 @@ namespace Q2MotionBlur
       ctx->CSSetConstantBuffers(0, 1, &cb_ptr);
       ctx->CSSetSamplers(0, 2, samplers);
 
-      auto dispatch = [&](int pass, [[maybe_unused]] const char* name, ID3D11ShaderResourceView* const (&srvs)[6], ID3D11UnorderedAccessView* uav0, ID3D11UnorderedAccessView* uav1, ID3D11UnorderedAccessView* uav2, UINT gx, UINT gy)
+      auto dispatch = [&](int pass, [[maybe_unused]] const char* name, ID3D11ShaderResourceView* const(&srvs)[6], ID3D11UnorderedAccessView* uav0, ID3D11UnorderedAccessView* uav1, ID3D11UnorderedAccessView* uav2, UINT gx, UINT gy)
       {
          ID3D11UnorderedAccessView* const uavs[3] = {uav0, uav1, uav2};
          const UINT uav_count = uav2 ? 3u : (uav1 ? 2u : 1u);

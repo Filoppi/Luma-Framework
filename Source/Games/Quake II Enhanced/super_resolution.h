@@ -356,7 +356,8 @@ namespace Q2SR
          {
             reshade::log::message(reshade::log::level::warning,
                std::format("[Q2 SR] Draw failed (sr_type={}, out={}x{}, cfg={}x{}, render={}x{}, dyn={})",
-                  int(device_data.sr_type), output_width, output_height, state.config_render_width, state.config_render_height, render_width, render_height, state.dynamic_res_active ? 1 : 0).c_str());
+                  int(device_data.sr_type), output_width, output_height, state.config_render_width, state.config_render_height, render_width, render_height, state.dynamic_res_active ? 1 : 0)
+                  .c_str());
          }
       }
       else
@@ -369,7 +370,8 @@ namespace Q2SR
          {
             reshade::log::message(reshade::log::level::warning,
                std::format("[Q2 SR] UpdateSettings failed (sr_type={}, out={}x{}, cfg={}x{}, render={}x{}, dyn={})",
-                  int(device_data.sr_type), output_width, output_height, state.config_render_width, state.config_render_height, render_width, render_height, state.dynamic_res_active ? 1 : 0).c_str());
+                  int(device_data.sr_type), output_width, output_height, state.config_render_width, state.config_render_height, render_width, render_height, state.dynamic_res_active ? 1 : 0)
+                  .c_str());
          }
       }
 #if DEVELOPMENT
@@ -409,7 +411,8 @@ namespace Q2SR
       {
          reshade::log::message(reshade::log::level::info,
             std::format("[Q2 SR] First SR draw succeeded (sr_type={}, out={}x{}, render={}x{})",
-               int(device_data.sr_type), output_width, output_height, render_width, render_height).c_str());
+               int(device_data.sr_type), output_width, output_height, render_width, render_height)
+               .c_str());
       }
       state.last_draw_frame = frame;
       g_draws++;

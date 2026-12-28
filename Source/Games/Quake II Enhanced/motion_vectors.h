@@ -17,7 +17,7 @@ namespace Q2MotionVectors
    inline std::atomic<bool> g_requested = false;      // Set at present when SR, MB, or Warp Test needs MVs/depth
    inline std::atomic<bool> g_mask_requested = false; // Set at present when MB needs viewmodel mask
 #if DEVELOPMENT
-   inline bool g_object_motion_enable = false;        // Toggled by MV Warp Test
+   inline bool g_object_motion_enable = false; // Toggled by MV Warp Test
 #endif
 
    // MCP counters (last finished frame)
@@ -32,7 +32,10 @@ namespace Q2MotionVectors
    inline std::atomic<bool> g_rt1_cleared_this_frame = false;
    inline thread_local bool t_upgraded_rt1 = false;
 
-   inline bool IsActive() { return g_requested.load(std::memory_order_relaxed); }
+   inline bool IsActive()
+   {
+      return g_requested.load(std::memory_order_relaxed);
+   }
 
    struct PrepConstants
    {
@@ -264,11 +267,19 @@ namespace Q2MotionVectors
          const UINT srv_uav = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
          if (!state.mv || !state.scene_depth || !state.constants || state.width != w || state.height != h)
          {
-            state.mv_srv.reset(); state.mv_uav.reset(); state.mv.reset();
-            state.scene_depth_srv.reset(); state.scene_depth_uav.reset(); state.scene_depth.reset();
-            state.viewmodel_mask_srv.reset(); state.viewmodel_mask_uav.reset(); state.viewmodel_mask.reset();
+            state.mv_srv.reset();
+            state.mv_uav.reset();
+            state.mv.reset();
+            state.scene_depth_srv.reset();
+            state.scene_depth_uav.reset();
+            state.scene_depth.reset();
+            state.viewmodel_mask_srv.reset();
+            state.viewmodel_mask_uav.reset();
+            state.viewmodel_mask.reset();
 #if DEVELOPMENT
-            state.object_motion_srv.reset(); state.object_motion_uav.reset(); state.object_motion.reset();
+            state.object_motion_srv.reset();
+            state.object_motion_uav.reset();
+            state.object_motion.reset();
 #endif
             state.constants.reset();
             const CD3D11_BUFFER_DESC cb_desc(sizeof(PrepConstants), D3D11_BIND_CONSTANT_BUFFER);
@@ -484,7 +495,8 @@ namespace Q2MotionVectors
          {
             reshade::log::message(reshade::log::level::warning,
                std::format("[Q2 MV] EnsureDepthSRV failed (fmt={}, bind=0x{:X}, samples={}, {}x{})",
-                  int(depth_desc.Format), depth_desc.BindFlags, depth_desc.SampleDesc.Count, depth_desc.Width, depth_desc.Height).c_str());
+                  int(depth_desc.Format), depth_desc.BindFlags, depth_desc.SampleDesc.Count, depth_desc.Width, depth_desc.Height)
+                  .c_str());
          }
          return false;
       }

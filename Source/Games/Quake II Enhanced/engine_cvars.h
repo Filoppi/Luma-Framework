@@ -292,7 +292,8 @@ namespace Q2EngineCvars
       {
          reshade::log::message(reshade::log::level::warning,
             std::format("[Q2 Cvars] Failed to resolve cvars (ctor=0x{:X} res=0x{:X} fw=0x{:X} fh=0x{:X} aa=0x{:X} mb=0x{:X})",
-               ctor_rva, res_scale_rva, fixed_w_rva, fixed_h_rva, aa_rva, mb_rva).c_str());
+               ctor_rva, res_scale_rva, fixed_w_rva, fixed_h_rva, aa_rva, mb_rva)
+               .c_str());
          return false;
       }
 
@@ -303,7 +304,8 @@ namespace Q2EngineCvars
       {
          reshade::log::message(reshade::log::level::warning,
             std::format("[Q2 Cvars] Failed to resolve getters (GetInt=0x{:X} GetFloat=0x{:X} GetBool=0x{:X})",
-               get_int_rva, get_float_rva, get_bool_rva).c_str());
+               get_int_rva, get_float_rva, get_bool_rva)
+               .c_str());
          return false;
       }
 
@@ -341,12 +343,21 @@ namespace Q2EngineCvars
       Detail::g_installed = true;
       reshade::log::message(reshade::log::level::info,
          std::format("[Q2 Cvars] installed: res=0x{:X} fw=0x{:X} fh=0x{:X} aa=0x{:X} mb=0x{:X} | GetInt=0x{:X} GetFloat=0x{:X} GetBool=0x{:X}",
-            res_scale_rva, fixed_w_rva, fixed_h_rva, aa_rva, mb_rva, get_int_rva, get_float_rva, get_bool_rva).c_str());
+            res_scale_rva, fixed_w_rva, fixed_h_rva, aa_rva, mb_rva, get_int_rva, get_float_rva, get_bool_rva)
+            .c_str());
       return true;
    }
 #else
-   inline bool IsInstalled() { return false; }
-   inline bool Install() { return false; }
-   inline void Uninstall() {}
+   inline bool IsInstalled()
+   {
+      return false;
+   }
+   inline bool Install()
+   {
+      return false;
+   }
+   inline void Uninstall()
+   {
+   }
 #endif
 } // namespace Q2EngineCvars

@@ -30,9 +30,19 @@ namespace Q2Jitter
    inline std::atomic<uint32_t> g_skipped_size = 0;
    inline uint32_t g_frame = 0;
 
-   inline bool IsActive() { return g_requested.load(std::memory_order_relaxed) || g_toggle; }
-   inline uint32_t GetJitterPhases() { return g_current.phases; }
-   inline void GetJitterPixels(float& x, float& y) { x = g_current.pixels[0]; y = g_current.pixels[1]; }
+   inline bool IsActive()
+   {
+      return g_requested.load(std::memory_order_relaxed) || g_toggle;
+   }
+   inline uint32_t GetJitterPhases()
+   {
+      return g_current.phases;
+   }
+   inline void GetJitterPixels(float& x, float& y)
+   {
+      x = g_current.pixels[0];
+      y = g_current.pixels[1];
+   }
 
    inline uint32_t ComputePhases()
    {

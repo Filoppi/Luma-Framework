@@ -103,7 +103,7 @@ namespace
       constexpr uint32_t brush_model_glow = 0x1EE08072;
       constexpr uint32_t md5_model = 0x2D558C60;
       constexpr uint32_t sky_layer = 0x6A91D8A9;
-   }
+   } // namespace shader_hash
 
    constexpr UINT hdr10_scene_slot = 64;
    constexpr UINT luma_bloom_slot = 2;
@@ -119,7 +119,7 @@ namespace
 
    bool g_output_hdr10_active = false;
    bool g_enthusiast_tooltips = false;
-   int g_max_frame_latency = 2; // Overrides Core's SetMaximumFrameLatency(1) to allow 1 frame of CPU-GPU overlap without triple buffering
+   int g_max_frame_latency = 2;          // Overrides Core's SetMaximumFrameLatency(1) to allow 1 frame of CPU-GPU overlap without triple buffering
    bool g_allow_tearing_on_sync0 = true; // Pass DXGI_PRESENT_ALLOW_TEARING on Present(0, 0) for FLIP_DISCARD when VSync is off
    std::atomic<bool> g_swapchain_allow_tearing = false;
    std::atomic<IDXGISwapChain*> g_main_proxy_swapchain = nullptr;
@@ -174,8 +174,8 @@ namespace
       if (FAILED(native_device->QueryInterface(IID_PPV_ARGS(dxgi_device.put()))) || FAILED(dxgi_device->GetAdapter(adapter.put())))
          return false;
       const HMONITOR target_monitor = game_window
-         ? MonitorFromWindow(game_window, MONITOR_DEFAULTTOPRIMARY)
-         : MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
+                                         ? MonitorFromWindow(game_window, MONITOR_DEFAULTTOPRIMARY)
+                                         : MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
       bool any_hdr = false;
       for (UINT i = 0;; i++)
       {
@@ -700,7 +700,8 @@ class Quake2Game final : public Game
                   prep_pending ? 1 : 0, sr_pending ? 1 : 0, int(device_data.sr_type),
                   Q2SR::g_ran_this_frame.load() ? 1 : 0, blur_pending ? 1 : 0,
                   Q2MotionBlur::g_ran_this_frame.load() ? 1 : 0,
-                  game_device_data.output_hdr10_active ? 1 : 0, sw, sh).c_str());
+                  game_device_data.output_hdr10_active ? 1 : 0, sw, sh)
+                  .c_str());
          }
 #endif
 
@@ -986,11 +987,16 @@ public:
          {"mb.us_total", &Q2MotionBlur::g_us_total},
       });
       Mcp::RegisterTextures({
-         {"q2.mv", [](DeviceData& d) -> ID3D11DeviceChild* { return GetGameDeviceData(d).motion_vectors.mv.get(); }},
-         {"q2.scene_depth", [](DeviceData& d) -> ID3D11DeviceChild* { return GetGameDeviceData(d).motion_vectors.scene_depth.get(); }},
-         {"q2.viewmodel_mask", [](DeviceData& d) -> ID3D11DeviceChild* { return GetGameDeviceData(d).motion_vectors.viewmodel_mask.get(); }},
-         {"q2.mb_velocity", [](DeviceData& d) -> ID3D11DeviceChild* { return GetGameDeviceData(d).motion_blur.velocity.get(); }},
-         {"q2.mv_warp", [](DeviceData& d) -> ID3D11DeviceChild* { return GetGameDeviceData(d).mv_warp_test.output.get(); }},
+         {"q2.mv", [](DeviceData& d) -> ID3D11DeviceChild*
+            { return GetGameDeviceData(d).motion_vectors.mv.get(); }},
+         {"q2.scene_depth", [](DeviceData& d) -> ID3D11DeviceChild*
+            { return GetGameDeviceData(d).motion_vectors.scene_depth.get(); }},
+         {"q2.viewmodel_mask", [](DeviceData& d) -> ID3D11DeviceChild*
+            { return GetGameDeviceData(d).motion_vectors.viewmodel_mask.get(); }},
+         {"q2.mb_velocity", [](DeviceData& d) -> ID3D11DeviceChild*
+            { return GetGameDeviceData(d).motion_blur.velocity.get(); }},
+         {"q2.mv_warp", [](DeviceData& d) -> ID3D11DeviceChild*
+            { return GetGameDeviceData(d).mv_warp_test.output.get(); }},
       });
 #endif
 
@@ -1022,7 +1028,7 @@ public:
 
    void OnInitSwapchain(reshade::api::swapchain* swapchain) override
    {
-      extern void Quake2InstallSetFullscreenStateDedupHook(reshade::api::swapchain* swapchain);
+      extern void Quake2InstallSetFullscreenStateDedupHook(reshade::api::swapchain * swapchain);
       reshade::api::device* const device = swapchain->get_device();
       const reshade::api::resource_desc desc = device->get_resource_desc(swapchain->get_current_back_buffer());
       const bool hdr10 = desc.texture.format == reshade::api::format::r10g10b10a2_unorm;
@@ -1033,7 +1039,8 @@ public:
          std::format("[Q2] OnInitSwapchain {}x{} fmt={} hdr10={} (sc: bufs={} effect={} win={} flags=0x{:X})",
             desc.texture.width, desc.texture.height, int(desc.texture.format), hdr10 ? 1 : 0,
             got_sc_desc ? sc_desc.BufferCount : 0u, got_sc_desc ? int(sc_desc.SwapEffect) : -1,
-            got_sc_desc ? int(sc_desc.Windowed) : -1, got_sc_desc ? sc_desc.Flags : 0u).c_str());
+            got_sc_desc ? int(sc_desc.Windowed) : -1, got_sc_desc ? sc_desc.Flags : 0u)
+            .c_str());
 #if DEVELOPMENT
       FlushOverlayLogToReShadeLog();
 #endif
@@ -1360,8 +1367,8 @@ public:
          const bool sr_active = Q2SR::GetActiveInstance(device_data) != nullptr;
          const bool cvars_ok = Q2EngineCvars::IsInstalled();
          const char* const disabled_reason = !cvars_ok
-            ? "Engine resolution scale hook could not be installed."
-            : "Enable DLSS or FSR in the Super Resolution settings to use Render Scale.";
+                                                ? "Engine resolution scale hook could not be installed."
+                                                : "Enable DLSS or FSR in the Super Resolution settings to use Render Scale.";
          begin_section("Upscaling", sr_active && cvars_ok, disabled_reason, "Controls internal 3D rendering resolution while Super Resolution is active.", true);
          begin_rows("##UpscalingRows");
          row("Render Scale");
@@ -1385,7 +1392,11 @@ public:
          }
          row("Presets", true);
          {
-            struct ScalePreset { const char* label; float scale; };
+            struct ScalePreset
+            {
+               const char* label;
+               float scale;
+            };
             static constexpr ScalePreset presets[] = {
                {"Native", 1.0f},
                {"Quality", 0.67f},
@@ -1500,7 +1511,8 @@ public:
       {
          namespace MB = Q2MotionBlur;
          begin_rows("##MotionBlurRows");
-         const auto save_mode = [&]() { reshade::set_config_value(runtime, NAME, "MotionBlur", MB::g_mode); };
+         const auto save_mode = [&]()
+         { reshade::set_config_value(runtime, NAME, "MotionBlur", MB::g_mode); };
          bool motion_blur = MB::g_mode != 0;
          row("Motion Blur");
          if (ImGui::Checkbox("##MotionBlur", &motion_blur))

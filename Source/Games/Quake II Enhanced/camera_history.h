@@ -18,9 +18,9 @@
 namespace Q2CameraHistory
 {
    constexpr UINT kRenderViewByteWidth = 976;
-   constexpr size_t kProjectionBytes = 4 * 16;          // Rows 0-3
-   constexpr size_t kPrevProjectionOffset = 12 * 16;    // Rows 12-15 (offset 192)
-   constexpr size_t kOriginOffset = 52 * 16;            // Rows 52-55 (offset 832)
+   constexpr size_t kProjectionBytes = 4 * 16;       // Rows 0-3
+   constexpr size_t kPrevProjectionOffset = 12 * 16; // Rows 12-15 (offset 192)
+   constexpr size_t kOriginOffset = 52 * 16;         // Rows 52-55 (offset 832)
 
    // Quake units (player speed ~300 u/s, rocket jump ~20 u/frame; teleports/respawns far exceed 128 u)
    constexpr float kCutDistance = 128.f;
