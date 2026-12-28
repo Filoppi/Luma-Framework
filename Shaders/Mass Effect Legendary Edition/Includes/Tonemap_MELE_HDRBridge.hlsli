@@ -21,9 +21,9 @@
 // That means q only exists in the adapted domain. It is not transferable between gamma, LUT codes, scene
 // units and nits, and "MELE_TryRestoreGradeRange" must get the same q this produced.
 //
-// ReinhardRange with In_Peak <= 0 compresses from infinity and is the shifted rational shoulder this needs:
-// identity at and below k, C1 across the seam, asymptotic to 1. ReinhardPiecewise would not do, as it matches
-// value but not derivative at its seam.
+// ReinhardAdvanced with its default PeakIn (FLT_MAX) compresses from infinity and is the shifted rational shoulder this
+// needs: identity at and below k, C1 across the seam, asymptotic to 1. It is NOT ReinhardPiecewise,
+// which matches value but not derivative at its seam.
 //
 // Every check runs before the pow, division or LUT read it protects. An invalid working value can't be
 // recognised afterwards from the output: every grade this feeds passes it through a LUT read or a saturate
@@ -56,7 +56,7 @@ bool MELE_TryBuildGradeProxy(float3 workNative, float r, out float q, out float3
       return true; // No round trip, so no roundoff.
    }
 
-   const float scale = Reinhard::ReinhardRange(m.xxx, k).x / m;
+   const float scale = Reinhard::ReinhardAdvanced(m.xxx, k).x / m;
    const float3 compressed = adapted * scale;
    // See MELE_HDR_BRIDGE_PROXY_EPS: a compressed value genuinely above 1 is a shoulder failure, never clamped.
    if (!(scale > 0.0 && scale <= 1.0) || !MELE_IsFiniteNonNegative(compressed) || max3(compressed) > 1.0 + MELE_HDR_BRIDGE_PROXY_EPS)

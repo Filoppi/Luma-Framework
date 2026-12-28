@@ -1,0 +1,10 @@
+{
+    "version-string":  "1.0.0",
+    "description":  "Luma mod manifest (auto-ensured by Luma.DXP.props)",
+    "name":  "unreal-engine-luma",
+    "dependencies":  [
+                         {
+                             "name":  "dxp"
+                         }
+                     ]
+}

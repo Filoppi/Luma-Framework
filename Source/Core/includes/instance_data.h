@@ -58,11 +58,33 @@ enum class ShaderReplaceDrawType
    NaN,
    // TODO: Add a way to draw on a black render target to see the raw difference? Add a way to only draw 1 on alpha or RGB? Not very needed.
 };
+#if DEVELOPMENT
+// How the color currently being rendered in a command list is encoded, set by games where known.
+// Only used to pick the debug draw texture gamma automatically, it's fine if it's occasionally wrong.
+enum class DisplayEncodingType : uint8_t
+{
+   Unknown,
+   Linear,
+   sRGB,
+};
+#endif // DEVELOPMENT
+
 enum class ShaderCustomDepthStencilType
 {
    None,
    IgnoreTestWriteDepth_IgnoreStencil,
    IgnoreTestDepth_IgnoreStencil,
+};
+
+struct BloomPassData
+{
+   std::array<ComPtr<ID3D11RenderTargetView>, D3D11_REQ_MIP_LEVELS> rtv_mips_x, rtv_mips_y;
+   std::array<ComPtr<ID3D11ShaderResourceView>, D3D11_REQ_MIP_LEVELS> srv_mips_x, srv_mips_y;
+   UINT width = 0;
+   UINT height = 0;
+   int mip_count = 0;
+   ComPtr<ID3D11Buffer> cb;
+   ComPtr<ID3D11BlendState> blend;
 };
 
 // Applies to command lists and command queue (DirectX 11 command list and deferred or immediate contexts, though usually it's for "ID3D11DeviceContext").
@@ -88,6 +110,11 @@ struct __declspec(uuid("90d9d05b-fdf5-44ee-8650-3bfd0810667a")) CommandListData
    // Used when has_drawn_sr isn't available during recording, potential issue if sr fails to draw.
    bool force_scale = false;
 
+#if DEVELOPMENT
+   // Not carried over when a secondary command list is executed on the primary one (we assume the main rendering happens on the primary one)
+   DisplayEncodingType display_encoding = DisplayEncodingType::Unknown;
+#endif // DEVELOPMENT
+
    reshade::api::pipeline pipeline_state_original_compute_shader = reshade::api::pipeline(0);
    reshade::api::pipeline pipeline_state_original_vertex_shader = reshade::api::pipeline(0);
    reshade::api::pipeline pipeline_state_original_pixel_shader = reshade::api::pipeline(0);
@@ -112,6 +139,8 @@ struct __declspec(uuid("90d9d05b-fdf5-44ee-8650-3bfd0810667a")) CommandListData
    // Determined by "dispatch_callbacks_by_shader_hashes" when binding shaders
    DrawOrDispatchCallback dispatch_callback = nullptr;
 
+   // Set to true if you know from a moment onwards all draws will be UI, on this command list
+   bool is_drawing_ui = false;
    // Pre-cached state to know if a target UI shader is bound, only relevant for the UI separation feature.
    bool is_known_ui_shader_bound = false;
 
@@ -257,7 +286,13 @@ struct __declspec(uuid("90d9d05b-fdf5-44ee-8650-3bfd0810667a")) CommandListData
 
 #if DEVELOPMENT
    std::shared_mutex mutex_trace;
-   std::vector<TraceDrawCallData> trace_draw_calls_data;
+#ifdef _WIN64
+   using TraceEntries = std::vector<TraceDrawCallData>;
+#else
+   // Luma: Avoid reallocating the entire trace in the limited 32-bit address space.
+   using TraceEntries = std::deque<TraceDrawCallData>;
+#endif
+   TraceEntries trace_draw_calls_data;
    // The entries of the draw being processed (first, count), "first" is SIZE_MAX outside of them (see "Trace::Draw()")
    std::pair<size_t, size_t> trace_current_draw = {SIZE_MAX, 0};
 
@@ -437,6 +472,7 @@ struct __declspec(uuid("cfebf6d4-d184-4e1a-ac14-09d088e560ca")) DeviceData
    std::shared_ptr<void> debug_draw_frozen_draw_state_stack;
    com_ptr<ID3D11Resource> debug_draw_texture;
    DXGI_FORMAT debug_draw_texture_format = DXGI_FORMAT_UNKNOWN; // The view format, not the texture format
+   DisplayEncodingType debug_draw_texture_display_encoding = DisplayEncodingType::Unknown; // Of the command list the texture was copied from
    uint4 debug_draw_texture_size = {}; // 3rd and 4th channels are Array/MS/Mips
 
    struct TrackBufferData
@@ -525,6 +561,7 @@ struct __declspec(uuid("cfebf6d4-d184-4e1a-ac14-09d088e560ca")) DeviceData
    }
 
    ManagedResources managed_resources;
+   BloomPassData bloom;
 };
 
 struct __declspec(uuid("c5805458-2c02-4ebf-b139-38b85118d971")) SwapchainData

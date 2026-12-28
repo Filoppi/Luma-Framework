@@ -1,6 +1,7 @@
 #define GAME_BEYOND_TWO_SOULS 1
 
 #define LUMA_PATCH_BYTECODE_SYNC 1
+#define LUMA_PATCH_SYNC_MODE_CLONE DEVELOPMENT
 
 #include "..\..\Core\core.hpp"
 

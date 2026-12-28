@@ -10,13 +10,14 @@ cbuffer SmaaMetricsCB : register(b1)
 {
    float4 SmaaRtMetrics;
    // x = off-edge threshold scale: 2 with valid same-sized depth, 1 for plain Ultra with null depth.
-   // y = depth-delta threshold; z = edge strength; w unused. Runtime values account for MELE's hyperbolic depth.
+   // y = relative depth threshold, z = edge strength, w unused.
    float4 SmaaPredication;
 }
 
 #define SMAA_RT_METRICS SmaaRtMetrics
 #define SMAA_PRESET_ULTRA
 #define SMAA_PREDICATION           1
+#define SMAA_PREDICATION_RELATIVE_DEPTH(z) (1.0 - (z)) // Luma: Forward Z, far plane at approximately infinity.
 #define SMAA_PREDICATION_SCALE     SmaaPredication.x
 #define SMAA_PREDICATION_THRESHOLD SmaaPredication.y
 #define SMAA_PREDICATION_STRENGTH  SmaaPredication.z

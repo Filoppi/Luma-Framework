@@ -557,8 +557,14 @@ namespace Mcp
          }
          else if (entry.custom_shader_hash != 0)
          {
-            if (const auto definition = native_shaders_definitions.find(entry.custom_shader_hash); definition != native_shaders_definitions.end())
-               w->Field("luma_shader", definition->second.file_name);
+            const char* luma_shader_name = nullptr;
+            {
+               const std::shared_lock lock_shader_objects(s_mutex_shader_objects);
+               if (const auto definition = native_shaders_definitions.find(entry.custom_shader_hash); definition != native_shaders_definitions.end())
+                  luma_shader_name = definition->second.file_name;
+            }
+            if (luma_shader_name)
+               w->Field("luma_shader", luma_shader_name);
             if (const auto* custom_shader = FindNativeShader(entry.custom_shader_hash))
                WriteCustomShader(w, *custom_shader, false);
          }
@@ -2687,15 +2693,15 @@ namespace Mcp
       RegisterToggles({{"core.allow_patches", &allow_patches}});
 #endif
 #if ENABLE_FIDELITY_SK && DEVELOPMENT && !defined(NDEBUG) // As "FidelityFX::draw_debug_view"
-      RegisterToggles({{"core.fsr_debug_view", &FidelityFX::draw_debug_view}});
+      RegisterToggles({{"core.fsr_debug_view", &SR::debug_view}});
 #endif
       // "DrawSMAA" and "DrawBloom"'s intermediates, the bloom's mips through "mip"
       RegisterTextures({{"core.smaa_edges", [](DeviceData& device_data) -> ID3D11DeviceChild*
                            { return device_data.managed_resources.shader_resource_views["smaa_edge_detection"_h].get(); }},
          {"core.smaa_weights", [](DeviceData& device_data) -> ID3D11DeviceChild*
             { return device_data.managed_resources.shader_resource_views["smaa_blending_weight_calculation"_h].get(); }},
-         {"core.bloom", [](DeviceData&) -> ID3D11DeviceChild*
-            { return draw_bloom_mips.srv_mips_y.empty() ? nullptr : draw_bloom_mips.srv_mips_y[0]; }}});
+         {"core.bloom", [](DeviceData& device_data) -> ID3D11DeviceChild*
+            { return device_data.bloom.srv_mips_y[0].get(); }}});
 
       // "Init()" runs again when ReShade re-inits the addon without unloading it (The Witcher creates a probe D3D9 device first):
       // assigning over the first run's joinable thread would call std::terminate. Keep that server, or restart one that has exited.

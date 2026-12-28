@@ -56,18 +56,12 @@ SamplerState smp_linearclamp_s : register(s0);
 Texture2D<float4> ro_viewcolormap : register(t0);
 StructuredBuffer<postfx_luminance_autoexposure_t> ro_postfx_luminance_buffautoexposure : register(t1);
 
-
-// 3Dmigoto declarations
-#define cmp -
-
 #if 1
 void main(
   float4 v0 : SV_POSITION0,
   out float4 o0 : SV_TARGET0)
 {
   float4 r0,r1,r2,r3;
-  uint4 bitmask, uiDest;
-  float4 fDest;
 
   // Box downsample from subsequent downsample passes 0xAB0EAF9D.
   // They all share the same vertex shader.
@@ -99,7 +93,6 @@ void main(
   r0.xyz = max(float3(0,0,0), r0.xyz);
   o0.w = dot(r0.xyz, float3(0.212599993,0.715200007,0.0722000003));
   o0.xyz = r0.xyz;
-  return;
 }
 #else // Experimental.
 void main(
@@ -107,8 +100,6 @@ void main(
   out float4 o0 : SV_TARGET0)
 {
   float4 r0,r1;
-  uint4 bitmask, uiDest;
-  float4 fDest;
 
   // Custom filter, 13 bilinear texture fetches.
   // https://www.iryoku.com/next-generation-post-processing-in-call-of-duty-advanced-warfare/
@@ -158,6 +149,5 @@ void main(
   r0.xyz = max(float3(0,0,0), r0.xyz);
   o0.w = dot(inner_ring * 2.0, float3(0.212599993,0.715200007,0.0722000003)); // Used to build histogram.
   o0.xyz = r0.xyz;
-  return;
 }
 #endif

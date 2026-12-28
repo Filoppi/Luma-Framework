@@ -17,6 +17,7 @@ static const float DefaultGamma = 2.2f;
 #endif
 static const float3 Rec709_Luminance = float3(0.2126f, 0.7152f, 0.0722f);
 static const float3 Rec2020_Luminance = float3(0.2627066f, 0.6779996f, 0.0592938f);
+static const float3 Rec2020Mod_Luminance = float3(0.255602529f, 0.693045480f, 0.051351991f);
 static const float3 AP1_Luminance = float3(0.2722287168f, 0.6740817658f, 0.0536895174f);
 static const float HDR10_MaxWhiteNits = 10000.0f;
 static const float ITU_WhiteLevelNits = 203.0f;
@@ -52,6 +53,19 @@ static const float3x3 AP1_2_XYZ = float3x3
     0.2722287168f, 0.6740817658f, 0.0536895174f,
     -0.0055746495f, 0.0040607335f, 1.0103391003f);
 
+// AP1 primaries with a D65 white point. The regular ACES AP1 matrices use D60.
+static const float3x3 AP1_D65_2_XYZ = float3x3(
+	 0.6475071987f, 0.1343791401f, 0.1685695883f,
+	 0.2660864084f, 0.6759677956f, 0.0579457960f,
+	-0.0054488684f, 0.0040720952f, 1.0904345240f);
+
+static const float3x3 XYZ_2_AP1_D65 = float3x3(
+	 1.6789045764f, -0.3323010164f, -0.2418822960f,
+	-0.6618111612f,  1.6108246262f,  0.0167095955f,
+	 0.0108608889f, -0.00767592688f,  0.9157945297f);
+
+static const float3 AP1_D65_Luminance = AP1_D65_2_XYZ[1];
+
 static const float3x3 XYZ_2_BT2020 = float3x3
 	(1.7166511880f, -0.3556707838f, -0.2533662814f,
     -0.6666843518f, 1.6164812366f, 0.0157685458f,
@@ -62,11 +76,14 @@ static const float3x3 XYZ_2_BT709 = float3x3
     -0.9692436363f, 1.8759675015f, 0.0415550574f,
     0.0556300797f, -0.2039769589f, 1.0569715142f);
 
+static const float3x3 BT709_TO_AP1_D65_MAT = mul(XYZ_2_AP1_D65, BT709_2_XYZ);
+static const float3x3 AP1_D65_TO_BT709_MAT = mul(XYZ_2_BT709, AP1_D65_2_XYZ);
 
 
 #define CS_BT709 0
 #define CS_BT2020 1
 #define CS_AP1 2
+#define CS_BT2020MOD 3
 
 #define CS_DEFAULT CS_BT709
 
@@ -75,12 +92,16 @@ float GetLuminance(float3 color, uint colorSpace = CS_DEFAULT)
 	if (colorSpace == CS_BT2020)
 	{
 		return dot(color, Rec2020_Luminance);
-	}
+    }
+    else if (colorSpace == CS_BT2020MOD)
+    {
+        return dot(color, Rec2020Mod_Luminance);
+    }
 	else if (colorSpace == CS_AP1)
 	{
 		// AP1 is basically DCI-P3 with a D65 white point
 		return dot(color, AP1_Luminance);
-	}
+    }
 	return dot(color, Rec709_Luminance);
 }
 
@@ -234,16 +255,17 @@ float3 CorrectNegativeLuminance(float3 Color, float3 LuminanceVec)
 // "PositivesSmoothingRatio" should be from 0 to 1, mapping the smoothing start from "0" to "MaxRange"; usually a something like "0.2" would be a good start.
 // It's there to prevent a step in gradients, when highlights start having out of range values.
 // It starts smoothing in the darkening and desaturation earlier, so the results appear more natural (smooth).
-float3 CorrectOutOfRangeColor(float3 Color, bool FixNegatives = true, bool FixPositives = true, float PositivesDesaturationVsDarkeningRatio = 1.0, float MaxRange = 1.0, float PositivesSmoothingRatio = 0.0, uint ColorSpace = CS_DEFAULT)
+// "LuminanceVec" are the luminance weights of the color's color space, for color spaces that don't have a "CS_*" define.
+float3 CorrectOutOfRangeColor(float3 Color, float3 LuminanceVec, bool FixNegatives = true, bool FixPositives = true, float PositivesDesaturationVsDarkeningRatio = 1.0, float MaxRange = 1.0, float PositivesSmoothingRatio = 0.0)
 {
   if (FixNegatives && any(Color < 0.0)) // Optional "optimization" branch
   {
-    float colorLuminance = GetLuminance(Color, ColorSpace);
+    float colorLuminance = dot(Color, LuminanceVec);
 
     float3 positiveColor = max(Color, 0.0);
 	float3 negativeColor = min(Color, 0.0);
-	float positiveLuminance = GetLuminance(positiveColor, ColorSpace);
-	float negativeLuminance = GetLuminance(negativeColor, ColorSpace);
+	float positiveLuminance = dot(positiveColor, LuminanceVec);
+	float negativeLuminance = dot(negativeColor, LuminanceVec);
 	// Desaturate until we are not out of gamut anymore
 	if (colorLuminance > FLT_MIN)
 	{
@@ -275,7 +297,7 @@ float3 CorrectOutOfRangeColor(float3 Color, bool FixNegatives = true, bool FixPo
   if (FixPositives && colorPeak > startRange) // Optional "optimization" branch
   {	
 	// Find out the required darkening and desaturation amounts to contain the color within the max range value.
-  	float colorLuminance = GetLuminance(Color, ColorSpace); // Expected to be > 0 if we got here, otherwise run "FixNegatives".
+  	float colorLuminance = dot(Color, LuminanceVec); // Expected to be > 0 if we got here, otherwise run "FixNegatives".
   	float targetLuminance = min(colorLuminance, smoothedRange);
     float colorLuminanceInExcess = targetLuminance - smoothedRange; // This would be ~0 if we previously tonemapped by luminance to the same peak, otherwise it might be negative...
     float maxColorInExcess = colorPeak - smoothedRange; // This is guaranteed to be >= "colorLuminanceInExcess"
@@ -318,6 +340,12 @@ float3 CorrectOutOfRangeColor(float3 Color, bool FixNegatives = true, bool FixPo
   }
 
   return Color;
+}
+
+float3 CorrectOutOfRangeColor(float3 Color, bool FixNegatives = true, bool FixPositives = true, float PositivesDesaturationVsDarkeningRatio = 1.0, float MaxRange = 1.0, float PositivesSmoothingRatio = 0.0, uint ColorSpace = CS_DEFAULT)
+{
+  const float3 luminanceVec = ColorSpace == CS_BT2020 ? Rec2020_Luminance : (ColorSpace == CS_AP1 ? AP1_Luminance : (ColorSpace == CS_BT2020MOD ? Rec2020Mod_Luminance : Rec709_Luminance));
+  return CorrectOutOfRangeColor(Color, luminanceVec, FixNegatives, FixPositives, PositivesDesaturationVsDarkeningRatio, MaxRange, PositivesSmoothingRatio);
 }
 
 float3 linear_to_gamma(float3 Color, int ClampType = GCT_DEFAULT, float Gamma = DefaultGamma)
@@ -460,7 +488,7 @@ float3 linear_to_sRGB_gamma(float3 Color, int ClampType = GCT_DEFAULT)
 // TODO: move these to Math.hlsl? Also merge them with the others that are already there...
 float sqr_mirrored(float x)
 {
-	return sqr(x) * Sign_Fast(x);
+	return x * abs(x);
 }
 float sqrt_mirrored(float x)
 {
@@ -472,7 +500,7 @@ float pow_mirrored(float x, float y)
 }
 float3 sqr_mirrored(float3 x)
 {
-	return sqr(x) * Sign_Fast(x);
+	return x * abs(x);
 }
 float3 sqrt_mirrored(float3 x)
 {
@@ -484,7 +512,7 @@ float3 pow_mirrored(float3 x, float3 y)
 }
 float4 sqr_mirrored(float4 x)
 {
-	return sqr(x) * Sign_Fast(x);
+	return x * abs(x);
 }
 float4 sqrt_mirrored(float4 x)
 {
@@ -633,6 +661,16 @@ static const float3x3 BT2020_2_BT709 = {
 	-0.12455047667026519775390625f,     1.13289988040924072265625f,     -0.0083494223654270172119140625f,
 	-0.01815076358616352081298828125f, -0.100578896701335906982421875f,  1.11872971057891845703125f };
 
+static const float3x3 BT709_TO_BT2020MOD = float3x3(
+  0.644370757f, 0.335982722f, 0.019646521f,
+  0.067952940f, 0.901486274f, 0.030560787f,
+  0.016391439f, 0.088013308f, 0.895595253f);
+
+static const float3x3 BT2020MOD_TO_BT709 = float3x3(
+   1.615627549f, -0.600683176f, -0.014944373f,
+  -0.121185347f, 1.158043342f, -0.036857995f,
+  -0.017660363f, -0.102811134f, 1.120471497f);
+
 // SMPTE 170M - BT.601 (NTSC-M) (USA) -> BT.709
 static const float3x3 BT601_2_BT709 = {
     0.939497225737661f,					0.0502268452914346f,			0.0102759289709032f,
@@ -661,6 +699,16 @@ float3 BT2020_To_BT709(float3 color)
 	return mul(BT2020_2_BT709, color);
 }
 
+float3 BT709_To_BT2020Mod(float3 color)
+{
+    return mul(BT709_TO_BT2020MOD, color);
+}
+
+float3 BT2020Mod_To_BT709(float3 color)
+{
+    return mul(BT2020MOD_TO_BT709, color);
+}
+
 float3 BT601_To_BT709(float3 color)
 {
 	return mul(BT601_2_BT709, color);
@@ -671,11 +719,19 @@ float3 FromColorSpaceToColorSpace(float3 color, uint colorSpaceIn, uint colorSpa
 	if (colorSpaceIn == CS_BT709 && colorSpaceOut == CS_BT2020)
 	{
 		return BT709_To_BT2020(color);
-	}
+    }
+    if (colorSpaceIn == CS_BT709 && colorSpaceOut == CS_BT2020MOD)
+    {
+        return BT709_To_BT2020Mod(color);
+    }
 	else if (colorSpaceIn == CS_BT2020 && colorSpaceOut == CS_BT709)
 	{
 		return BT2020_To_BT709(color);
-	}
+    }
+    else if (colorSpaceIn == CS_BT2020MOD && colorSpaceOut == CS_BT709)
+    {
+        return BT2020Mod_To_BT709(color);
+    }
 	else if (colorSpaceIn == colorSpaceOut)
 	{
 		return color;
@@ -935,24 +991,99 @@ float3 EmulateShadowOffset(float3 Color, float3 Offset, bool LinearInOut = true,
 	return Color;
 }
 
-// If our color has any negative values (e.g. scRGB) and we want to multiply it by a factor,
+// If our color has any negative values (e.g. scRGB) and we want to multiply it by a factor (a tint),
 // we should flip the scaling direction when the source color is below 0.
 // For example, if the red multiplier was 1.5, meaning the final color would end up being more red,
 // if we start from a negative red value (which would expand the gamut on blue/green),
 // we don't want to further push the negative red value out (lower it),
 // but increase it (bring it closer to 0) by dividing it, which will do its job of making the color more red.
-// With the "Advanced" flag, we split the tint in scale and rgb ratio (chrominance) so that uniform/greyscale tints would still apply as normal multiplications, without flipping on negative color channels.
-float3 MultiplyExtendedGamutColor(float3 Color, float3 Scale, bool Enabled = true, bool Advanced = false)
+// With the "Advanced" flag, we split the tint in scale (luminance) and rgb ratio (chroma+hue) so that uniform/greyscale tints would still apply as normal multiplications, without flipping on negative color channels.
+float3 MultiplyExtendedGamutColor(float3 Color, float3 Scale, bool Enabled = true, bool Advanced = false, float3 RGBWeights = 1.0 / 3.0)
 {
 	if (!Enabled)
 		return Color * Scale;
-	if (!Advanced || any(Scale < 0.0)) // A "Scale" with negative components (very unlikely) could make its average 0, invalidating the formulate below 
-		return float3((Color.x >= 0.0 || Scale.x == 0.0) ? (Color.x * Scale.x) : (Color.x / Scale.x), (Color.y >= 0.0 || Scale.y == 0.0) ? (Color.y * Scale.y) : (Color.y / Scale.y), (Color.z >= 0.0 || Scale.z == 0.0) ? (Color.z * Scale.z) : (Color.z / Scale.z));
-	float neutralScale = dot(Scale, 1.0 / 3.0);
-	float3 chromaScale = neutralScale != 0.0 ? (Scale / neutralScale) : 1.0;
-	Color = float3((Color.x >= 0.0 || Scale.x == 0.0) ? (Color.x * chromaScale.x) : (Color.x / chromaScale.x), (Color.y >= 0.0 || Scale.y == 0.0) ? (Color.y * chromaScale.y) : (Color.y / chromaScale.y), (Color.z >= 0.0 || Scale.z == 0.0) ? (Color.z * chromaScale.z) : (Color.z / chromaScale.z));
-	Color *= neutralScale;
-	return Color;
+
+#if 0 // Clamp externally if needed, the funcs below work anyway
+	Scale = max(Scale, 0.0); // A scale with negative components makes little sense
+#endif
+
+	float3 negativeScale;
+	if (!Advanced)
+	{
+		// Negative channels peak at a gain of one and smoothly converge to zero for both lower and higher gains (a gain and its reciprocal have the same effect). This never expands gamut on negative colors.
+		negativeScale = 2.0 * Scale / (1.0 + sqr(Scale));
+	}
+	else
+	{
+		// Only does anything if the scale isn't normalized to a neutral (weighted) scale of 1 (e.g. it includes an exposure/brightness change), otherwise it's identical to the non advanced branch
+		float neutralScale = max(dot(Scale, RGBWeights), 0.0); // Can be the luminance weights. All expected to be > 0. A negative neutral scale (only possible with mixed sign scales) makes no sense.
+		negativeScale = 2.0 * Scale * sqr(neutralScale) / max(sqr(neutralScale) + sqr(Scale), FLT_MIN);
+	}
+	return Color * select(Color >= 0.0, Scale, negativeScale);
+}
+
+// Reduces the additive offset near black and restores the full offset above the shadow range.
+// Remapping offsets as contrast better preserves the original feel while also improving visibility.
+// The output can go beyond the source gamut and even produce colors with invalid luminances, fix it up after.
+// This is all per channel and maintans the target hue.
+// The default "OffsetMatchingPoint" matches very deep shadow for good visibility.
+float3 RemapColorOffsetAsContrast(float3 Color, float3 Offset, float3 RemapAmount = 1.0, float ContrastPivot = MidGray, bool RemapNegativeOffsets = true, bool RemapPositiveOffsets = true, float OffsetMatchingPoint = 1.0 / 100.0)
+{
+#if 1
+	const float3 AbsOffset = abs(Offset);
+	// Negative offsets need a range of at least twice the offset, or the result wouldn't keep the order of values near black
+	const float3 PositiveOffsetRange = min(AbsOffset, OffsetMatchingPoint);
+	const float3 NegativeOffsetRange = max(min(AbsOffset * 10.0, ContrastPivot), AbsOffset * 2.0);
+	const float3 OffsetRange = max(select(Offset < 0.0, NegativeOffsetRange, PositiveOffsetRange), 1e-6);
+
+	float3 OffsetReduction = saturate(RemapAmount) * sqr(1.0 - saturate(Color / OffsetRange));
+	if (!RemapPositiveOffsets)
+		OffsetReduction = select(Offset > 0.0, 0.0, OffsetReduction);
+	if (!RemapNegativeOffsets)
+		OffsetReduction = select(Offset < 0.0, 0.0, OffsetReduction);
+
+	return Color + (Offset * (1.0 - OffsetReduction));
+#else
+	// Don't ramp values too much beyond the offset range, otherwise the contrast adjustments would be extreme there
+	float3 RemapFalloff = 1.0 - sqr(saturate(Color / max(abs(Offset * select(Offset < 0.0, 10.0, 1.0)), 1e-6)));
+	RemapAmount *= RemapFalloff;
+
+	float3 ScaledOffset = Offset * RemapAmount;
+	if (!RemapPositiveOffsets)
+		ScaledOffset = min(ScaledOffset, 0.0);
+	if (!RemapNegativeOffsets)
+		ScaledOffset = max(ScaledOffset, 0.0);
+
+	float3 ColorContrastOffsetScale = 1.0;
+#if 1
+	// Match an anchored point dynamically.
+
+	// Clamp the offset so that the math below is guaranteed to produce mathematically valid results.
+	// In other words, it's a workaround to prevent too strong offsets from flipping color due to the contrast matching not having a valid solution (no meeting point),
+	// so we reconstruct the remap amount after limiting it to a safe range.
+	static const float Threshold = 0.5; // Can go up to ~0.999 but results can then be too extreme
+	ScaledOffset = clamp(ScaledOffset, -ContrastPivot * 0.5 * Threshold, (ContrastPivot - OffsetMatchingPoint) * Threshold);
+
+	// Shift the matching point with "ScaledOffset" if it's negative to make sure there is a solution to the equation
+	const float3 FinalOffsetMatchingPoint = max(OffsetMatchingPoint, max(-ScaledOffset, 0.0) * 2.0);
+	ColorContrastOffsetScale -= log(1.0 + (ScaledOffset / FinalOffsetMatchingPoint)) / log(ContrastPivot / FinalOffsetMatchingPoint);
+#else
+	// The multiplier value was found with mathematical tests and works for most params combinations. Cheap.
+	ColorContrastOffsetScale -= ScaledOffset * 15.0;
+
+	// Safety (note that this makes "RemainingOffset" not fully accurate).
+	ColorContrastOffsetScale = clamp(ColorContrastOffsetScale, 0.05, 4.0);
+#endif
+
+	float3 RemainingOffset = Offset - ScaledOffset;
+
+	float3 RemappedColor = pow(abs(Color) * (1.0 / ContrastPivot), ColorContrastOffsetScale) * ContrastPivot * Sign_Fast(Color);
+
+	// The contrast matching partially applied some offset already, so apply the remaning.
+	float3 OffsettedColor = RemappedColor + RemainingOffset;
+
+	return OffsettedColor;
+#endif
 }
 
 #endif // SRC_COLOR_HLSL

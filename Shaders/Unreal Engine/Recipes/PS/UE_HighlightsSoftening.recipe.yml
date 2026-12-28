@@ -1,0 +1,109 @@
+# UE 4.8+ tonemappers (that are patched, not replaced): compresses the scene highlights before bloom is added,
+# to avoid the segmentation (stepped edges) around strong lights. Mirrors "LumaHDR::SoftenHighlights()" (see "Includes/LumaHDR.hlsl"),
+# used by the UE3 and UE 4.0-4.7 replacement tonemappers.
+#
+# The tonemappers do "LinearColor = SceneColor * ColorScale0 + Bloom; LinearColor *= ExposureScale;", which compiles to:
+#   mad rX, scene, cbN[ColorScale0], bloom
+#   mul rY, rX, exposure (usually "v1.xxxx", from the vertex shader)
+# The compression needs to run on the exposed scene (1 being SDR white), so this becomes:
+#   T = scene * ColorScale0 * exposure
+#   T = min(T, s) + s * ln(max(1 + a * (T / s - 1), 1)) / a (equivalent to the branch in the HLSL version)
+#   rY = bloom * exposure + T
+# Strength "a" 0.85 and shoulder start "s" 1.35 are baked in the immediates below ("a / s", "1 - a" and "s * ln(2) / a", as "log" is base 2).
+# The Unreal plugin runs this on the tonemappers it finds, if "ENABLE_HIGHLIGHTS_SOFTENING" is on (never on other shaders).
+version: 1
+env:
+  enabled: true
+steps:
+  - kind: apply_rule
+    name: detect_bloom_and_exposure_probe
+    required: false
+    rewrite_mode: none
+    rule:
+      match:
+        - opcode: mad
+          operands:
+            - {type: temp, indices: [{capture: combined_reg}]}
+            - {any: true}
+            - {type: constant_buffer}
+            - {any: true}
+        - opcode: mul
+          operands:
+            - {any: true}
+            - {type: temp, indices: [{match_capture: combined_reg}]}
+            - {any: true}
+
+  - kind: add_resource
+    name: add_softening_temps
+    condition:
+      and:
+        - is: enabled
+        - is: detect_bloom_and_exposure_probe
+    temps: [softened_scene, softening_log]
+
+  - kind: apply_rule
+    name: soften_highlights_before_bloom
+    required: false
+    condition:
+      and:
+        - is: enabled
+        - is: detect_bloom_and_exposure_probe
+    rewrite_mode: replace
+    rule:
+      match:
+        - opcode: mad
+          operands:
+            - {type: temp, indices: [{capture: combined_reg}]}
+            - {any: true, capture: scene}
+            - {type: constant_buffer, capture: scene_tint}
+            - {any: true, capture: bloom}
+        - opcode: mul
+          operands:
+            - {any: true, capture: exposed_dst}
+            - {type: temp, indices: [{match_capture: combined_reg}]}
+            - {any: true, capture: exposure}
+      emit:
+        # All 4 channels are written to the temps (whatever the original mask was), the sources' swizzles already map each channel, the extra one is ignored
+        - opcode: mul
+          operands:
+            - {type: temp, handle: {name: softened_scene}, components: {selection_mode: mask, value: xyzw}}
+            - {capture: scene}
+            - {capture: scene_tint}
+        - opcode: mul
+          operands:
+            - {type: temp, handle: {name: softened_scene}, components: {selection_mode: mask, value: xyzw}}
+            - {type: temp, handle: {name: softened_scene}, components: {selection_mode: swizzle, value: xyzw}}
+            - {capture: exposure}
+        - opcode: mad
+          operands:
+            - {type: temp, handle: {name: softening_log}, components: {selection_mode: mask, value: xyzw}}
+            - {type: temp, handle: {name: softened_scene}, components: {selection_mode: swizzle, value: xyzw}}
+            - {type: immediate32, immediates_f32: [0.62962963, 0.62962963, 0.62962963, 0.62962963]}
+            - {type: immediate32, immediates_f32: [0.15, 0.15, 0.15, 0.15]}
+        - opcode: max
+          operands:
+            - {type: temp, handle: {name: softening_log}, components: {selection_mode: mask, value: xyzw}}
+            - {type: temp, handle: {name: softening_log}, components: {selection_mode: swizzle, value: xyzw}}
+            - {type: immediate32, immediates_f32: [1.0, 1.0, 1.0, 1.0]}
+        - opcode: log
+          operands:
+            - {type: temp, handle: {name: softening_log}, components: {selection_mode: mask, value: xyzw}}
+            - {type: temp, handle: {name: softening_log}, components: {selection_mode: swizzle, value: xyzw}}
+        - opcode: min
+          operands:
+            - {type: temp, handle: {name: softened_scene}, components: {selection_mode: mask, value: xyzw}}
+            - {type: temp, handle: {name: softened_scene}, components: {selection_mode: swizzle, value: xyzw}}
+            - {type: immediate32, immediates_f32: [1.35, 1.35, 1.35, 1.35]}
+        - opcode: mad
+          operands:
+            - {type: temp, handle: {name: softened_scene}, components: {selection_mode: mask, value: xyzw}}
+            - {type: temp, handle: {name: softening_log}, components: {selection_mode: swizzle, value: xyzw}}
+            - {type: immediate32, immediates_f32: [1.10088082, 1.10088082, 1.10088082, 1.10088082]}
+            - {type: temp, handle: {name: softened_scene}, components: {selection_mode: swizzle, value: xyzw}}
+        # The exposure wasn't applied to the bloom yet
+        - opcode: mad
+          operands:
+            - {capture: exposed_dst}
+            - {capture: bloom}
+            - {capture: exposure}
+            - {type: temp, handle: {name: softened_scene}, components: {selection_mode: swizzle, value: xyzw}}

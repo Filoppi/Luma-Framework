@@ -11,6 +11,12 @@ cbuffer _Globals : register(b0)
     float g_fTanHalfV : packoffset(c5.y);
 }
 
+// Luma: VS 0x963A773F multiplies the position by these four vectors to produce clip space.
+cbuffer SceneProjection : register(b1)
+{
+    float4 ViewProjectionRows[4];
+}
+
 #include "Includes/Settings.hlsl"
 
 #if XE_GTAO_QUALITY == 0 // Low
@@ -37,7 +43,7 @@ cbuffer _Globals : register(b0)
 #endif
 
 #ifndef EFFECT_FALLOFF_RANGE
-#define EFFECT_FALLOFF_RANGE 0.005 // Default 0.615
+#define EFFECT_FALLOFF_RANGE 0.615 // Default 0.615
 #endif
 
 #ifndef SAMPLE_DISTRIBUTION_POWER
@@ -78,11 +84,22 @@ cbuffer _Globals : register(b0)
 
 //
 
-#define VIEWPORT_PIXEL_SIZE g_f4RTSize.zw
+static float2 aoPixelSize;
+#define VIEWPORT_PIXEL_SIZE aoPixelSize
 
-#define NDC_TO_VIEW_MUL float2(g_fTanHalfH * 2.0, g_fTanHalfV * -2.0)
-#define NDC_TO_VIEW_ADD float2(-g_fTanHalfH, g_fTanHalfV)
-#define NDC_TO_VIEW_MUL_X_PIXEL_SIZE (NDC_TO_VIEW_MUL * VIEWPORT_PIXEL_SIZE)
+float2 XeGTAO_GetTanHalfFov()
+{
+    // Luma: The lengths of the clip X and Y axes remove the view rotation.
+    float3 x = float3(ViewProjectionRows[0].x, ViewProjectionRows[1].x, ViewProjectionRows[2].x);
+    float3 y = float3(ViewProjectionRows[0].y, ViewProjectionRows[1].y, ViewProjectionRows[2].y);
+    float2 scale = float2(length(x), length(y));
+    float aspect = g_f4RTSize.x * g_f4RTSize.w;
+    if (scale.x > 0.0 && abs(scale.y - scale.x * aspect) < 0.01 * scale.y)
+        return rcp(scale);
+
+    // Luma: Without an occlusion query this frame, derive horizontal FOV from vertical FOV.
+    return g_fTanHalfV * float2(aspect, 1.0);
+}
 
 #define XE_GTAO_DEPTH_MIP_LEVELS 5.0
 #define XE_GTAO_OCCLUSION_TERM_SCALE 1.5
@@ -92,6 +109,13 @@ cbuffer _Globals : register(b0)
 
 float XeGTAO_ScreenSpaceToViewSpaceDepth(const float screenDepth)
 {
+    // Luma: Use Infinite's depth coefficients, scaling the game's near plane of 10 to XeGTAO's 0.1.
+    if (OcclusionFadeoutParameters.z < 0.0 && OcclusionFadeoutParameters.w < 0.0)
+    {
+        float invDepth = min(screenDepth, 0.999) * OcclusionFadeoutParameters.z - OcclusionFadeoutParameters.w;
+        return 0.01 / max(invDepth, 0.01 / CAMERA_CLIP_FAR);
+    }
+
     float depthLinearizeMul = CAMERA_CLIP_FAR * CAMERA_CLIP_NEAR / (CAMERA_CLIP_FAR - CAMERA_CLIP_NEAR);
     float depthLinearizeAdd = CAMERA_CLIP_FAR / (CAMERA_CLIP_FAR - CAMERA_CLIP_NEAR);
 
@@ -104,11 +128,20 @@ float XeGTAO_ScreenSpaceToViewSpaceDepth(const float screenDepth)
     return depthLinearizeMul / (depthLinearizeAdd - screenDepth);
 }
 
+#include "Includes/BioShockAO.hlsl"
+
 // This is also a good place to do non-linear depth conversion for cases where one wants the 'radius' (effectively the threshold between near-field and far-field GI), 
 // is required to be non-linear (i.e. very large outdoors environments).
 float XeGTAO_ClampDepth(float depth)
 {
     return clamp(depth, 0.0, 3.402823466e+38);
+}
+
+// Luma: Scale the radius with distance like Prey and MGS4, using MGS4's 25 to 100 m ramp.
+float GetEffectRadius(float viewspaceZ)
+{
+    float scalingProgress = saturate((viewspaceZ - 25.0) / 75.0);
+    return EFFECT_RADIUS * RADIUS_MULTIPLIER * lerp(1.0, 5.0, scalingProgress);
 }
 
 // weighted average depth filter
@@ -117,7 +150,7 @@ float XeGTAO_DepthMIPFilter(float depth0, float depth1, float depth2, float dept
     float maxDepth = max(max(depth0, depth1), max(depth2, depth3));
 
     const float depthRangeScaleFactor = 0.75; // found empirically :)
-    const float effectRadius = depthRangeScaleFactor * EFFECT_RADIUS * RADIUS_MULTIPLIER;
+    const float effectRadius = depthRangeScaleFactor * GetEffectRadius(maxDepth);
     const float falloffRange = EFFECT_FALLOFF_RANGE * effectRadius;
     const float falloffFrom = effectRadius * (1.0 - EFFECT_FALLOFF_RANGE);
 
@@ -140,7 +173,11 @@ void XeGTAO_PrefilterDepths16x16(uint2 dispatchThreadID, uint2 groupThreadID, Te
     // MIP 0
     const uint2 baseCoord = dispatchThreadID;
     const uint2 pixCoord = baseCoord * 2;
-    float4 depths4 = sourceNDCDepth.GatherRed(depthSampler, float2(pixCoord * VIEWPORT_PIXEL_SIZE), int2(1, 1));
+    float4 depths4;
+    depths4.w = sourceNDCDepth.Load(int3(BioShockAODepthCoord(pixCoord, sourceNDCDepth, outDepth0), 0)).x;
+    depths4.z = sourceNDCDepth.Load(int3(BioShockAODepthCoord(pixCoord + uint2(1, 0), sourceNDCDepth, outDepth0), 0)).x;
+    depths4.x = sourceNDCDepth.Load(int3(BioShockAODepthCoord(pixCoord + uint2(0, 1), sourceNDCDepth, outDepth0), 0)).x;
+    depths4.y = sourceNDCDepth.Load(int3(BioShockAODepthCoord(pixCoord + 1, sourceNDCDepth, outDepth0), 0)).x;
     float depth0 = XeGTAO_ClampDepth(XeGTAO_ScreenSpaceToViewSpaceDepth(depths4.w));
     float depth1 = XeGTAO_ClampDepth(XeGTAO_ScreenSpaceToViewSpaceDepth(depths4.z));
     float depth2 = XeGTAO_ClampDepth(XeGTAO_ScreenSpaceToViewSpaceDepth(depths4.x));
@@ -225,10 +262,10 @@ float XeGTAO_PackEdges(float4 edgesLRTB)
 }
 
 // Inputs are screen XY and viewspace depth, output is viewspace position
-float3 XeGTAO_ComputeViewspacePosition(float2 screenPos, float viewspaceDepth)
+float3 XeGTAO_ComputeViewspacePosition(float2 screenPos, float viewspaceDepth, float2 ndcToViewMul)
 {
     float3 ret;
-    ret.xy = (NDC_TO_VIEW_MUL * screenPos.xy + NDC_TO_VIEW_ADD) * viewspaceDepth;
+    ret.xy = ((screenPos - 0.5) * ndcToViewMul) * viewspaceDepth;
     ret.z = viewspaceDepth;
     return ret;
 }
@@ -250,6 +287,13 @@ float XeGTAO_FastACos(float inX)
     return inX >= 0 ? res : PI - res;
 }
 
+#if VISIBILITY_BITMASK
+#define XE_GTAO_NORMALIZE_VISIBILITY 1
+#include "../Includes/XeGTAO_VisibilityBitmask.hlsl"
+#endif
+// Luma: Spread AO slices evenly around each pixel's view vector. Screen space slices are biased at the edges of ultrawide FOVs.
+#include "../Includes/XeGTAO_ViewCenteredSlices.hlsl"
+
 void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, Texture2D sourceViewspaceDepth, SamplerState depthSampler, RWTexture2D<unorm float2> outWorkingAOTermAndEdges)
 {
     float2 normalizedScreenPos = (pixCoord + 0.5) * VIEWPORT_PIXEL_SIZE;
@@ -269,16 +313,24 @@ void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, 
     float4 edgesLRTB = XeGTAO_CalculateEdges(viewspaceZ, pixLZ, pixRZ, pixTZ, pixBZ);
     const float edges = XeGTAO_PackEdges(edgesLRTB);
 
+    // Luma: The far plane has no surface to occlude.
+    if (viewspaceZ >= CAMERA_CLIP_FAR)
+    {
+        outWorkingAOTermAndEdges[pixCoord] = float2(1.0 / XE_GTAO_OCCLUSION_TERM_SCALE, edges);
+        return;
+    }
+
     // Move center pixel slightly towards camera to avoid imprecision artifacts due to depth buffer imprecision; offset depends on depth texture format used
     viewspaceZ *= 0.99999; // this is good for FP32 depth buffer
 
-    const float3 pixCenterPos = XeGTAO_ComputeViewspacePosition(normalizedScreenPos, viewspaceZ);
+    const float2 ndcToViewMul = XeGTAO_GetTanHalfFov() * float2(2.0, -2.0);
+    const float3 pixCenterPos = XeGTAO_ComputeViewspacePosition(normalizedScreenPos, viewspaceZ, ndcToViewMul);
     const float3 viewVec = normalize(-pixCenterPos);
 
     // prevents normals that are facing away from the view vector - xeGTAO struggles with extreme cases, but in Vanilla it seems rare so it's disabled by default
     viewspaceNormal = normalize(viewspaceNormal + max(0, -dot(viewspaceNormal, viewVec)) * viewVec);
 
-    const float effectRadius = EFFECT_RADIUS * RADIUS_MULTIPLIER;
+    const float effectRadius = GetEffectRadius(viewspaceZ);
     const float sampleDistributionPower = SAMPLE_DISTRIBUTION_POWER;
     const float thinOccluderCompensation = THIN_OCCLUDER_COMPENSATION;
     const float falloffRange = EFFECT_FALLOFF_RANGE * effectRadius;
@@ -299,7 +351,7 @@ void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, 
         const float pixelTooCloseThreshold = 1.3; // if the offset is under approx pixel size (pixelTooCloseThreshold), push it out to the minimum distance
 
         // approx viewspace pixel size at pixCoord; approximation of NDCToViewspace( normalizedScreenPos.xy + consts.ViewportPixelSize.xy, pixCenterPos.z ).xy - pixCenterPos.xy;
-        const float2 pixelDirRBViewspaceSizeAtCenterZ = viewspaceZ.xx * NDC_TO_VIEW_MUL_X_PIXEL_SIZE;
+        const float2 pixelDirRBViewspaceSizeAtCenterZ = viewspaceZ.xx * ndcToViewMul * VIEWPORT_PIXEL_SIZE;
 
         float screenspaceRadius = effectRadius * rcp(pixelDirRBViewspaceSizeAtCenterZ.x);
 
@@ -309,6 +361,11 @@ void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, 
         // this is the min distance to start sampling from to avoid sampling from the center pixel (no useful data obtained from sampling center pixel)
         const float minS = pixelTooCloseThreshold * rcp(screenspaceRadius);
 
+#if VISIBILITY_BITMASK
+        float bitmaskVisibility = 0.0;
+        float bitmaskWeight = 0.0;
+#endif
+
         //[unroll]
         for (float slice = 0.0; slice < SLICE_COUNT; slice++) {
             float sliceK = (slice + noiseSlice) / SLICE_COUNT;
@@ -316,16 +373,26 @@ void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, 
             float phi = sliceK * XE_GTAO_PI;
             float cosPhi = cos(phi);
             float sinPhi = sin(phi);
+#if XE_GTAO_VIEW_CENTERED_SLICES
+            // Luma: Spread the slices evenly around the view vector (as in GT-VBAO), not evenly in screen space.
+            // Off center, screen space angles bunch up around the view vector by up to 1/cos(off axis angle), which biases ultrawide edges.
+            const float3 orthoDirectionVec = XeGTAO_ViewCenteredSliceDirection(viewVec, cosPhi, sinPhi);
+            // March along the slice's screen space projection
+            float2 omega = XeGTAO_ProjectSlice(orthoDirectionVec, pixCenterPos, ndcToViewMul * VIEWPORT_PIXEL_SIZE);
+#else
             float2 omega = float2(cosPhi, -sinPhi); //lpfloat2 on omega causes issues with big radii
+#endif
 
             // convert to screen units (pixels) for later use
             omega *= screenspaceRadius;
 
+#if !XE_GTAO_VIEW_CENTERED_SLICES
             // line 8 from the paper
             const float3 directionVec = float3(cosPhi, sinPhi, 0.0);
 
             // line 9 from the paper
             const float3 orthoDirectionVec = directionVec - (dot(directionVec, viewVec) * viewVec);
+#endif
 
             // line 10 from the paper
             //axisVec is orthogonal to directionVec and viewVec, used to define projectedNormal
@@ -347,6 +414,10 @@ void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, 
             // line 15 from the paper
             float n = signNorm * XeGTAO_FastACos(cosNorm);
 
+#if VISIBILITY_BITMASK
+            const float3 sliceWeights = XeGTAO_SliceWeights(n);
+            uint globalOccludedBitfield = 0u;
+#else
             // this is a lower weight target; not using -1 as in the original paper because it is under horizon, so a 'weight' has different meaning based on the normal
             const float lowHorizonCos0 = cos(n + XE_GTAO_PI_HALF);
             const float lowHorizonCos1 = cos(n - XE_GTAO_PI_HALF);
@@ -354,6 +425,7 @@ void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, 
             // lines 17, 18 from the paper, manually unrolled the 'side' loop
             float horizonCos0 = lowHorizonCos0; //-1;
             float horizonCos1 = lowHorizonCos1; //-1;
+#endif
 
             [unroll]
             for (float step = 0.0; step < STEPS_PER_SLICE; step++) {
@@ -376,7 +448,7 @@ void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, 
                 float sampleOffsetLength = length(sampleOffset);
 
                 // note: when sampling, using point_point_point or point_point_linear sampler works, but linear_linear_linear will cause unwanted interpolation between neighbouring depth values on the same MIP level!
-                const float mipLevel = clamp(log2(sampleOffsetLength) - DEPTH_MIP_SAMPLING_OFFSET, 0.0, XE_GTAO_DEPTH_MIP_LEVELS);
+                const float mipLevel = clamp(log2(sampleOffsetLength) - DEPTH_MIP_SAMPLING_OFFSET, 0.0, XE_GTAO_DEPTH_MIP_LEVELS - 1.0);
 
                 // Snap to pixel center (more correct direction math, avoids artifacts due to sampling pos not matching depth texel center - messes up slope - but adds other 
                 // artifacts due to them being pushed off the slice). Also use full precision for high res cases.
@@ -384,14 +456,18 @@ void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, 
 
                 float2 sampleScreenPos0 = normalizedScreenPos + sampleOffset;
                 float SZ0 = sourceViewspaceDepth.SampleLevel(depthSampler, sampleScreenPos0, mipLevel).x;
-                float3 samplePos0 = XeGTAO_ComputeViewspacePosition(sampleScreenPos0, SZ0);
+                float3 samplePos0 = XeGTAO_ComputeViewspacePosition(sampleScreenPos0, SZ0, ndcToViewMul);
 
                 float2 sampleScreenPos1 = normalizedScreenPos - sampleOffset;
                 float SZ1 = sourceViewspaceDepth.SampleLevel(depthSampler, sampleScreenPos1, mipLevel).x;
-                float3 samplePos1 = XeGTAO_ComputeViewspacePosition(sampleScreenPos1, SZ1);
+                float3 samplePos1 = XeGTAO_ComputeViewspacePosition(sampleScreenPos1, SZ1, ndcToViewMul);
 
                 float3 sampleDelta0 = samplePos0 - pixCenterPos; // using lpfloat for sampleDelta causes precision issues
                 float3 sampleDelta1 = samplePos1 - pixCenterPos; // using lpfloat for sampleDelta causes precision issues
+#if VISIBILITY_BITMASK
+                globalOccludedBitfield |= XeGTAO_SampleMask(sampleDelta0, samplePos0, viewVec, sliceWeights, -1.0, effectRadius);
+                globalOccludedBitfield |= XeGTAO_SampleMask(sampleDelta1, samplePos1, viewVec, sliceWeights, 1.0, effectRadius);
+#else
                 float sampleDist0 = length(sampleDelta0);
                 float sampleDist1 = length(sampleDelta1);
 
@@ -427,9 +503,16 @@ void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, 
                 horizonCos0 = max(horizonCos0, shc0);
                 horizonCos1 = max(horizonCos1, shc1);
 #endif
-
+#endif // VISIBILITY_BITMASK
             }
 
+#if VISIBILITY_BITMASK
+            // Luma: Each sector is an equal share of this slice's cosine weighted integral, but slices are not equal.
+            // Weight them by their open integral, as GTAO does, so normals that lean away from a slice count less.
+            const float sliceWeight = projectedNormalVecLength * (cosNorm + n * sin(n));
+            bitmaskVisibility += sliceWeight * (1.0 - float(countbits(globalOccludedBitfield)) / float(SECTOR_COUNT));
+            bitmaskWeight += sliceWeight;
+#else
 #if 1       // I can't figure out the slight overdarkening on high slopes, so I'm adding this fudge - in the training set, 0.05 is close (PSNR 21.34) to disabled (PSNR 21.45)
             projectedNormalVecLength = lerp(projectedNormalVecLength, 1.0, 0.05);
 #endif
@@ -445,7 +528,11 @@ void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, 
             float iarc1 = (cosNorm + 2.0 * h1 * sin(n) - cos(2.0 * h1 - n)) / 4.0;
             float localVisibility = projectedNormalVecLength * (iarc0 + iarc1);
             visibility += localVisibility;
+#endif // VISIBILITY_BITMASK
         }
+#if VISIBILITY_BITMASK
+        visibility += SLICE_COUNT * (bitmaskWeight > 1e-5 ? bitmaskVisibility / bitmaskWeight : 1.0);
+#endif
         visibility /= SLICE_COUNT;
         visibility = pow(visibility, FINAL_VALUE_POWER);
         visibility = max(0.03, visibility); // disallow total occlusion (which wouldn't make any sense anyhow since pixel is visible but also helps with packing bent normals)
@@ -483,7 +570,7 @@ void XeGTAO_AddSample(float ssaoValue, float edgeValue, inout float sum, inout f
 }
 
 void XeGTAO_Denoise(uint2 pixCoordBase, Texture2D sourceAOTermAndEdges, SamplerState texSampler,
-#if XE_GTAO_FINAL_APPLY
+#if XE_GTAO_FINAL_APPLY == 1
 RWTexture2D<unorm float4> outputTexture
 #else
 RWTexture2D<unorm float2> outputTexture
@@ -573,7 +660,9 @@ RWTexture2D<unorm float2> outputTexture
 
         aoTerm[side] = sum / sumWeight;
 
-#if XE_GTAO_FINAL_APPLY
+#if XE_GTAO_FINAL_APPLY == 2 // Luma: Denoise into the reduced R8G8 texture before upsampling.
+        outputTexture[pixCoord] = float2(saturate(aoTerm[side] * XE_GTAO_OCCLUSION_TERM_SCALE), 0.0);
+#elif XE_GTAO_FINAL_APPLY
         outputTexture[pixCoord] = float4(saturate(aoTerm[side] * XE_GTAO_OCCLUSION_TERM_SCALE), 0.0, 0.0, 0.0);
 #else
         outputTexture[pixCoord] = float2(aoTerm[side], side == 0 ? edgesQ0.y : edgesQ1.x);
@@ -597,7 +686,7 @@ RWTexture2D<float> out_working_depth_mip3 : register(u3);
 RWTexture2D<float> out_working_depth_mip4 : register(u4);
 RWTexture2D<unorm float2> ao_term_and_edges : register(u0);
 
-#if XE_GTAO_FINAL_APPLY
+#if XE_GTAO_FINAL_APPLY == 1
 RWTexture2D<unorm float4> final_output : register(u0);
 #else
 RWTexture2D<unorm float2> final_output : register(u0);
@@ -664,9 +753,14 @@ void main_pass_cs(uint2 dtid : SV_DispatchThreadID)
     // tex1 = world-space normal
     // smp = g_samplerPointClamp
 
+    float2 size;
+    tex0.GetDimensions(size.x, size.y);
+    aoPixelSize = rcp(size);
     // Sample and decode normals.
-    const float2 normalizedScreenPos = (dtid + 0.5) * VIEWPORT_PIXEL_SIZE;
-    float3 viewspaceNormal = tex1.SampleLevel(smp, normalizedScreenPos, 0).xyz;
+    uint2 normalSize;
+    tex1.GetDimensions(normalSize.x, normalSize.y);
+    uint scale = uint(round(normalSize.y / size.y));
+    float3 viewspaceNormal = tex1.Load(int3(min(dtid * scale + scale / 2, normalSize - 1), 0)).xyz;
     viewspaceNormal = viewspaceNormal * 2.0 - 1.0;
     viewspaceNormal = normalize(viewspaceNormal);
     viewspaceNormal = mul(WorldToView, viewspaceNormal);
@@ -679,6 +773,19 @@ void denoise_pass_cs(uint2 dtid : SV_DispatchThreadID)
 {
     // tex0 = g_srcWorkingAOTerm and g_srcWorkingEdges, packed
     // smp = g_samplerPointClamp
+    float2 size;
+    tex0.GetDimensions(size.x, size.y);
+    aoPixelSize = rcp(size);
     const uint2 pix_coord_base = dtid * uint2(2, 1); // we're computing 2 horizontal pixels at a time (performance optimization)
     XeGTAO_Denoise(pix_coord_base, tex0, smp, final_output);
 }
+
+#if XE_GTAO_FINAL_APPLY == 1
+Texture2D aoDepth : register(t2);
+
+[numthreads(8, 8, 1)]
+void upsample_cs(uint2 pixel : SV_DispatchThreadID)
+{
+    final_output[pixel] = float4(BioShockUpsampleAO(pixel, tex0, tex1, aoDepth, smp), 0.0, 0.0, 0.0);
+}
+#endif

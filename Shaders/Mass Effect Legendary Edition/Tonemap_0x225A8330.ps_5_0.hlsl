@@ -9,7 +9,7 @@
 // clang-format off
 #include "Includes/Common.hlsl"
 #include "../Includes/Color.hlsl"
-#include "../Includes/Reinhard.hlsl" // ReinhardRange, used by the grade proxy.
+#include "../Includes/Reinhard.hlsl" // ReinhardAdvanced, used by the grade proxy.
 #include "Includes/Tonemap_MELE_HDRConfig.hlsli"   // HDR reconstruction constants.
 #include "Includes/Tonemap_MELE_HDRBridge.hlsli"   // Max-channel grade proxy; needs Reinhard above.
 // clang-format on

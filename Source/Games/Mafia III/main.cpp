@@ -1247,17 +1247,20 @@ public:
       }
       DrawResetButton(luts_yellow_filter_removal, 0.f, "LUTsYellowFilterCorrection", runtime);
 
-      if (ImGui::SliderFloat("Sharpening", &sharpening, 0.f, 1.f))
+      if (GetShaderDefineCompiledNumericalValue(char_ptr_crc32("ENABLE_SHARPENING")))
       {
-         cb_luma_global_settings.GameSettings.Sharpening = sharpening;
-         device_data.cb_luma_global_settings_dirty = true;
-         reshade::set_config_value(runtime, NAME, "Sharpening", sharpening);
+         if (ImGui::SliderFloat("Sharpening", &sharpening, 0.f, 1.f))
+         {
+            cb_luma_global_settings.GameSettings.Sharpening = sharpening;
+            device_data.cb_luma_global_settings_dirty = true;
+            reshade::set_config_value(runtime, NAME, "Sharpening", sharpening);
+         }
+         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+         {
+            ImGui::SetTooltip("Sharpening to fix up the blurryness of the game's native TAA, best avoided when using Luma's Super Resolution");
+         }
+         DrawResetButton(sharpening, 0.f, "Sharpening", runtime);
       }
-      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-      {
-         ImGui::SetTooltip("Sharpening to fix up the blurryness of the game's native TAA");
-      }
-      DrawResetButton(sharpening, 0.f, "Sharpening", runtime);
 
       if (ImGui::Checkbox("Allow Motion Blur", &allow_motion_blur)) // Called "Allow" and not "Enable" because there's already a toggle in the game settings, this is an override
       {

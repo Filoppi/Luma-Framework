@@ -1,6 +1,7 @@
 #include "../Includes/Common.hlsl"
 #include "../Includes/ColorGradingLUT.hlsl" // Use this as it has some gamma correction helpers
 #include "../Includes/Reinhard.hlsl"
+#include "../Includes/Oklab.hlsl"
 
 Texture2D<float4> sourceTexture : register(t0);
 Texture2D<float4> uiTexture : register(t1); // Optional: Pre-multiplied UI
@@ -58,6 +59,7 @@ bool DrawDebugTexture(float3 pos, inout float4 outColor, float gamePaperWhite, f
 	}
 	// TODO: add better support for depth stencil formats? uint?
 	// Skip if there's no texture. It might be undefined behaviour, but it seems to work on Nvidia
+	bool drawDebugTexture = false;
 	if (debugWidth != 0.0)
 	{
 		float2 resolutionScale = 1.0;
@@ -226,19 +228,19 @@ bool DrawDebugTexture(float3 pos, inout float4 outColor, float gamePaperWhite, f
 		{
     		const float peakWhite = LumaSettings.PeakWhiteNits / sRGB_WhiteLevelNits;
 #if 1 // No hue shifts, better analysis
-    		color.rgb = RestoreLuminance(color.rgb, Reinhard::ReinhardRange(GetLuminance(color.rgb), MidGray, -1.0, peakWhite / gamePaperWhite).x, true);
+    		color.rgb = RestoreLuminance(color.rgb, Reinhard::ReinhardAdvanced(GetLuminance(color.rgb), MidGray, FLT_MAX, peakWhite / gamePaperWhite).x, true);
     		color.rgb = CorrectOutOfRangeColor(color.rgb, true, true, 0.5, peakWhite / gamePaperWhite);
 #else
-  			color.rgb = Reinhard::ReinhardRange(color.rgb, MidGray, -1.0, peakWhite / gamePaperWhite);
+  			color.rgb = Reinhard::ReinhardAdvanced(color.rgb, MidGray, FLT_MAX, peakWhite / gamePaperWhite);
 #endif
 		}
 		if (validTexel || !backgroundPassthrough)
 		{
 			outColor = color * gamePaperWhite; // Scale by user paper white brightness just to make it more visible
-			return true;
+			drawDebugTexture = true;
 		}
     }
-	return false;
+	return drawDebugTexture;
 }
 #endif
 
@@ -579,7 +581,7 @@ float4 main(float4 pos : SV_Position) : SV_Target0
 				color.rgb = saturate(color.rgb);
 #else // Tonemap instead of raw clipping if the game didn't natively implement our split view mode in the tonemapper
     			const float peakWhite = LumaSettings.PeakWhiteNits / sRGB_WhiteLevelNits;
-  				color.rgb = Reinhard::ReinhardRange(color.rgb, MidGray, peakWhite, 1.0, true); // Acknowledge the previous peak tonemapping to better compress from the HDR display to the SDR range
+  				color.rgb = Reinhard::ReinhardAdvanced(max(color.rgb, 0.0), MidGray, peakWhite, 1.0); // Acknowledge the previous peak tonemapping to better compress from the HDR display to the SDR range
 #endif
 				color.rgb = gamma_to_linear(round(linear_to_gamma(color.rgb) * 255.0) / 255.0); // Quantize to 8 bit
 			}
@@ -594,21 +596,26 @@ float4 main(float4 pos : SV_Position) : SV_Target0
 #if GAMUT_MAPPING_TYPE > 0
 			float3 preColor = color.rgb;
 
-			FixColorGradingLUTNegativeLuminance(color.rgb);
-
 			bool sdr = LumaSettings.DisplayMode != 1; // "GAMUT_MAPPING_TYPE == 1" is "auto"
 #if GAMUT_MAPPING_TYPE == 2
 			sdr = true;
-#else // GAMUT_MAPPING_TYPE >= 3
+#elif GAMUT_MAPPING_TYPE >= 3
 			sdr = false;
 #endif // GAMUT_MAPPING_TYPE == 2
 			if (sdr)
 			{
-				color.rgb = SimpleGamutClip(color.rgb, false);
+				color.rgb = Oklab::gamut_map(color.rgb, Oklab::gamut_bt709, 1.0, 0.0, 1.0);
 			}
 			else
 			{
-				color.rgb = BT2020_To_BT709(SimpleGamutClip(BT709_To_BT2020(color.rgb), true)); // For scRGB HDR we could go even wider than BT.2020 (e.g. AP0) but it should overall do fine.
+				// The final paper white scale is applied below. gamut_map normalizes RGB by this peak internally.
+				const float peakWhite = LumaSettings.PeakWhiteNits / sRGB_WhiteLevelNits / gamePaperWhite;
+				// TODO: Maybe do this before UI, and potentially again after (just the peak compression), so we avoid re-multiplying by paper white etc. And add support for HDR10.
+				color.rgb = BT2020_To_BT709(Oklab::gamut_map(BT709_To_BT2020(color.rgb), Oklab::gamut_bt2020, peakWhite, 0.0, 1.0)); // For scRGB HDR we could go even wider than BT.2020 (e.g. AP0) but it should overall do fine.
+#if 0 // Limit the brightest BT.2020 channel to the display peak without shifting hue. // TODO: should be a new "GAMUT_MAPPING_TYPE" version
+				const float colorMaxChannel = max3(BT709_To_BT2020(color.rgb));
+				color.rgb *= peakWhite / max(peakWhite, colorMaxChannel);
+#endif
 			}
 #if DEVELOPMENT && 0 // Display gamut mapped colors
 			if (any(abs(color.rgb - preColor.rgb) > 0.00001))
@@ -629,6 +636,9 @@ float4 main(float4 pos : SV_Position) : SV_Target0
 // #if TEST_USER_PEAK_FXAA == 0
 // 	color.rgb = min(PeakWhiteNits / sRGB_WhiteLevelNits, color.rgb);
 // #endif
+
+	// Pre-round for scRGB
+	color = ApplyFP16StoreRoundingCorrection(color);
 
 	return float4(color.rgb, color.a);
 }

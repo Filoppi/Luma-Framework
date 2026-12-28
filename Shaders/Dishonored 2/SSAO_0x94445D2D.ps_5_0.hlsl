@@ -1,5 +1,3 @@
-// ---- Created with 3Dmigoto v1.3.16 on Wed Dec 10 11:59:55 2025
-
 cbuffer PerInstanceCB : register(b2)
 {
   float4 cb_dwao_params0 : packoffset(c0);
@@ -49,85 +47,61 @@ cbuffer PerViewCB : register(b1)
 Texture2D<float> ro_ssao_zbuffer : register(t0);
 Texture2D<float4> ro_downsampling_downsampleddepthbuffer : register(t1);
 
-
-// 3Dmigoto declarations
-#define cmp -
-
-
 void main(
-  float4 v0 : SV_POSITION0,
+  linear noperspective float4 position : SV_POSITION0,
   out float4 o0 : SV_TARGET0)
 {
-  const float4 icb[] = { { -0.388235, 0.921569, 0, 0},
-                              { -0.929412, 0.380392, 0, 0},
-                              { 0.921569, 0.380392, 0, 0},
-                              { 0.380392, -0.929412, 0, 0},
-                              { -0.003922, -1.000000, 0, 0},
-                              { -0.709804, -0.709804, 0, 0},
-                              { 0.701961, -0.709804, 0, 0},
-                              { 0.380392, 0.921569, 0, 0},
-                              { -0.929412, -0.388235, 0, 0},
-                              { -0.709804, 0.701961, 0, 0},
-                              { 1.000000, -0.003922, 0, 0},
-                              { -0.003922, 1.000000, 0, 0},
-                              { 0.921569, -0.388235, 0, 0},
-                              { -0.388235, -0.929412, 0, 0},
-                              { -1.000000, -0.003922, 0, 0},
-                              { 0.701961, 0.701961, 0, 0} };
-  float4 r0,r1,r2;
-  uint4 bitmask, uiDest;
-  float4 fDest;
+#if ENABLE_SSAO
+  // The 4x4 pattern selects a pair of opposite half-resolution depth samples.
+  const float2 directions[] = {
+    float2(-0.388235301, 0.921568632),
+    float2(-0.929411769, 0.380392164),
+    float2(0.921568632, 0.380392164),
+    float2(0.380392164, -0.929411769),
+    float2(-0.00392156886, -1.0),
+    float2(-0.709803939, -0.709803939),
+    float2(0.701960802, -0.709803939),
+    float2(0.380392164, 0.921568632),
+    float2(-0.929411769, -0.388235301),
+    float2(-0.709803939, 0.701960802),
+    float2(1.0, -0.00392156886),
+    float2(-0.00392156886, 1.0),
+    float2(0.921568632, -0.388235301),
+    float2(-0.388235301, -0.929411769),
+    float2(-1.0, -0.00392156886),
+    float2(0.701960802, 0.701960802)
+  };
+  const float2 tile = (uint2)((int2)position.yx & 3);
+  const float2 direction = directions[uint(tile.x * 4.0 + tile.y)];
+  float2 offset;
+  offset.x = direction.x * -0.15 - direction.y * 0.35;
+  offset.y = dot(direction.yx, float2(-0.15, 0.35));
+  offset *= cb_dwao_params0.x;
+#endif
 
-  r0.xy = (int2)v0.yx;
-  r0.xy = (int2)r0.xy & int2(3,3);
-  r0.xy = (uint2)r0.xy;
-  r0.x = r0.x * 4 + r0.y;
-  r0.x = (uint)r0.x;
-  r0.y = icb[r0.x+0].y * 0.349999994;
-  r1.x = icb[r0.x+0].x * -0.150000006 + -r0.y;
-  r1.y = dot(icb[r0.x+0].yx, float2(-0.150000006,0.349999994));
-  r0.xy = cb_dwao_params0.xx * r1.xy;
-  r1.xy = (uint2)v0.xy;
-  r0.zw = (uint2)r1.xy;
-  r2.xy = r0.xy * cb_resolutionscale.xy + r0.zw;
-  r0.xy = -r0.xy * cb_resolutionscale.xy + r0.zw;
-  r0.xy = float2(0.5,0.5) * r0.xy;
-  r0.xy = (int2)r0.xy;
-  r2.xy = float2(0.5,0.5) * r2.xy;
-  r2.xy = (int2)r2.xy;
-  r2.zw = float2(0,0);
-  r2.x = ro_downsampling_downsampleddepthbuffer.Load(r2.xyz).z;
-  r1.zw = float2(0,0);
-  r1.x = ro_ssao_zbuffer.Load(r1.xyz).x;
-  r1.x = cb_inverseprojectionmatrix._m32 * r1.x + cb_inverseprojectionmatrix._m33;
-  r1.x = -cb_inverseprojectionmatrix._m23 / r1.x;
-  r2.x = r1.x + -r2.x;
-  r0.zw = float2(0,0);
-  r0.x = ro_downsampling_downsampleddepthbuffer.Load(r0.xyz).z;
-  r2.y = r1.x + -r0.x;
-  r0.xy = cb_dwao_params0.zz * r1.xx + -r2.xy;
-  r0.zw = cb_dwao_params0.zy * r1.xx;
-  r0.xy = saturate(r0.xy / r0.zz);
-  r0.zw = r2.xy / r0.ww;
-  r0.zw = saturate(r0.zw * float2(0.5,0.5) + float2(0.5,0.5));
-  r0.xy = r0.zw * r0.xy;
-  r0.x = r0.x + r0.y;
-  r0.x = cb_dwao_params1.x + r0.x;
-  r0.x = -1 + r0.x;
-  r0.x = saturate(cb_dwao_params0.w * r0.x);
-  
-  #if ENABLE_SSAO
-  o0.x = 1 + -r0.x;
-  #else
+  const uint2 pixel = (uint2)position.xy;
+  const float z = ro_ssao_zbuffer.Load(int3(pixel, 0));
+  const float depth = -cb_inverseprojectionmatrix._m23 / (cb_inverseprojectionmatrix._m32 * z + cb_inverseprojectionmatrix._m33);
+
+#if ENABLE_SSAO
+  const int2 positive = int2((offset * cb_resolutionscale + float2(pixel)) * 0.5);
+  const int2 negative = int2((-offset * cb_resolutionscale + float2(pixel)) * 0.5);
+  float2 delta;
+  delta.x = depth - ro_downsampling_downsampleddepthbuffer.Load(int3(positive, 0)).z;
+  delta.y = depth - ro_downsampling_downsampleddepthbuffer.Load(int3(negative, 0)).z;
+  const float range = cb_dwao_params0.z * depth;
+  const float2 falloff = saturate((range - delta) / range);
+  const float2 weights = saturate(delta / (cb_dwao_params0.y * depth) * 0.5 + 0.5);
+  const float2 ao = weights * falloff;
+  o0.x = 1.0 - saturate(cb_dwao_params0.w * (ao.x + ao.y + cb_dwao_params1.x - 1.0));
+#else
   o0.x = 1.0;
-  #endif
+#endif
+  o0.y = 1.0;
 
-  o0.y = 1;
-  r0.x = 1.00390625 * r1.x;
-  r0.x = trunc(r0.x);
-  r0.xy = float2(256,0.00392156886) * r0.xx;
-  r0.x = r1.x * 257 + -r0.x;
-  o0.z = r0.y;
-  o0.w = 0.00392156886 * r0.x;
-  return;
+  // Preserve packed depth even when SSAO is disabled.
+  const float high = trunc(depth * 1.00390625);
+  const float low = depth * 257.0 - high * 256.0;
+  o0.z = high * (1.0 / 255.0);
+  o0.w = low * (1.0 / 255.0);
 }

@@ -48,7 +48,7 @@ float4 main(float4 v0 : SV_POSITION0, float2 v1 : TEXCOORD0) : SV_Target0
     precise float _109 = _106 * _106;
     precise float _110 = _107 * _107;
     precise float4 _114 = t1.Sample(s0, _101);
-    //_114.rgb = Reinhard::ReinhardRange(_114.rgb, 0.5, -1.0, 0.5); // Moved to happen before bloom generation, for Vanilla consistenty
+    //_114.rgb = Reinhard::ReinhardAdvanced(_114.rgb, 0.5, FLT_MAX, 0.5); // Moved to happen before bloom generation, for Vanilla consistenty
     precise float _115 = _114.x;
     precise float _116 = _114.y;
     precise float _117 = _114.z;
@@ -84,7 +84,7 @@ float4 main(float4 v0 : SV_POSITION0, float2 v1 : TEXCOORD0) : SV_Target0
         precise float _174 = v1.x + _172;
         precise float _175 = v1.y + _173;
         precise float4 _180 = t2.Sample(s1, float2(_174, _175));
-        //_180.rgb = Reinhard::ReinhardRange(_180.rgb, 0.5, -1.0, 0.5);
+        //_180.rgb = Reinhard::ReinhardAdvanced(_180.rgb, 0.5, FLT_MAX, 0.5);
         precise float _181 = _180.x;
         precise float _182 = _180.y;
         precise float _183 = _180.z;

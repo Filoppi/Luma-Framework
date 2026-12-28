@@ -12,7 +12,7 @@ namespace CB
 	// Define the game specific cbuffer settings here. They don't need 4 bytes alignment.
 	struct LumaGameSettings
 	{
-		float GameSetting01;
+		float TextureMipLODBiasCorrection;
 		uint GameSetting02;
 	};
 	
@@ -25,6 +25,7 @@ namespace CB
         float4x4 PreviousViewRotProjectionMatrix;
         float4 PreviousCameraPosition;  // W is dummy
 		float4x4 ViewRotProjectionMatrix;
+        float2 RenderResolution;
 	};
 }
 

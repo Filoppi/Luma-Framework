@@ -59,13 +59,14 @@ namespace System
    };
 
    // Returns all matches. The BytePattern overload supports "??" wildcard bytes.
-   std::vector<std::byte*> ScanMemoryForPattern(const std::byte* base, size_t size, const std::vector<BytePattern>& pattern, bool stop_at_first = false);
-   std::vector<std::byte*> ScanMemoryForPattern(const std::byte* base, size_t size, std::span<const BytePattern> pattern, bool stop_at_first = false);
+   // step_size is a byte stride relative to base; zero returns no matches.
+   std::vector<std::byte*> ScanMemoryForPattern(const std::byte* base, size_t size, const std::vector<BytePattern>& pattern, bool stop_at_first = false, size_t step_size = 1);
+   std::vector<std::byte*> ScanMemoryForPattern(const std::byte* base, size_t size, std::span<const BytePattern> pattern, bool stop_at_first = false, size_t step_size = 1);
    std::vector<std::byte*> ScanModuleForPattern(const std::vector<BytePattern>& pattern, bool stop_at_first = false);
    std::vector<std::byte*> ScanModuleForPattern(std::span<const BytePattern> pattern, bool stop_at_first = false);
-   std::vector<std::byte*> ScanMemoryForPattern(const std::byte* base, size_t size, const std::byte* pattern, size_t pattern_size, bool stop_at_first = false);
-   std::vector<std::byte*> ScanMemoryForPattern(const std::byte* base, size_t size, const std::vector<std::byte>& pattern, bool stop_at_first = false);
-   std::vector<std::byte*> ScanMemoryForPattern(const std::byte* base, size_t size, const std::vector<uint8_t>& pattern, bool stop_at_first = false);
+   std::vector<std::byte*> ScanMemoryForPattern(const std::byte* base, size_t size, const std::byte* pattern, size_t pattern_size, bool stop_at_first = false, size_t step_size = 1);
+   std::vector<std::byte*> ScanMemoryForPattern(const std::byte* base, size_t size, const std::vector<std::byte>& pattern, bool stop_at_first = false, size_t step_size = 1);
+   std::vector<std::byte*> ScanMemoryForPattern(const std::byte* base, size_t size, const std::vector<uint8_t>& pattern, bool stop_at_first = false, size_t step_size = 1);
 
    bool PatchMemory(void* address, const void* data, size_t size, PatchMemoryType type = PatchMemoryType::Code);
 

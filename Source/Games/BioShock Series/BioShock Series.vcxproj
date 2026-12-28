@@ -362,6 +362,7 @@
     <ClCompile Include="main.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="BioShockShaderPatches.h" />
     <ClInclude Include="BS2_CrashFix\BS2_CrashFix.h" />
   </ItemGroup>
   <!-- Apply feature settings after the final per-configuration properties. -->

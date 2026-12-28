@@ -35,7 +35,7 @@ Texture2D<float4> Texture2D_1 : register(t1);
 #define cmp -
 
 void main(
-  float4 v0 : TEXCOORD0,
+  float2 v0 : TEXCOORD0,
   float4 v1 : TEXCOORD1,
   float4 v2 : TEXCOORD2,
   float4 v3 : TEXCOORD4,

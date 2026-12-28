@@ -112,6 +112,9 @@ void CalculateCameraBasedVelocity_ViewSpaceDepth(out float2 velocity, in const f
 	float4 depth4 = mul( float4(0.0f, 0.0f, depth, 1.0f), InvProjectionMatrix );
 	float worldDepth = -depth4.z / depth4.w;
 
+	// TODO: The centered ray below ignores the jitter used to render depth, which can skew velocity during rotation, zoom or forward motion.
+	// Reconstruct currentPosCS with UVToView(uv, xy) using the matching jittered InvProjectionMatrix.
+	// Keep the same jitter in both projections so it cancels in the velocity difference.
 	float2 uv_color = (xy + 0.5) * ViewportSize.zw;
 	float4 positionCS;
 	positionCS.xy = (uv_color - 0.5) * float2(2.0, -2.0);

@@ -1,5 +1,6 @@
 #include "../Includes/Common.hlsl"
 #include "../Includes/DICE.hlsl"
+#include "../Includes/Reinhard.hlsl"
 #include "../Includes/ColorGradingLUT.hlsl"
 
 Texture2D<float4> SourceTexture : register(t0);
@@ -227,84 +228,47 @@ float3 ApplyExposure(float3 color)
   return color * exposure; // Luma: removed saturate()
 }
 
-float3 ApplyLUT(float3 color, Texture2D<float4> _texture, SamplerState _sampler)
+float3 TonemapAndGrade(float3 color, Texture2D<float4> _texture, SamplerState _sampler)
 {
-  float3 postLutColor;
-
-  bool lutExtrapolation = true;
-#if DEVELOPMENT
-  lutExtrapolation = LumaSettings.DevSetting01 <= 0.5;
-#endif
-  if (lutExtrapolation)
+  bool forceSDR = LumaData.CustomData1 != 0;
+  const bool hdr = LumaSettings.DisplayMode == 1 && !forceSDR;
+  const float relativePeak = LumaSettings.PeakWhiteNits / LumaSettings.GamePaperWhiteNits;
+  static const float GradingSDRShoulderStart = 0.5;
+  float3 sdr;
+  if (hdr)
   {
-    LUTExtrapolationData extrapolationData = DefaultLUTExtrapolationData();
-    extrapolationData.inputColor = color.rgb;
-    extrapolationData.vanillaInputColor = saturate(color.rgb);
-  
-    LUTExtrapolationSettings extrapolationSettings = DefaultLUTExtrapolationSettings();
-    extrapolationSettings.lutSize = round(1.0 / cb0[130].y);
-    // Empirically found value for Prey. Anything less will be too compressed, anything more won't have a noticieable effect.
-    // This helps keep the extrapolated LUT colors at bay, avoiding them being overly saturated or overly desaturated.
-    // At this point, Prey can have colors with brightness beyond 35000 nits, so obviously they need compressing.
-    //extrapolationSettings.inputTonemapToPeakWhiteNits = 1000.0; // Relative to "extrapolationSettings.whiteLevelNits" // NOT NEEDED UNTIL PROVEN OTHERWISE
-    // Empirically found value for Prey. This helps to desaturate extrapolated colors more towards their Vanilla (HDR tonemapper but clipped) counterpart, often resulting in a more pleasing and consistent look.
-    // This can sometimes look worse, but this value is balanced to avoid hue shifts.
-    //extrapolationSettings.clampedLUTRestorationAmount = 1.0 / 4.0; // NOT NEEDED UNTIL PROVEN OTHERWISE
-    // The LUT was R11G11B10_FLOAT, which is pretty weird
-    extrapolationSettings.inputLinear = true;
-    extrapolationSettings.lutInputLinear = true;
-    extrapolationSettings.lutOutputLinear = true;
-    extrapolationSettings.outputLinear = true;
-#if 1 // High quality. Not particularly needed in this game as most LUTs are neutral, but it won't hurt.
-    extrapolationSettings.samplingQuality = 2;
-    extrapolationSettings.extrapolationQuality = 2;
-#endif
-  
-    postLutColor = SampleLUTWithExtrapolation(_texture, _sampler, extrapolationData, extrapolationSettings);
+    // Added by Luma. the game was just clipping
+    DICESettings config = DefaultDICESettings(DICE_TYPE_BY_CHANNEL_PQ); // Do DICE by channel to desaturate highlights and keep the SDR range unotuched
+    color = DICETonemap(color, relativePeak, config);
+
+    // Compress the tonemapped maximum to LUT white and scale all channels equally.
+    // We create the SDR color from the HDR tonemapped one because then it'd better align to the LUT reporjection.
+    const float colorMax = max(max3(color), GradingSDRShoulderStart);
+    const float sdrRatio = Reinhard::ReinhardAdvanced(colorMax, GradingSDRShoulderStart, max(relativePeak, 1.0), 1.0, 2.0).x / colorMax;
+    sdr = color * sdrRatio;
+    sdr = CorrectOutOfRangeColor(sdr, true, false); // Gamut map any BT.2020 away
   }
   else
   {
-    // This code looks weird, but it is the standard 2D LUT sampling math, just done with a slightly different order for the math
-    const float lutMax = cb0[130].z; // The 3D LUT max: "LUT_SIZE - 1"
-    const float2 lutInvSize = cb0[130].xy; // The 3D LUT size (before unwrapping it): "1 / LUT_SIZE", likely equal in value on x and y
-    const float2 lutCoordsOffset = float2(0.5, 0.5) * lutInvSize; // The uv bias: "0.5 / LUT_SIZE"
-    float3 lutTempCoords3D = saturate(color) * lutMax;
-    float2 lutCoords2D = (lutTempCoords3D.xy * lutInvSize) + lutCoordsOffset;
-    float lutSliceIdx = floor(lutTempCoords3D.z);
-    // Offset the horizontal axis by the index of z (blue) slice
-    lutCoords2D.x += lutSliceIdx * lutInvSize.y;
-    float lutSliceFrac = lutTempCoords3D.z - lutSliceIdx;
-    float3 lutColor1 = _texture.SampleLevel(_sampler, lutCoords2D, 0).rgb;
-    // Sample the next slice
-    float3 lutColor2 = _texture.SampleLevel(_sampler, lutCoords2D + float2(lutInvSize.y, 0), 0).rgb;
-    // Blend the two slices with the z (blue) ratio
-    postLutColor = lerp(lutColor1, lutColor2, lutSliceFrac);
-    
-    float hueRestoration = 0.0;
-    bool restorePostProcessInBT2020 = true;
-#if DEVELOPMENT
-    hueRestoration = LumaSettings.DevSetting02;
-    restorePostProcessInBT2020 = LumaSettings.DevSetting03 <= 0.5;
-#endif
-    postLutColor = RestorePostProcess(color, saturate(color), postLutColor, hueRestoration, restorePostProcessInBT2020);
+    // In SDR, tonemap from 0.5 (linear) to preserve the original hard clipped look
+    // This is expected to only have positive values at this point
+    sdr = Reinhard::ReinhardAdvanced(color, GradingSDRShoulderStart, FLT_MAX, 1.0);
   }
-  
-  return postLutColor;
-}
+  sdr = saturate(sdr);
 
-float3 Tonemap(float3 color)
-{
-  DICESettings config = DefaultDICESettings(DICE_TYPE_BY_CHANNEL_PQ); // Do DICE by channel to desaturate highlights and keep the SDR range unotuched
-  float peakWhite = LumaSettings.PeakWhiteNits / sRGB_WhiteLevelNits;
-  float paperWhite = LumaSettings.GamePaperWhiteNits / sRGB_WhiteLevelNits;
-#if 0 // Test: make PQ tonemapping indepdenent from the user paper white (the result seems about identical if we start the shoulder from paper white), this isn't what the design intended
-  peakWhite /= paperWhite;
-  paperWhite = 1.0;
-#endif
-#if 0 // Disabled as it makes highlights weaker // TODO: investigate in all games. Is this a good thing?
-  config.ShoulderStart = paperWhite / peakWhite; // Start tonemapping beyond paper white, so we leave the SDR range untouched (roughly, given that this tonemaps in BT.2020)
-#endif
-  return DICETonemap(color * paperWhite, peakWhite, config) / paperWhite;
+  // The game uses linear RGB for both LUT input and output.
+  const uint lutSize = (uint)round(1.0 / cb0[130].y);
+  float3 graded = SampleLUT(_texture, _sampler, sdr, lutSize, true);
+  if (hdr)
+  {
+    const float3 gradedBlack = _texture.Load(int3(0, 0, 0)).rgb;
+    graded = RestorePostProcessFromBlack(color, sdr, graded, gradedBlack);
+
+    // Limit the graded color to the display peak in BT.2020 without changing its hue.
+    const float displayMax = max3(BT709_To_BT2020(graded));
+    graded *= relativePeak / max(relativePeak, displayMax);
+  }
+  return graded;
 }
 
 float3 ApplyVignette(float2 inCoords, float3 color, Texture2D<float4> _texture, SamplerState _sampler)
@@ -330,11 +294,19 @@ void main(
   color = ApplyBloom(inCoords, color, BloomTexture, sampler0);
 #endif
   color = ApplyExposure(color);
-  color = ApplyLUT(color, InternalGradingLUT, sampler0);
-  color = Tonemap(color); // Added by Luma. the game was just clipping
+  color = TonemapAndGrade(color, InternalGradingLUT, sampler0);
 #if VIGNETTE
   color = ApplyVignette(inCoords, color, VignetteTexture, sampler0);
 #endif
+
+  // Luma: Screenshots (e.g. Memory Shards feature in the game) need to be saved as SDR as they end up stored as PNG and viewed back as UNORM_SRGB and hence linear. See c++ for more.
+  bool isScreenshot = LumaData.CustomData1 != 0;
+  if (isScreenshot)
+  {
+    bool forceGamma = LumaData.CustomData2 != 0;
+    outColor = float4(forceGamma ? linear_to_sRGB_gamma(color, GCT_SATURATE) : saturate(color), 1.0);
+    return;
+  }
 
 #if UI_DRAW_TYPE == 2 // Scale by the inverse of the relative UI brightness so we can draw the UI at brightness 1x and then multiply it back to its intended range
 	ColorGradingLUTTransferFunctionInOutCorrected(color.rgb, VANILLA_ENCODING_TYPE, GAMMA_CORRECTION_TYPE, true);

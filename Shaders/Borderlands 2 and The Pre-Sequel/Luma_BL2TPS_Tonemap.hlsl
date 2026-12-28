@@ -120,12 +120,9 @@ bool BL2TPS_IsFiniteNonNegative(float3 v)
 }
 
 // The shoulder the max-channel proxy rides: identity at and below k, C1 across the seam, asymptotic
-// to 1. This is Reinhard::ReinhardRange specialized to the only arguments this shader ever passed it
-// - In_Peak = -1, Out_Peak = 1, ClampOutput = false - and to its only caller, which has already
-// established peak > k. Under those the generic body loses its dead In_Peak > 0 range restore, its
-// trailing (Color <= k) select, and ReinhardSimple's abs(), which is the identity on a positive
-// argument. What survives is the same float32 operation sequence, so it returns the same bits:
-// checked against the generic helper over 2.6M values, including 20k ULP above the seam.
+// to 1. This is the curve Reinhard::ReinhardAdvanced gives at its defaults (asymptotic PeakIn,
+// PeakOut = 1, neutral ShoulderStrength), specialized to its only caller, which has already
+// established peak > k.
 //
 // Do NOT fold this to (peak - 0.5625) / (peak - 0.5). It is algebraically equal and reorders the
 // rounding, which is exactly what this pass is not allowed to do.

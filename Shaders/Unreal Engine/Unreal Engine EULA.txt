@@ -1,0 +1,226 @@
+Unreal® Engine End User License Agreement
+To see the EULA change log click here. 
+Last updated: December 10, 2026
+
+This Unreal Engine End User License Agreement (this “Agreement”) is a legal document entered into between you, as an individual or the legal entity exercising rights under this Agreement through you (referred to as “you” or “your”), and the Epic entity responsible for providing the Licensed Technology in your region detailed in Section 8(d) (referred to as “Epic,” “we,” or “us”).
+
+You may only use the Licensed Technology described in Section 1 as permitted by this Agreement. By downloading or using the Licensed Technology, whether directly or through any AI agent or other automated tool or system deployed, configured, or initiated by you or on your behalf (an “AI Agent”), you agree to be bound by and accept this Agreement.
+
+WHILE YOU ARE ALLOWED TO BRING CLAIMS IN COURT, THIS AGREEMENT CONTAINS A CLASS-ACTION WAIVER. IF YOU WISH TO OPT OUT OF THE WAIVER, YOU HAVE A TIME-LIMITED RIGHT TO DO SO. SEE SECTION 14.
+
+DISPUTES BETWEEN YOU AND EPIC WILL BE DECIDED BY A JUDGE IN THE COURTS SET FORTH IN SECTION 13. YOU AND EPIC EACH WAIVE ANY RIGHT TO A JURY TRIAL AND ANY JURISDICTIONAL, VENUE, OR INCONVENIENT FORUM OBJECTIONS TO THOSE COURTS.
+
+You may use the Licensed Technology free of charge for non-commercial purposes. Some commercial uses also don’t require payment or are subject to exceptions. Generally, you will only have payment obligations if (a) you, together with your corporate group, have annual gross revenue of at least $10 million or (b) more than $1 million in revenue is attributable to a Product. Read Sections 17 through 26 of this Agreement for the complete description of the requirements and exceptions and where you are required to pay Epic royalties or purchase Seats.
+
+1. What Technology Is Licensed to You
+The “Licensed Technology” consists of Epic Code and Modified Code, in any form or format, regardless of whether you receive it from Epic or from someone else. “Epic Code” is all Unreal Engine code and related content that Epic provides with Unreal Engine. “Modified Code” is any derivative work of Epic Code, such as (a) any modifications to Epic Code and (b) any code adapted from Epic Code, including by translation into another programming language or by reorganizing it into new files, in each case excluding the underlying Epic Code itself. Code you write is not Modified Code merely because it calls or links to Licensed Technology.
+
+2. Using the Licensed Technology
+You are granted a non-exclusive, non-transferable, non-sublicensable license to use, reproduce, distribute, display, perform, and modify the Licensed Technology in accordance with the terms of this Agreement (the “License”). For Epic Code, the License is granted by Epic. For Modified Code that you are not the author of, the License is granted by the author of the Modified Code. The Licensed Technology is not sold to you, and no rights or licenses are granted to you in the Licensed Technology other than those expressly stated in this Agreement.
+
+This means that, subject to the terms of this Agreement, you may exercise the License to create products, services, or other projects that either (a) are made using any Licensed Technology or (b) combine any Licensed Technology with other software or content (each of those things, a “Product”). Anything that includes Licensed Technology, whether in source-code or object-code format, is a Product, even if the Licensed Technology is unmodified. Only the Licensed Technology in your Product is licensed under this Agreement; the rest of your Product remains yours to license as you choose, even if it links to, runs with, or is compiled or Distributed with Licensed Technology. You are only permitted to Distribute the Licensed Technology and your Products as expressly stated in Sections 3 and 4. You “Distribute” Licensed Technology or a Product if you provide or otherwise make a copy of the Licensed Technology or Product available publicly or to any other person or entity or if you make its functionality available on a network.
+
+3. Sharing Licensed Technology and Modified Code in Source-Code Format
+You may Distribute the Licensed Technology in source-code format. If you do, you must provide a copy of this Agreement with the source code and make clear to recipients that they are only licensed to use the source code as Licensed Technology under the terms of this Agreement.
+
+You may not impose any further restrictions on a recipient’s exercise of the rights granted under this Agreement. As an exception to the prior sentence, if you Distribute Modified Code in source-code format on a private basis to your employees or contractors, you may impose additional restrictions on such recipients so that they can only use the Modified Code to perform work for you or on your behalf.
+
+When you Distribute Modified Code that you author (“your Modified Code”) in source-code format, you grant the License to your Modified Code to every recipient of the Modified Code, whether or not they receive it directly from you.
+
+4. Sharing in Object-Code Format
+You may Distribute the Licensed Technology in object-code format as part of a Product. You may also permit recipients of your Product to use the embedded Licensed Technology as necessary to use the Product so long as that use is granted pursuant to an end user license agreement that explicitly disclaims any representations, warranties, conditions, and liabilities related to the Licensed Technology. You may permit publishers and distributors to Distribute a Product on your behalf to the same extent you are permitted to do so under this Agreement.
+
+If you Distribute an integration of a programming language other than C++ for the Licensed Technology, the integration must be Distributed in source code (including any compiler, linker, toolchain, and runtime), free of charge and under a license that permits licensees to Distribute the integration free of charge, on all platforms, in any Product. Any part of an integration that is Modified Code is subject to Sections 3 and 5, and any Epic Code included in an integration remains Epic Code.
+
+5. Epic’s Use of Modified Code and Feedback
+You are not required to Distribute your Modified Code in source-code format or give Epic feedback or suggestions about the Licensed Technology (“Feedback”). If you choose to Distribute your Modified Code publicly in source-code format or provide Feedback, you grant Epic a non-exclusive, perpetual, irrevocable, worldwide, fully-paid, royalty-free, transferable and sublicensable license to reproduce, distribute, publicly perform, publicly display, make, use, have made, sell, offer to sell, import, modify and make derivative works based on, and otherwise exploit, the Modified Code and Feedback, without acknowledgment. You represent and warrant that you have all rights necessary to grant the license stated in this Section 5 for any of your Modified Code that you publicly Distribute in source-code format and any Feedback. If any rights in them may not be licensed under applicable law (such as moral and other personal rights), you waive and agree not to assert those rights.
+
+6. Other Restrictions on Your Use of the Licensed Technology
+You may not use the Licensed Technology for any illegal purpose; combine, Distribute or otherwise use the Licensed Technology in a manner that would, directly or indirectly, require the Licensed Technology to be licensed under any terms other than those of this Agreement; or use the Licensed Technology to support a claim by you or any third party that the Epic Code infringes a patent. Any attempted sublicense of the Licensed Technology that is not permitted by this Agreement is void.
+
+7. Engine Products
+An “Engine Product” is any Product that is designed or made available to enable others to (a) create, build, package, or export their own Products or (b) export code or content containing any of the Licensed Technology, whether Distributed in source-code or object-code format or made available on a hosted basis. Any Product that includes any of the following is an Engine Product: (i) the editors and other tools included in the Licensed Technology; (ii) any Licensed Technology from the Developer or Editor directories of Unreal Engine, including in object-code format, whether statically or dynamically linked; or (iii) other software included in the Licensed Technology that may be used to develop standalone products based on the Licensed Technology.
+
+If you Distribute an Engine Product, then the Engine Product’s user interface must prominently indicate that the Engine Product is a fork of Unreal Engine that is independently maintained, and you must include a prominent equivalent disclosure in the Engine Product’s primary readme, release notes, download pages, and user-facing documentation. For command-line, server, or headless Distributions of an Engine Product, equivalent disclosure must be provided within the start-up banner, version output, or primary API metadata response.
+
+If your Engine Product allows end users to export code or content containing Licensed Technology, that exported material is a separate Product under this Agreement. Before allowing any such export, you must submit a Release Form as described in Section 20. You must notify your end users that the exported material will contain Licensed Technology and require them to agree to be bound by this Agreement, including its royalty obligations, with respect to that exported material.
+
+8. The Agreement Between You and Epic
+(a) Updates
+Each version of the Licensed Technology is governed by the Unreal Engine End User License Agreement that Epic originally provided with such version, however you obtain that Licensed Technology. If your Product includes multiple versions of the Licensed Technology, the Unreal Engine End User License Agreement that Epic provides with the most recently released version of the Licensed Technology used with or in that Product governs all Licensed Technology used with or in that Product.
+
+(b) Alternative and Additional Terms
+This Agreement contains the default License that applies to Licensed Technology however you obtain it and does not supersede, amend or otherwise affect other agreements you may have with us. If Epic has granted you a separate license to the Licensed Technology, that license governs to the extent it conflicts with this Agreement. Epic’s online services are not licensed to you under this Agreement.
+
+(c) You
+If you use the Licensed Technology on behalf of another person or entity, (i) all references to “you” throughout this Agreement will include, and this Agreement will be binding on, that person or entity, (ii) you represent that you are authorized to accept this Agreement on that person’s or entity’s behalf, and (iii) in the event you violate this Agreement, that person or entity agrees to be responsible to us.
+
+If you are under the age of legal majority where you live or otherwise require the consent of a parent or legal guardian to enter into this Agreement under applicable law, you may use the Licensed Technology only under the supervision of a parent or legal guardian who also agrees to be bound by this Agreement.
+
+(d) Epic
+If you live in the United States or are using the Licensed Technology on behalf of an entity whose primary place of business is in the United States, you are entering into this Agreement with Epic Games, Inc. Otherwise, you are entering into this Agreement with Epic Games Commerce GmbH.
+
+(e) AI Agents and Automated Systems
+You may exercise the License, including to download or use the Licensed Technology, through an AI Agent. You are responsible for the actions of any such AI Agent as if you took such actions yourself.
+
+9. Who Owns What
+Epic retains ownership of all Epic Code, but Epic does not claim ownership of your Modified Code or Products. You may not remove or alter any copyright, trademark or other proprietary notices or disclaimers that appear in the Licensed Technology.
+
+All rights granted to you under this Agreement are granted by the License only and not by sale. No license or other right in any Epic technology or intellectual property rights other than the Epic Code is granted under this Agreement, and no license or other rights will be created under this Agreement by implication, estoppel, or otherwise.
+
+(a) Attribution
+If a Product you develop under this Agreement has credits, you must place the following notices in the credits (replacing xxxx with the current year):
+
+“[Product name] uses Unreal® Engine. Unreal® is a trademark or registered trademark of Epic Games, Inc. in the United States of America and elsewhere.”
+
+“Unreal® Engine, Copyright 1998 – xxxx, Epic Games, Inc. All rights reserved.”
+
+This Agreement grants no rights in Epic’s trademarks, service marks, trade names, or logos (“Epic Trademarks”).
+
+Any use of the Epic Trademarks must comply with Epic’s brand guidelines at https://brand.epicgames.com/.
+
+(b) Third-Party Software
+The Licensed Technology incorporates and is bundled with code developed by third parties (the “Third-Party Software”) that may be subject to additional or alternative license terms. If Third-Party Software is incorporated in the Licensed Technology and is subject to additional license terms, those terms can be found in the applicable installation directory under the /engine/source/thirdparty/licenses sub-folder. Third-Party Software that is only bundled with the Licensed Technology as independent, standalone software can be found in the applicable installation directory, including under the /engine/extras/thirdpartynotue/ sub-folder. This standalone Third-Party Software is not itself Licensed Technology and is instead licensed to you directly by its authors under the license terms provided in the /engine/source/thirdparty/licenses sub-folder.
+
+By entering into this Agreement and using Third-Party Software, you are accepting the terms of those additional or alternative licenses. In the case of additional license terms, the additional license terms will take precedence over any inconsistencies with the terms of this Agreement with regard to the applicable Third-Party Software. You agree that the owners of the Third-Party Software are intended third-party beneficiaries to this Agreement in relation to your uses of Third-Party Software.
+
+10. Disclaimers
+TO THE FULLEST EXTENT PERMITTED BY LAW, THE LICENSED TECHNOLOGY IS PROVIDED “AS IS” AND YOUR USE IS AT YOUR OWN RISK. EPIC AND ITS AFFILIATES, LICENSORS AND SERVICE PROVIDERS (THE “EPIC PARTIES”) DISCLAIM ALL REPRESENTATIONS AND WARRANTIES, EXPRESS OR IMPLIED, WHETHER ALLEGED TO ARISE BY LAW, CUSTOM OR USAGE IN TRADE, COURSE OF DEALING OR OTHERWISE, INCLUDING WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, TITLE AND NONINFRINGEMENT.
+
+11. Limitation of Liability
+TO THE FULLEST EXTENT PERMITTED BY LAW, THE EPIC PARTIES WILL NOT BE LIABLE FOR LOST PROFITS OR ANY INDIRECT, INCIDENTAL, PUNITIVE, SPECIAL OR CONSEQUENTIAL DAMAGES, AND THEIR TOTAL AGGREGATE LIABILITY IN CONNECTION WITH THIS AGREEMENT WILL NOT EXCEED THE GREATER OF $1,000 OR THE AMOUNT YOU PAID TO EPIC UNDER THIS AGREEMENT IN THE TWELVE (12) MONTHS PRECEDING THE EVENT GIVING RISE TO THE LIABILITY. TO THE EXTENT PERMITTED BY LAW, THESE LIMITED DAMAGES SHALL BE YOUR SOLE REMEDY AGAINST THE EPIC PARTIES.
+
+12. Indemnification
+To the fullest extent permitted by law, you agree to indemnify, pay the defense costs of, and hold harmless the Epic Parties from and against all liabilities, damages, judgments, awards, losses, costs, expenses, and fees (including reasonable attorney and expert witness fees) (“Damages”) arising out of or in connection with any third-party claims, demands, or actions (a) that, if true, would involve a breach by you of this Agreement (including any distribution or sublicensing of the Licensed Technology in violation of this Agreement), or (b) related to your Products or your exercise of the License (except to the extent the third party is alleging that your authorized use of unmodified Epic Code licensed to you under this Agreement infringes any patent, trademark, or copyright). If the applicable laws of your jurisdiction do not allow you to enter into this indemnification obligation, then you assume, to the extent permitted by the applicable laws of your jurisdiction, all Damages that are the subject matter of this indemnification obligation.
+
+13. Governing Law and Courts; WAIVER OF JURY TRIAL
+This Agreement and any dispute or claim related to it are governed by New York law, without regard to its conflict-of-law rules. You and Epic agree to submit to the exclusive jurisdiction of the state and federal courts located in New York County, New York, subject to any right of removal to federal court. You and Epic agree to waive any jurisdictional, venue, or inconvenient forum objections to such courts. The Convention on Contracts for the International Sale of Goods will not apply. You and Epic irrevocably waive any right to a jury trial.
+
+14. No Class Actions
+To the maximum extent permitted by applicable law, you and Epic agree to bring disputes arising out of or related to this Agreement only in an individual capacity and will not (a) seek to bring, join, or participate in any class or representative action, collective or class-wide arbitration, or any other action where another individual or entity acts in a representative capacity (e.g., private attorney general actions); or (b) consolidate or combine individual proceedings or permit another to do so without the express consent of all parties to this Agreement.
+
+You have the right to opt out of this class-action waiver within 30 days of the date on which you first accepted a version of this Agreement unless a longer period is required by applicable law. To exercise this right, you must send written notice of your decision to the following address: Epic Games, Inc., Legal Department, ATTN: CLASS ACTION OPT-OUT, Box 254, 2474 Walnut Street, Cary, North Carolina, 27518, U.S.A. Your notice must include your name, mailing address, email address and, if you have one, your Epic account name, and state that you wish to opt out of this class-action waiver. To be effective, this notice must be received by Epic and postmarked or deposited within 30 days of the date on which you first accepted a version of this Agreement. You are responsible for ensuring that Epic receives your opt-out notice, so you may wish to send it by a means that provides for a delivery receipt.
+
+15. U.S. Government Matters; Export Controls
+The Licensed Technology may be considered a “Commercial Product” or a “Commercial Service” (as defined at 48 C.F.R. §2.101), consisting of “Commercial Computer Software” and “Commercial Computer Software Documentation” (as used in 48 C.F.R. §12.212 or 48 C.F.R. §227.7202, as applicable). The Licensed Technology is being licensed to all end users (including any U.S. Government end users) only as a Commercial Product or Commercial Service intended for general use, and with only those rights as are granted to other licensees under this Agreement.
+
+You understand and agree that the Licensed Technology may not be used, downloaded, or otherwise exported, reexported, or transferred in violation of applicable export control, economic sanctions, or import laws or regulations. You are not eligible to enter into this Agreement and may not download or use the Licensed Technology if you are, or are acting on behalf of any person or entity that is, (i) listed on, or otherwise subject to restrictions under, the Specially Designated Nationals and Blocked Persons List or other similar lists maintained by any U.S. government entity pursuant to economic sanctions laws or (ii) located in, organized in, or ordinarily resident in any country or territory that is subject to a U.S. embargo or other legal prohibition against receiving the Licensed Technology, in each case unless your use of the Licensed Technology is authorized by U.S. law.
+
+16. Miscellaneous
+You may not assign your rights or obligations under this Agreement. Any attempted assignment in violation of the foregoing will be void. We may assign this Agreement, in whole or in part, or delegate our rights or obligations hereunder with or without notice to you. To the fullest extent permitted by applicable law, the controlling language for this Agreement is English. It is the express wish of the parties that this Agreement and all related documents be drawn up in English. Any translation has been provided for your convenience. Use of the word “including” means “including without limitation.” Epic’s failure to enforce a right is not a waiver. If any provision is unenforceable, it will be enforced to the maximum extent permitted by law, and the remainder of this Agreement will remain effective. No third party has rights under this Agreement except as expressly stated. Nothing in this Agreement will be read to prevent Epic from complying with applicable law or legal process. This Agreement and any document referred to herein constitute the entire agreement between you and Epic relating to the subject matter covered by this Agreement.
+
+17. Royalty-Free Products
+As described in this Section 17, you may Distribute certain Products to certain persons or entities without any obligation to pay us royalties (“Royalty-Free Products”), even if you are monetizing that Distribution. Royalty-Free Products may still be subject to the Seat requirements described in Section 19.
+
+(a) Linear Products (e.g., Rendered Video Files)
+You will not be obligated to pay us any royalty payments for Distributing Products that (i) do not include any Licensed Technology (other than Starter Content in object-code format) and (ii) do not require any Licensed Technology to run (“Linear Products”). “Starter Content” means the assets (such as materials, meshes, audio, and effects) located in the Unreal Engine Samples/StarterContent directory (or a project’s Content/StarterContent directory when enabled).
+
+(b) Indirect Revenue
+You will not be obligated to pay us any royalty payments for Distributing Products to any person or entity if the Products do not directly generate revenue. For example, Distribution of a free car configurator app (a Product) used to sell cars will not result in royalties owed on sales of the cars themselves, even if the sales are made via the configurator app.
+
+A Product does not qualify for this exception if it generates any of the following, which are regarded as revenue directly generated by a Product: (i) any revenue attributable to any Product access, including features and functionality within the Product, or to any in-Product benefits; (ii) revenue from commercialization of the Product other than through direct sale of the Product, such as revenue from advertising, sponsorships, sale or licensing of user data, related subscriptions or services, virtual currency, sales of goods or services bundled with the Product, marketplace fees, or payments that unlock Product benefits, wherever paid and whoever receives the revenue; or (iii) revenue from physical goods that include Licensed Technology or are designed or sold to work with the Product (“Product Hardware”).
+
+(c) Other Royalty-Free Distributions
+You will not be obligated to pay us any royalty payments for Distributing Products:
+
+To the legal entities that are part of your corporate group, such as a parent company or a subsidiary, for their private use, so long as those entities do not further Distribute the Products outside of your corporate group.
+To a single client who hired you to develop a Product specifically for their private use on a work-for-hire basis subject to a written agreement that either (i) recognizes the client as the author of the Product for copyright purposes or (ii) assigns all of your copyright interest in and to the Product to the client. Neither you nor your client are authorized to further Distribute the Product or any variation of the Product.
+That are used, displayed, and performed solely at physical locations under your control or the control of your authorized distributors and are not otherwise Distributed to end users.
+18. Royalty-Bearing Products
+Distributions of any Product that is not a Royalty-Free Product (a “Royalty Product”) will be subject to Sections 20 through 23. Any advance on Royalty Product revenue you receive to develop a Royalty Product will be subject to Sections 21 through 23.
+
+A Royalty Product includes any Ports of that Royalty Product. A “Port” means any Product that (a) is an adaptation of an already released Royalty Product for its release on a different platform, regardless of what platforms that Royalty Product is originally released on; or (b) is crossplay or multiplayer compatible or supports continued gameplay progression or has substantially similar gameplay to an already released Royalty Product. Ports, localized versions, bug fixes and downloadable content are also all considered to be part of the same Product.
+
+Each person who develops or Distributes their own Product using Licensed Technology received from you or through your Product, including in source-code format under Section 3, is responsible for any Seat requirements or royalties that apply to that Product under this Agreement. However, if you Distribute Licensed Technology on a hosted basis in an environment where others create or operate Products, anything created there that relies on that hosted environment to operate or be accessed is considered to be your own Product, and you are responsible for royalties on all revenue earned through that environment. If your hosted environment allows others to export code or content containing Licensed Technology for use outside that environment, your Product is an Engine Product and must comply with the terms in Section 7.
+
+19. Seat Subscriptions
+(a) Seat Requirement
+Except as stated in Section 19(b), only Users who have been assigned a Seat may use the Licensed Technology for the purpose of developing a Royalty-Free Product. “Seat” means the right granted to you by Epic to allow one User to use the Licensed Technology on your behalf under this Agreement. Seats are offered as automatically renewing subscriptions. “Users” means the individuals who use the Licensed Technology on your behalf. If you are an individual, you are the User. If you are a legal entity, the individual employees or agents exercising your rights under this Agreement are Users and are not required to accept the Agreement as individuals. An individual who uses the Licensed Technology through an AI Agent is still a User. AI Agents acting for a User do not need their own Seats.
+
+An individual Seat is personal to the User to whom it has been assigned, and you must reassign a Seat before allowing it to be utilized by a different User. A User may use the Licensed Technology from multiple computers or workstations while still only occupying a single Seat. Conversely, two Users using the Licensed Technology from a single computer or workstation would occupy two Seats. Seats are purchased and assigned through Epic accounts, and each User who is assigned a Seat must have an Epic account, which requires agreement to additional terms that govern Epic accounts and Epic’s other online services.
+
+(b) Exceptions to Seat Requirements
+The requirement to purchase Seats does not apply if you qualify for any of the following exceptions:
+
+Personal/Indie Users. This exception applies during any period in which you, together with any entities in your corporate group, have generated less than $10,000,000 in gross revenue over the last 12 months. Your corporate group means any entities that control, are controlled by, or are under common control with you, and revenue includes any advances received or other funds raised.
+Linear Product Users. This exception applies to a User only while that User uses the Licensed Technology solely to create Linear Products (e.g., rendered video files).
+Educational Users. This exception applies if you are an educational institution (e.g., a school or library) and your Users are using the Licensed Technology only for educational purposes. However, those Users are not authorized under your License to Distribute the Licensed Technology (including as incorporated in a Product). For that, they must obtain a License of their own.
+Non-Commercial Users. This exception applies if you use the Licensed Technology only for non-commercial purposes. Non-commercial purpose means a purpose without any direct or indirect commercial benefit. All uses of the Licensed Technology by or on behalf of commercial entities are deemed to be for commercial purposes.
+20. Submitting the Release Form
+Before you Distribute a Royalty Product that will generate revenue, or any Engine Product, you must give Epic notice of your intended Distribution by submitting the release form found at unrealengine.com/release (the “Release Form”) as early as reasonably possible and in any event prior to the Distribution of the Royalty Product or Engine Product. Likewise, if you plan on beginning to generate revenue from a Royalty Product that you have already Distributed, you must submit a Release Form as early as reasonably possible before the Royalty Product is used to generate revenue.
+
+21. What Is the Royalty Rate?
+The “Royalty Rate” means the applicable percentage of Royalty Revenue you agree to pay to Epic. The Royalty Rate is equal to 5% of all Royalty Revenue (as defined in Section 22). Epic may offer one or more programs that reduce the royalty payable to Epic. If you enroll your Royalty Product in such a program with Epic, your Royalty Rate for that Royalty Product will be reduced as per the current terms and conditions of such program.
+
+22. How the Royalty Payment Is Calculated
+The “Royalty Payment(s)” means the amount due to Epic calculated by multiplying the Royalty Revenue by the applicable Royalty Rate. “Royalty Revenue” means all worldwide gross revenue attributable to each Royalty Product minus any allowed exclusions enumerated in Section 22(b). If you have questions about how royalties are calculated, see our Frequently Asked Questions page at https://www.unrealengine.com/faq.
+
+(a) Worldwide Gross Revenue
+Worldwide gross revenue includes all revenue directly generated by your Royalty Product (before deduction of any fees or charges imposed by a store, platform, marketplace or other distribution channel), regardless of who receives the revenue and regardless of whether you Distribute your Royalty Product to end users directly, self-publish via the App Store or any similar store, or work with a publisher or distributor. Royalty Revenue includes gross revenue:
+
+i. resulting from any and all sales of a Royalty Product to end users through any and all media, including but not limited to digital and retail;
+
+ii. resulting from any and all sales of Product Hardware;
+
+iii. resulting from any and all payments, whether by end users or others, for in-Product purchases, downloadable content, microtransactions, subscriptions, the sale, transfer, or exchange of user-generated content for use with a Royalty Product, or the purchase or redemption of virtual currency (without duplication of royalty obligation) that directly affects the operation of the Royalty Product, whether made or redeemed within the Royalty Product or externally;
+
+iv. from any Kickstarter or other crowdfunding campaign that is directly associated with Royalty Product access or in-Royalty Product benefits;
+
+v. from in-Product advertising, affiliate programs, sponsorships, brand integrations, product placements, and any platform-level or wrapper advertising (including pre-roll, mid-roll, or companion ads) directly tied to user access to or gameplay sessions within a Royalty Product, as well as revenue from licensing or monetizing user gameplay data or telemetry generated by or through a Royalty Product;
+
+vi. from any advance payments for a Royalty Product (from a publisher or otherwise);
+
+vii. received in connection with a Royalty Product’s inclusion in a streaming, subscription, or other game-delivery service (e.g., Apple Arcade, Microsoft Game Pass, or any similar or successor services), including development funds and bonuses, and, if you or your corporate group operate the service, the portion of the service’s revenue reasonably attributable to the Royalty Product;
+
+viii. received in connection with access to a Royalty Product or features, functionality, or content within a Royalty Product; and
+
+ix. received in any other form actually attributable to a Royalty Product (unless excluded below).
+
+If your Royalty Product is a platform that makes the functionality of the Licensed Technology available to others for use in their own offerings, regardless of whether those offerings are hosted on your platform or separately, all revenue generated by your platform and those offerings is considered to be directly generated by your Royalty Product, regardless of who receives it.
+
+(b) Allowed Exclusions
+However, the following categories of gross revenue are excluded from the calculation of Royalty Revenue:
+
+i. Quarterly Exclusion: Revenue attributable to a Royalty Product from a calendar quarter during which the gross revenue for such Royalty Product is less than $10,000.
+
+ii. Lifetime Exclusion: Even if you have exceeded the quarterly exclusion above, you will not be obligated to pay royalties on the first $1,000,000 in lifetime gross revenue for each Royalty Product (or the first $5,000,000, in the case of each Royalty Product from the Meta Horizon Store or its successor).
+
+iii. Royalty Alternative Exclusion: You may have already made a royalty payment or have other fee obligations to Epic on certain revenue generated by a Royalty Product. To prevent you from being charged twice by Epic on such revenue, the following exclusions apply to the calculation of Royalty Revenue:
+
+a. royalties that you pay on an advance payment of revenue for a Royalty Product that is recoupable by the payer, such as a publisher, may be credited against future royalty payments that you incur under this Agreement for that Royalty Product; and
+
+b. revenue generated from sales of your Product on the Fab Marketplace or the Epic Games Store, and from any subsequent in-Product purchases making use of Epic’s payment services.
+
+iv. Other Exclusions: The following are also excluded from the calculation of Royalty Revenue:
+
+a. revenue from a Royalty Product that is solely a development tool (not a consumer product) Distributed only for third parties to develop standalone Products;
+
+b. revenue from ancillary products that are not software and that do not contain or come with embedded information (such as QR codes) or any code, key, or other means, however delivered, that affects the operation of the Royalty Product or unlocks Royalty Product access or benefits (e.g., comic books, soundtracks, apparel);
+
+c. cash prizes given with awards earned for the Royalty Product;
+
+d. revenue from donations for a Product that are not tied to Royalty Product access or in-Royalty Product benefits;
+
+e. sales or value-added taxes charged to end users of the Royalty Product; and
+
+f. funding you receive from Epic through the Epic MegaGrants program.
+
+23. Reporting and Making Your Royalty Payments
+Within 45 days after the end of each calendar quarter in which you earn Royalty Revenue, you must report the Royalty Revenue to Epic on a per-Product basis, using the portal or other method Epic specifies at unrealengine.com/release, and pay Epic the Royalty Payments. Additional information on royalty reporting and payment can be found at unrealengine.com/release.
+
+Any amounts unpaid after the required due date shall accrue interest at a rate equal to the 30-day average Secured Overnight Financing Rate (SOFR) effective for the date that payment was first due (as reported by the Federal Reserve Bank of New York) or the maximum rate allowable by applicable law, whichever is less, compounded monthly.
+
+Except to the extent required by applicable law, all payments, fees and royalties are non-refundable under all circumstances.
+
+24. Other Obligations You Have
+(a) Taxes
+You are responsible for all taxes on all payments required to be made by you under this Agreement (other than taxes that Epic is obligated to pay on its income, which are Epic’s responsibility). Epic may charge sales tax, value-added taxes, goods and services taxes, or other similar indirect taxes as required by law to you, except to the extent that you provide a valid sales tax resale certificate, exemption certificate, VAT ID, GST ID, or other similar tax ID to Epic prior to the applicable payment that exempts you from those taxes. You will take all measures in accordance with your domestic law and double taxation agreement, if any, to ensure a reduction of or exemption from withholding income tax, which might become payable in connection with this Agreement; provided that, at your reasonable request, Epic will provide you with documentation sufficient to substantiate a reduction of or exemption from (if any) withholding income tax subject to the applicable tax treaty. If you are required by a government agency to reduce your payment to Epic for any reason, you are required to timely provide sufficient documentation to Epic supporting the withholding.
+
+(b) Currency
+You are responsible for ensuring that all applicable Royalty Revenue and Royalty Payments are converted to USD using rates published by an international bank or recognized exchange rate website. All references to “$” in this Agreement refer to USD.
+
+25. Records and Audits
+You will keep accurate books and records that are reasonably sufficient to verify your compliance with the Seat requirements, the royalty requirements, and the export requirements in Section 7 of this Agreement, including how you notify recipients that exported material will contain Licensed Technology and that this Agreement applies to it. Epic or its designated representatives may, upon reasonable prior notice to you, conduct reasonable audits of those books and records. Any such audit (a) will be conducted by an independent third-party auditor designated by Epic, (b) will not unreasonably interfere with your business activities, (c) may be conducted no more frequently than once every twelve (12) months, and (d) will be conducted during regular business hours. Provided you have complied with this Section 25, Epic will bear the costs of audits unless the results show a shortfall in payments in excess of 5% during the period audited. In all other cases, you will reimburse Epic for the cost of the audit.
+
+26. Survival
+Upon conclusion of this Agreement, all royalties due to Epic will become immediately due and payable, and all rights and remedies of Epic will survive.

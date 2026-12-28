@@ -50,6 +50,7 @@
 
     #define LUMA_BLOOM_THRESHOLD_FUNCTION(color) threshold(color)
     #define LUMA_BLOOM_TINT float3(1.0, 1.3, 1.0)
+    #define LUMA_BLOOM_SCALE 2.0 // The vanilla bloom felt a lot stronger
 #elif GAME_BIOSHOCK == 2 // BioShock 2 Remastered
     cbuffer _Globals : register(b0)
     {
@@ -105,6 +106,7 @@
     }
 
     #define LUMA_BLOOM_THRESHOLD_FUNCTION(color) threshold(color)
+    #define LUMA_BLOOM_SCALE 2.0 // The vanilla bloom felt a lot stronger
 #elif GAME_BIOSHOCK == 3 // BioShock Infinite
     cbuffer _Globals : register(b0)
     {
@@ -132,6 +134,6 @@
     }
 
     #define LUMA_BLOOM_THRESHOLD_FUNCTION(color) threshold(color)
-    #define LUMA_BLOOM_SCALE BloomScaleAndThreshold.x
+    #define LUMA_BLOOM_SCALE (BloomScaleAndThreshold.x * 1.25) // Luma: Boost the wider glow while keeping the game scale.
 #endif
 #include "../Includes/Bloom.hlsl"

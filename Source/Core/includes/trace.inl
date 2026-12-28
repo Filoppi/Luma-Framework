@@ -94,11 +94,10 @@ namespace Trace
          const bool show_unused_bound = show_unused_bound_resources || !reflection;
          if (stage == reshade::api::shader_stage::pixel)
          {
-            // The first call gets the number of bound rects/viewports
-            native_device_context->RSGetScissorRects(&trace_draw_call_data.scissor_count, nullptr);
+            trace_draw_call_data.scissor_count = static_cast<UINT>(std::size(trace_draw_call_data.scissor_rects));
             native_device_context->RSGetScissorRects(&trace_draw_call_data.scissor_count, trace_draw_call_data.scissor_rects);
 
-            native_device_context->RSGetViewports(&trace_draw_call_data.viewport_count, nullptr);
+            trace_draw_call_data.viewport_count = static_cast<UINT>(std::size(trace_draw_call_data.viewports));
             native_device_context->RSGetViewports(&trace_draw_call_data.viewport_count, trace_draw_call_data.viewports);
 
             com_ptr<ID3D11RasterizerState> rasterizer_state;
@@ -582,7 +581,7 @@ namespace Trace
       }
 
       // A game draw's entry for one of its shaders. Expects "s_mutex_generic", "s_mutex_dumping" and "device_data.mutex" (shared) locked.
-      void AddDrawCall(std::vector<TraceDrawCallData>& trace_draw_calls_data, const DeviceData& device_data, ID3D11DeviceContext* native_device_context, uint64_t pipeline_handle, const DrawDispatchData& draw_dispatch_data)
+      void AddDrawCall(CommandListData::TraceEntries& trace_draw_calls_data, const DeviceData& device_data, ID3D11DeviceContext* native_device_context, uint64_t pipeline_handle, const DrawDispatchData& draw_dispatch_data)
       {
          TraceDrawCallData trace_draw_call_data;
          trace_draw_call_data.pipeline_handle = pipeline_handle;
@@ -590,8 +589,10 @@ namespace Trace
          const reshade::api::shader_stage stage = FindStage(device_data, pipeline_handle, &cached_shader);
          CaptureState(trace_draw_call_data, device_data, native_device_context, stage, cached_shader, draw_dispatch_data);
 
+#ifdef _WIN64
          if (trace_draw_calls_data.capacity() - trace_draw_calls_data.size() <= 1)
             trace_draw_calls_data.reserve(trace_draw_calls_data.size() + 1000); // Possible optimization
+#endif
          trace_draw_calls_data.push_back(std::move(trace_draw_call_data));
       }
 
@@ -675,15 +676,22 @@ namespace Trace
       }
 
       // Moves the entries queued on this thread for "native_device_context" into its trace at "index" (the other contexts' are dropped), and returns how many.
-      // Expects the trace mutexes locked.
-      size_t MoveQueued(std::vector<TraceDrawCallData>& trace_draw_calls_data, ID3D11DeviceContext* native_device_context, size_t index = SIZE_MAX)
+      size_t MoveQueued(CommandListData::TraceEntries& trace_draw_calls_data, ID3D11DeviceContext* native_device_context, size_t index = SIZE_MAX, size_t before_last_index = SIZE_MAX, size_t* before_last_count = nullptr)
       {
          const size_t first_index = (std::min)(index, trace_draw_calls_data.size());
+         const size_t first_before_last_index = (std::min)({before_last_index, first_index, trace_draw_calls_data.empty() ? size_t(0) : trace_draw_calls_data.size() - 1});
          std::erase_if(queued_entries, [native_device_context](const TraceDrawCallData& entry)
             { return entry.command_list.get() != native_device_context; });
-         trace_draw_calls_data.insert(trace_draw_calls_data.begin() + first_index, std::make_move_iterator(queued_entries.begin()), std::make_move_iterator(queued_entries.end()));
+         const auto after_begin = std::stable_partition(queued_entries.begin(), queued_entries.end(), [](const TraceDrawCallData& entry)
+            { return entry.custom_before_last; });
+         const size_t moved_before_last = after_begin - queued_entries.begin();
+         // The "before last" ones go first, they are never after "first_index", which then moves along
+         trace_draw_calls_data.insert(trace_draw_calls_data.begin() + first_before_last_index, std::make_move_iterator(queued_entries.begin()), std::make_move_iterator(after_begin));
+         trace_draw_calls_data.insert(trace_draw_calls_data.begin() + first_index + moved_before_last, std::make_move_iterator(after_begin), std::make_move_iterator(queued_entries.end()));
          const size_t count = queued_entries.size();
          queued_entries.clear();
+         if (before_last_count)
+            *before_last_count = moved_before_last;
          return count;
       }
 
@@ -765,6 +773,7 @@ namespace Trace
          // Unnamed passes go by their shader's name
          if (!name)
          {
+            const std::shared_lock lock_shader_objects(s_mutex_shader_objects);
             const auto definition = native_shaders_definitions.find(shader_hash);
             name = definition != native_shaders_definitions.end() && definition->second.file_name ? definition->second.file_name : "Custom Draw";
          }
@@ -773,7 +782,7 @@ namespace Trace
          const uint32_t name_hash = Math::CompileTimeStringHash(name);
          if (debug_draw_custom_pass == name_hash && (debug_draw_pipeline_target_thread == std::thread::id() || debug_draw_pipeline_target_thread == std::this_thread::get_id())
              && IsTargetInstance(debug_draw_custom_pass_instance, debug_draw_pipeline_target_instance))
-            CopyDebugDrawTexture(debug_draw_mode, debug_draw_view_index, native_device_context, *device_data, stage == reshade::api::shader_stage::compute);
+            CopyDebugDrawTexture(debug_draw_mode, debug_draw_view_index, native_device_context, *device_data, native_device_context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE ? device_data->primary_command_list_data : nullptr, stage == reshade::api::shader_stage::compute);
          if (track_buffer_custom_pass == name_hash && IsTargetInstance(track_buffer_custom_pass_instance, track_buffer_pipeline_target_instance))
             TrackConstantBuffer(native_device_context, *device_data, stage);
          if (!running)
@@ -908,7 +917,7 @@ namespace Trace
       secondary_cmd_list_data.trace_draw_calls_data.clear(); // Clear the command list where the data was from (given it was moved to the other one)
    }
 
-   void Marker(ID3D11DeviceContext* native_device_context, const char* name, ID3D11DeviceChild* target)
+   void Marker(ID3D11DeviceContext* native_device_context, const char* name, ID3D11DeviceChild* target, bool before_last)
    {
       if (!running)
          return;
@@ -916,6 +925,7 @@ namespace Trace
       trace_draw_call_data.type = TraceDrawCallData::TraceDrawCallType::Custom;
       trace_draw_call_data.command_list = native_device_context;
       trace_draw_call_data.custom_name = name;
+      trace_draw_call_data.custom_before_last = before_last;
       // Re-use the RTV data for simplicity (this is hardcoded to be read by "TraceDrawCallData::TraceDrawCallType::Custom" in imgui)
       if (com_ptr<ID3D11View> view; target && SUCCEEDED(target->QueryInterface(&view)))
       {
@@ -981,14 +991,14 @@ namespace Trace
          scheduled = false;
          {
             const std::unique_lock lock_trace_2(cmd_list_data.mutex_trace);
-            cmd_list_data.trace_draw_calls_data.clear(); // This leaves the reserved space allocated
+            cmd_list_data.trace_draw_calls_data.clear(); // This leaves the reserved space allocated on x64
          }
          captured_count = 0;
          running = true;
       }
    }
 
-   bool CopyDebugDrawTexture(DebugDrawMode debug_draw_mode, int32_t debug_draw_view_index, ID3D11DeviceContext* native_device_context, DeviceData& device_data, bool is_dispatch)
+   bool CopyDebugDrawTexture(DebugDrawMode debug_draw_mode, int32_t debug_draw_view_index, ID3D11DeviceContext* native_device_context, DeviceData& device_data, const CommandListData* cmd_list_data, bool is_dispatch)
    {
       com_ptr<ID3D11Device> native_device_ptr;
       native_device_context->GetDevice(&native_device_ptr);
@@ -1159,6 +1169,7 @@ namespace Trace
          if (SUCCEEDED(hr) && device_data.debug_draw_texture)
          {
             native_device_context->CopyResource(device_data.debug_draw_texture.get(), texture_resource.get());
+            device_data.debug_draw_texture_display_encoding = cmd_list_data ? cmd_list_data->display_encoding : DisplayEncodingType::Unknown;
             return true;
          }
          else
@@ -1171,7 +1182,7 @@ namespace Trace
 
    bool CopyDebugDrawTexture(DebugDrawMode debug_draw_mode, int32_t debug_draw_view_index, reshade::api::command_list* cmd_list, bool is_dispatch)
    {
-      return CopyDebugDrawTexture(debug_draw_mode, debug_draw_view_index, (ID3D11DeviceContext*)(cmd_list->get_native()), *cmd_list->get_device()->get_private_data<DeviceData>(), is_dispatch);
+      return CopyDebugDrawTexture(debug_draw_mode, debug_draw_view_index, (ID3D11DeviceContext*)(cmd_list->get_native()), *cmd_list->get_device()->get_private_data<DeviceData>(), cmd_list->get_private_data<CommandListData>(), is_dispatch);
    }
 
    bool MapBufferData(com_ptr<ID3D11Buffer>& cb, ID3D11DeviceContext* native_device_context, std::vector<float>& buffer_data, UINT byte_width)
@@ -1295,10 +1306,15 @@ namespace Trace
          else if (entry.pipeline_handle == cmd_list_data.pipeline_state_original_vertex_shader.handle) entry.drawn_origin = Shader::GetShaderOrigin(cmd_list_data, reshade::api::shader_stage::vertex);
          else if (entry.pipeline_handle == cmd_list_data.pipeline_state_original_pixel_shader.handle) entry.drawn_origin = Shader::GetShaderOrigin(cmd_list_data, reshade::api::shader_stage::pixel);
       }
+      // The "before last" entries go before the game draw either way (it's the entry recorded last)
       if (draw_went_through)
-         first += MoveQueued(entries, native_device_context, first);
+         first += MoveQueued(entries, native_device_context, first, first);
       else
-         MoveQueued(entries, native_device_context);
+      {
+         size_t before_last_count = 0;
+         MoveQueued(entries, native_device_context, SIZE_MAX, first, &before_last_count);
+         first += before_last_count;
+      }
    }
 
    GameDraw BeginGameDraw(CommandListData& cmd_list_data, DeviceData& device_data, ID3D11DeviceContext* native_device_context, bool is_dispatch)
@@ -1346,7 +1362,7 @@ namespace Trace
             post_draw_state = CacheState(native_device_context, device_data, game_draw.is_dispatch);
             RestoreState(native_device_context, game_draw.pre_draw_state, game_draw.is_dispatch);
          }
-         CopyDebugDrawTexture(debug_draw_mode, debug_draw_view_index, native_device_context, device_data, game_draw.is_dispatch);
+         CopyDebugDrawTexture(debug_draw_mode, debug_draw_view_index, native_device_context, device_data, &cmd_list_data, game_draw.is_dispatch);
          if (read_original)
             RestoreState(native_device_context, post_draw_state, game_draw.is_dispatch);
          drawn = true;
@@ -1381,6 +1397,7 @@ namespace Trace
 
    void InitCommandList(CommandListData& cmd_list_data)
    {
+#ifdef _WIN64
       // Pre-allocate to make it faster (whether it's primary or not)
       // Check for the memory as this can crash in x86 games that had little consecutive memory left (e.g. Burnout Paradise Remastered)
 #ifdef WIN32
@@ -1390,6 +1407,7 @@ namespace Trace
 #endif
       if (System::CanAllocate(sizeof(TraceDrawCallData) * reserve_size * 2)) // Check for double the space, just to be sure
          cmd_list_data.trace_draw_calls_data.reserve(reserve_size);
+#endif
    }
 
    std::optional<PassTarget> FindPassTarget(const DeviceData& device_data, const CommandListData& cmd_list_data, size_t index, bool by_thread)
@@ -1511,6 +1529,7 @@ namespace Trace
       device_data.debug_draw_frozen_draw_state_stack.reset(); // It might store the state of another type of pass ("DrawStateStack<DrawStateStackType::Compute>" or "DrawStateStack<DrawStateStackType::ExtendedGraphics>")
       device_data.debug_draw_texture = nullptr;
       device_data.debug_draw_texture_format = DXGI_FORMAT_UNKNOWN;
+      device_data.debug_draw_texture_display_encoding = DisplayEncodingType::Unknown;
       device_data.debug_draw_texture_size = {};
    }
 

@@ -215,7 +215,7 @@ float3 SimpleGamutClip(float3 Color, bool BT2020, bool ClampToSDRRange = false)
 	// Clip to black as the hue of an all negative color is invalid
 	else if (allAreNegative)
 	{
-		return 0.f;
+		Color = 0.f;
 	}
 	else
 	{
@@ -332,6 +332,43 @@ float3 RestorePostProcess(float3 nonPostProcessedTargetColor, float3 nonPostProc
 	}
 
 	return newPostProcessedColor;
+}
+
+// Re-applies the change a post process made on a source color to a different (but similar) target color, per channel.
+// The post process is modeled per channel as its black output plus an offset, and the black output is added once, not scaled with the target.
+// Each channel's offset is split in two:
+// - its own share, up to what the color's gain (its largest offset over its largest source channel) gives the channel,
+//   moves by the channel's own target - source difference, times the channel's own gain;
+// - the rest, which the post process moved into the channel from the others, scales with the color's target / source ratio
+//   (its largest target channel over its largest source channel), the same as the channels it came from.
+// When the target is the source scaled by a single factor, this re-applies the post process exactly along that scale.
+// Fades, dimmed or brightened highlights, raised blacks and desaturated or hue shifted highlights all carry over.
+// The colors are expected to have roughly the same mid gray, to be linear, and to be in the primaries the post process should be re-applied in.
+// "raisedBlacksReduction" (0 to 1) lowers the black floor per channel (see "RemapColorOffsetAsContrast"), fading it back in by the floor itself
+// or "raisedBlacksFadeRange" above it, whichever is lower. A channel below its floor (the post process pulled it down from the others) counts as all floor.
+float3 RestorePostProcessFromBlack(float3 nonPostProcessedTargetColor, float3 nonPostProcessedSourceColor, float3 postProcessedSourceColor, float3 postProcessedBlackColor, float raisedBlacksReduction = 0.0, float raisedBlacksFadeRange = 1.0 / 100.0, bool widerGamut = false, float3 luminanceVec = Rec709_Luminance)
+{
+	const float maxNonPostProcessedSource = max(max3(nonPostProcessedSourceColor), 1e-6);
+	const float3 postProcessedSourceOffset = max(postProcessedSourceColor - postProcessedBlackColor, 0.0);
+	const float colorGain = max3(postProcessedSourceOffset) / maxNonPostProcessedSource;
+	const float colorRatio = max(max3(nonPostProcessedTargetColor), 0.0) / maxNonPostProcessedSource;
+	const float3 channelGain = select(nonPostProcessedSourceColor > 0.0, min(postProcessedSourceOffset / nonPostProcessedSourceColor, colorGain), colorGain.xxx);
+	const float3 crossChannelOffset = max(postProcessedSourceOffset - (max(nonPostProcessedSourceColor, 0.0) * colorGain), 0.0);
+	float3 channelDelta = (nonPostProcessedTargetColor - nonPostProcessedSourceColor) * channelGain;
+	if (widerGamut)
+	{
+		// A negative difference between two positive channels isn't out of gamut. Apply the gain before subtracting.
+		const float3 scaledTarget = MultiplyExtendedGamutColor(nonPostProcessedTargetColor, channelGain, true, true, luminanceVec);
+		const float3 scaledSource = MultiplyExtendedGamutColor(nonPostProcessedSourceColor, channelGain, true, true, luminanceVec);
+		channelDelta = scaledTarget - scaledSource;
+	}
+	float3 postProcessedTargetColor = postProcessedSourceColor + channelDelta + (crossChannelOffset * (colorRatio - 1.0));
+	if (raisedBlacksReduction != 0.0)
+	{
+		const float3 blackOffset = min(max(postProcessedBlackColor, 0.0), max(postProcessedTargetColor, 0.0));
+		postProcessedTargetColor = RemapColorOffsetAsContrast(postProcessedTargetColor - blackOffset, blackOffset, raisedBlacksReduction, MidGray, false, true, raisedBlacksFadeRange);
+	}
+	return postProcessedTargetColor;
 }
 
 // This fixes the luminance of linear lerps not being perceptual (but it leaves the original hue, which are a bit randomly shifted if you look at it perceptually)
@@ -538,6 +575,19 @@ float3 AdjustLUTCoordinatesForLinearLUT(const float3 clampedLUTCoordinatesGammaS
 #endif
 }
 
+// Emulates sampling a LUT with the color as coordinates, without the half texel offset, on a LUT that is sampled correctly.
+// Missing the offset clips the first and last half texel of the LUT, which boosts contrast in the LUT input encoding.
+// This reproduces that exactly, except near black, where the clipping is softened into a contrast curve,
+// and beyond 1, where the boost keeps scaling instead of clipping.
+// "lutSize" is per axis (red, green and blue). If "linearInOut" is true, the color is encoded with "gamma" for the LUT.
+float3 EmulateLUTHalfTexelError(float3 color, float3 lutSize, bool linearInOut = true, float gamma = 2.2)
+{
+  const float3 colorSign = Sign_Fast(color);
+  float3 encodedColor = linearInOut ? pow(abs(color), 1.0 / gamma) : abs(color);
+  encodedColor = RemapColorOffsetAsContrast(encodedColor * (lutSize / (lutSize - 1.0)), -0.5 / (lutSize - 1.0));
+  return (linearInOut ? pow(encodedColor, gamma) : encodedColor) * colorSign;
+}
+
 // Color grading/charts tex lookup. Called "TexColorChart2D()" in vanilla CryEngine code.
 float3 SampleLUT(LUT_TEXTURE_TYPE lut, SamplerState samplerState, float3 color, uint3 lutSize = LUT_SIZE, bool tetrahedralInterpolation = false, bool debugLutInputLinear = false, bool debugLutOutputLinear = false, uint debugLutTransferFunctionIn = DEFAULT_LUT_EXTRAPOLATION_TRANSFER_FUNCTION)
 {
@@ -564,24 +614,24 @@ float3 SampleLUT(LUT_TEXTURE_TYPE lut, SamplerState samplerState, float3 color, 
     
     float3 lookup = saturate(color) * scale + bias;
     
-    return lut.Sample(samplerState, lookup).rgb;
+    return lut.SampleLevel(samplerState, lookup, 0).rgb;
 #else // !LUT_3D
     const float3 scale = chartMax / chartDim;
     const float3 bias = float3(0.5, 0.5, 0.0) / chartDim;
 
     float3 lookup = saturate(color) * scale + bias;
     
-    // convert input color into 2d color chart lookup address
-    float slice = lookup.z * chartDim.y;
+    // Z counts the horizontal blue slices. Y is the strip height, which can differ from the slice count.
+    float slice = lookup.z * chartDim.z;
     float sliceFrac = frac(slice);	
     float sliceIdx = slice - sliceFrac;
     
-    lookup.x = (lookup.x + sliceIdx) / chartDim.y;
+    lookup.x = (lookup.x + sliceIdx) / chartDim.z;
     
     // lookup adjacent slices
-    float3 col0 = lut.Sample(samplerState, lookup.xy).rgb;
-    lookup.x += 1.0 / chartDim.y; // Horizontal unwrapping
-    float3 col1 = lut.Sample(samplerState, lookup.xy).rgb;
+    float3 col0 = lut.SampleLevel(samplerState, lookup.xy, 0).rgb;
+    lookup.x += 1.0 / chartDim.z; // Horizontal unwrapping
+    float3 col1 = lut.SampleLevel(samplerState, lookup.xy, 0).rgb;
 
     // linearly blend between slices
     return lerp(col0, col1, sliceFrac); // LUMA FT: changed to be a lerp (easier to read)
@@ -1792,7 +1842,7 @@ float4 Sample1DLUTWithExtrapolation(Texture2D<float4> lut, SamplerState linearSa
     if (singleChannelInput) // We assume "lutRedY", "lutGreenY" and "lutBlueY" are all equal, as they should in this case
     {
       float4 tempClampedSample;
-      tempClampedSample = lut.Sample(linearSampler, (float2(clampedColor.r, v.r) * uvScale) + uvOffset);
+      tempClampedSample = lut.SampleLevel(linearSampler, (float2(clampedColor.r, v.r) * uvScale) + uvOffset, 0);
       clampedSample.r = tempClampedSample[lutRedChannel];
       clampedSample.g = tempClampedSample[lutGreenChannel];
       clampedSample.b = tempClampedSample[lutBlueChannel];
@@ -1805,9 +1855,9 @@ float4 Sample1DLUTWithExtrapolation(Texture2D<float4> lut, SamplerState linearSa
       // Other games sample the same stripe for all color channels, but read a different channel for each output.
       // Yet other games sample a different stripe for each channel, and potentially also a different chanel for each output.
       // This code supports all variations.
-      clampedSample.r = lut.Sample(linearSampler, (float2(clampedColor.r, v.r) * uvScale) + uvOffset)[lutRedChannel];
-      clampedSample.g = lut.Sample(linearSampler, (float2(clampedColor.g, v.g) * uvScale) + uvOffset)[lutGreenChannel];
-      clampedSample.b = lut.Sample(linearSampler, (float2(clampedColor.b, v.b) * uvScale) + uvOffset)[lutBlueChannel];
+      clampedSample.r = lut.SampleLevel(linearSampler, (float2(clampedColor.r, v.r) * uvScale) + uvOffset, 0)[lutRedChannel];
+      clampedSample.g = lut.SampleLevel(linearSampler, (float2(clampedColor.g, v.g) * uvScale) + uvOffset, 0)[lutGreenChannel];
+      clampedSample.b = lut.SampleLevel(linearSampler, (float2(clampedColor.b, v.b) * uvScale) + uvOffset, 0)[lutBlueChannel];
       clampedSample.a = 1.0; // Default alpha to 1 (a neutral value), it's likely the calling code won't read it, as it'd make no sense in this case
     }
   }
@@ -1830,7 +1880,7 @@ float4 Sample1DLUTWithExtrapolation(Texture2D<float4> lut, SamplerState linearSa
     if (singleChannelInput)
     {
       float4 tempCenteredSample;
-      tempCenteredSample = lut.Sample(linearSampler, (float2(centeredColor.r, v.r) * uvScale) + uvOffset);
+      tempCenteredSample = lut.SampleLevel(linearSampler, (float2(centeredColor.r, v.r) * uvScale) + uvOffset, 0);
       centeredSample.r = tempCenteredSample[lutRedChannel];
       centeredSample.g = tempCenteredSample[lutGreenChannel];
       centeredSample.b = tempCenteredSample[lutBlueChannel];
@@ -1838,9 +1888,9 @@ float4 Sample1DLUTWithExtrapolation(Texture2D<float4> lut, SamplerState linearSa
     }
     else
     {
-      centeredSample.r = lut.Sample(linearSampler, (float2(centeredColor.r, v.r) * uvScale) + uvOffset)[lutRedChannel];
-      centeredSample.g = lut.Sample(linearSampler, (float2(centeredColor.g, v.g) * uvScale) + uvOffset)[lutGreenChannel];
-      centeredSample.b = lut.Sample(linearSampler, (float2(centeredColor.b, v.b) * uvScale) + uvOffset)[lutBlueChannel];
+      centeredSample.r = lut.SampleLevel(linearSampler, (float2(centeredColor.r, v.r) * uvScale) + uvOffset, 0)[lutRedChannel];
+      centeredSample.g = lut.SampleLevel(linearSampler, (float2(centeredColor.g, v.g) * uvScale) + uvOffset, 0)[lutGreenChannel];
+      centeredSample.b = lut.SampleLevel(linearSampler, (float2(centeredColor.b, v.b) * uvScale) + uvOffset, 0)[lutBlueChannel];
       centeredSample.a = 1.0;
     }
     const float3 distanceFromClampedToCentered = abs(clampedColor - centeredColor);

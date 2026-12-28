@@ -1,4 +1,4 @@
-#include "includes/Common.hlsl"
+#include "Includes/Common.hlsl"
 
 Texture2D<float4> SceneDepthTex : register(t0);
 Texture2D<float4> MotionVectorTex : register(t1);
@@ -64,7 +64,12 @@ void main(float4 pos: SV_Position0, out float2 OutMotionVectorTex: SV_Target0)
    uint2 coords = min(globalThreadId + viewportRect.xy, viewportRect.zw - 1);
    uint2 outCoords = (uint2)viewportRect.xy + globalThreadId;
    const bool inViewport = all(coords.xy < viewportRect.zw);
-   if (!inViewport) return;
+   if (!inViewport)
+#if CS
+      return;
+#else
+      discard;
+#endif
 
    float2 offset = float2(0.0, 0.0);
 
@@ -132,6 +137,7 @@ void main(float4 pos: SV_Position0, out float2 OutMotionVectorTex: SV_Target0)
    }
    screenSpaceDelta = motionDelta * renderRes.xy;
 
+   // Both paths write to R32G32_FLOAT, so we don't need ApplyFP16StoreRoundingCorrection here.
 #if CS
    OutMotionVectorTex[outCoords].xy = -screenSpaceDelta * float2(0.5, -0.5);
 #else

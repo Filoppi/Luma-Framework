@@ -298,7 +298,7 @@ namespace Display
 			return nitValues[hdrCapabilities.hdr10plus_vsvdb.peak_luminance_index];
 		}
 
-		bool SetDisplayOutputMode(HWND hWnd, NV_DISPLAY_OUTPUT_MODE displayOutputMode, bool allowEnableHDROnDisplay, bool allowDisableHDROnDisplay)
+		bool SetDisplayOutputMode(HWND hWnd, NV_DISPLAY_OUTPUT_MODE displayOutputMode, bool allowEnableHDROnDisplay, bool allowDisableHDROnDisplay, const NV_DISPLAY_OUTPUT_MODE* requiredMode)
 		{
 			if (!hasInit)
 				return false;
@@ -344,6 +344,9 @@ namespace Display
 				return true;
 			}
 
+			if (requiredMode && (result != NVAPI_OK || currentDisplayOutputMode != *requiredMode))
+				return false;
+
 			// The output mode seems to be partially be linked with the display HDR state,
 			// however if we change the display HDR state from within the application, it's good to also enforce the new output mode.
 			// Note: this succeeds over DisplayPort but then doesn't work.
@@ -353,7 +356,7 @@ namespace Display
 			bool outputModeSetSuccessful = result == NVAPI_OK;
 
 			// Fallback on standard HDR10 if engaging HDR10+ failed for some reason
-			if (isHDR10PlusGaming && !outputModeSetSuccessful && result != NVAPI_RESOURCE_IN_USE)
+			if (isHDR10PlusGaming && !outputModeSetSuccessful && !requiredMode && result != NVAPI_RESOURCE_IN_USE)
 			{
 				isHDR10PlusGaming = false;
 				displayOutputMode = NV_DISPLAY_OUTPUT_MODE_HDR10;
@@ -414,6 +417,15 @@ namespace Display
 #endif
 
 			return outputModeSetSuccessful;
+		}
+
+		void UpdateHDR10Plus(HWND hWnd, bool displayHDR, bool gameHDR)
+		{
+			// Only upgrade HDR10. Forcing HDR10 from SDR can leave the driver sending HDR after Windows disabled it.
+			const bool enable = displayHDR && gameHDR;
+			const NV_DISPLAY_OUTPUT_MODE requiredMode = enable ? NV_DISPLAY_OUTPUT_MODE_HDR10 : NV_DISPLAY_OUTPUT_MODE_HDR10PLUS_GAMING;
+			const NV_DISPLAY_OUTPUT_MODE targetMode = enable ? NV_DISPLAY_OUTPUT_MODE_HDR10PLUS_GAMING : (displayHDR ? NV_DISPLAY_OUTPUT_MODE_HDR10 : NV_DISPLAY_OUTPUT_MODE_SDR);
+			SetDisplayOutputMode(hWnd, targetMode, false, false, &requiredMode);
 		}
 	}
 #endif // ENABLE_NVAPI

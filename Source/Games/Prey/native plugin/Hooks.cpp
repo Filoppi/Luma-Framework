@@ -1,11 +1,11 @@
-#include "Hooks.h"
-
 #include <dxgi1_4.h>
 
 #include "includes/SharedBegin.h"
 
 #include "DKUtil/Impl/Hook/Shared.hpp"
 #include "DKUtil/Impl/Hook/API.hpp"
+
+#include "Hooks.h"
 
 namespace Hooks
 {

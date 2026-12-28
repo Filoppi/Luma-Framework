@@ -261,10 +261,10 @@ void main(
   else
   {
 #if 1
-    gradedSceneColor = RestoreLuminance(gradedSceneColor, Reinhard::ReinhardRange(GetLuminance(gradedSceneColor), MidGray, -1.0, peakWhite / paperWhite, false).x, true);
+    gradedSceneColor = RestoreLuminance(gradedSceneColor, Reinhard::ReinhardAdvanced(GetLuminance(gradedSceneColor), MidGray, FLT_MAX, peakWhite / paperWhite).x, true);
     gradedSceneColor = CorrectOutOfRangeColor(gradedSceneColor, true, true, 0.5, peakWhite / paperWhite); // TM by luminance generates out of gamut colors, and some were already in the scene anyway
 #else
-    gradedSceneColor = Reinhard::ReinhardRange(gradedSceneColor, MidGray, -1.0, peakWhite / paperWhite, false);
+    gradedSceneColor = Reinhard::ReinhardAdvanced(gradedSceneColor, MidGray, FLT_MAX, peakWhite / paperWhite);
 #endif
   }
   

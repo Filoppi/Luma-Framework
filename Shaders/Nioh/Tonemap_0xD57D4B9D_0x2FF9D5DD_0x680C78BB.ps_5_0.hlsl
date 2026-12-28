@@ -210,9 +210,9 @@ void main(
     float3 colorGradedColorOkab = Oklab::linear_srgb_to_oklab(colorGradedColor);
     float3 vanillaTonemappedColorOkab = Oklab::linear_srgb_to_oklab(vanillaTonemappedColor);
     float3 tonemappedColorOkab = Oklab::linear_srgb_to_oklab(tonemappedColor);
-    // Note: this could flip hues but it's probably fine most of the times... // TODO: fix... this causes nans and broken colors. The sun in the main menu background for example.
+    // Note: this could flip hues but it's probably fine most of the times... // TODO: fix... this causes nans and broken colors. The sun in the main menu background for example. *Probably fixed now!
 #if 1
-    tonemappedColorOkab = (abs(vanillaTonemappedColorOkab) <= FLT_EPSILON) ? (tonemappedColorOkab * (colorGradedColorOkab / vanillaTonemappedColorOkab)) : colorGradedColorOkab;
+    tonemappedColorOkab = (abs(vanillaTonemappedColorOkab) > FLT_EPSILON) ? (tonemappedColorOkab * (colorGradedColorOkab / vanillaTonemappedColorOkab)) : colorGradedColorOkab;
 #else
     tonemappedColorOkab += colorGradedColorOkab - vanillaTonemappedColorOkab;
 #endif

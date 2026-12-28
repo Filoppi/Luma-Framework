@@ -21,7 +21,7 @@ cbuffer Quad : register(b0)
 #define SMAA_PRESET_ULTRA
 #define SMAA_PREDICATION 1
 #define SMAA_PREDICATION_STRENGTH 0.5  // TODO: best value?
-#define SMAA_PREDICATION_THRESHOLD 0.5 // TODO: best value?
+#define SMAA_PREDICATION_RELATIVE_DEPTH(z) ((z) + 0.000166667 / 19.9998) // Luma: Reversed Z with the same near/far planes as XeGTAO.
 #define SMAA_CUSTOM_SL
 SamplerState LinearSampler : register(s0);
 SamplerState PointSampler : register(s1);
@@ -121,7 +121,7 @@ void smaa_edge_detection_vs(uint id : SV_VertexID, out float4 position : SV_Posi
 
 float2 smaa_edge_detection_ps(float4 position : SV_Position, float2 texcoord : TEXCOORD0, float4 offset[3] : TEXCOORD1) : SV_Target
 {
-   // tex0 = colorTexGamma (predication disabled, so tex1 is unused)
+   // tex0 = colorTexGamma, tex1 = scene depth
    return SMAAColorEdgeDetectionPS(texcoord, offset, tex0, tex1);
 }
 

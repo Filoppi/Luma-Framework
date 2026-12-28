@@ -8,18 +8,12 @@ cbuffer PerInstanceCB : register(b2)
 SamplerState smp_linearclamp_s : register(s0);
 Texture2D<float4> ro_viewcolormap : register(t0);
 
-
-// 3Dmigoto declarations
-#define cmp -
-
 #if 1 // Original shader.
 void main(
   float4 v0 : SV_POSITION0,
   out float4 o0 : SV_TARGET0)
 {
   float4 r0,r1,r2,r3;
-  uint4 bitmask, uiDest;
-  float4 fDest;
 
   // Box downsample.
   r0.xy = float2(0.5,0.5) * cb_positiontoviewtexture.zw;
@@ -37,7 +31,6 @@ void main(
   r0.xyzw = r2.xyzw + r0.xyzw;
   r0.xyzw = r0.xyzw + r1.xyzw;
   o0.xyzw = float4(0.25,0.25,0.25,0.25) * r0.xyzw;
-  return;
 }
 #else // Experimental.
 void main(
@@ -45,8 +38,6 @@ void main(
   out float4 o0 : SV_TARGET0)
 {
   float4 r0,r1,r2,r3;
-  uint4 bitmask, uiDest;
-  float4 fDest;
   
   // Custom filter, 13 bilinear texture fetches.
   // https://www.iryoku.com/next-generation-post-processing-in-call-of-duty-advanced-warfare/
@@ -85,7 +76,5 @@ void main(
   o0.xyzw += (d + e + i + j) * float4(0.125, 0.125, 0.125, 0.25); // Alpha is the luma used to build histogram.
   o0.xyz += (b + f + h + l) * 0.0625;
   o0.xyz += (a + c + k + m) * 0.03125;
-
-  return;
 }
 #endif

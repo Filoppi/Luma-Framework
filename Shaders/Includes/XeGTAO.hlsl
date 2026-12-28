@@ -19,6 +19,15 @@
 #define VISIBILITY_BITMASK 0
 #endif
 
+#ifndef XE_GTAO_USE_MAX_DEPTH_MIPS
+#define XE_GTAO_USE_MAX_DEPTH_MIPS VISIBILITY_BITMASK
+#endif
+
+// Spread the slices evenly around each pixel's view vector instead of evenly in screen space (matters at wide FOVs).
+// Needs the default linear "XeGTAO_ComputeViewspacePosition" (NDC_TO_VIEW_MUL), so not "XE_GTAO_CUSTOM_VIEWSPACE_POSITION".
+// Luma: GTAO and VBAO inherit the same view-centered slices by default for linear perspective reconstruction.
+#include "XeGTAO_ViewCenteredSlices.hlsl"
+
 // TODO: Implement this per game. Games with TAA will require much less samples to achive a good quality (less noisy).
 // VB-GTAO may benefit from increased STEPS_PER_SLICE.
 #if XE_GTAO_QUALITY == 0 // Low
@@ -85,9 +94,6 @@
 
 #define XE_GTAO_DEPTH_MIP_LEVELS     5.0
 #define XE_GTAO_OCCLUSION_TERM_SCALE 1.5
-
-// VB-GTAO only.
-#define SECTOR_COUNT 32u
 
 #define XE_GTAO_PI                   3.1415926535897932384626433832795
 #define XE_GTAO_PI_HALF              1.5707963267948966192313216916398
@@ -167,7 +173,7 @@ float XeGTAO_DepthMIPFilter(float depth0, float depth1, float depth2, float dept
 {
    float maxDepth = max(max(depth0, depth1), max(depth2, depth3));
 
-#if VISIBILITY_BITMASK
+#if XE_GTAO_USE_MAX_DEPTH_MIPS
    return maxDepth;
 #else
    const float depthRangeScaleFactor = 0.75; // found empirically :)
@@ -324,32 +330,9 @@ float XeGTAO_FastACos(float inX)
    return inX >= 0 ? res : 3.141593 - res;
 }
 
-uint UpdateSectors(float minHorizon, float maxHorizon, uint globalOccludedBitfield)
-{
-   uint startHorizonInt = minHorizon * float(SECTOR_COUNT);
-   uint angleHorizonInt = round((maxHorizon - minHorizon) * float(SECTOR_COUNT));
-   uint angleHorizonBitfield = angleHorizonInt > 0u ? (0xFFFFFFFFu >> (SECTOR_COUNT - angleHorizonInt)) : 0u;
-   uint currentOccludedBitfield = angleHorizonBitfield << startHorizonInt;
-   return globalOccludedBitfield | currentOccludedBitfield;
-}
-
-void ProcessSample(float3 deltaPos, float3 V, float N, float samplingDirection, inout uint globalOccludedBitfield)
-{
-   float2 frontBackHorizon;
-   float3 deltaPosBackface = deltaPos - V * THICKNESS;
-
-   // Project sample onto the unit circle and compute the angle relative to V
-   frontBackHorizon = float2(dot(normalize(deltaPos), V), dot(normalize(deltaPosBackface), V));
-   frontBackHorizon = float2(XeGTAO_FastACos(frontBackHorizon.x), XeGTAO_FastACos(frontBackHorizon.y));
-
-   // Shift sample from V to normal, map to [0..1] with smoothstep
-   frontBackHorizon = smoothstep(0.0, 1.0, (samplingDirection * -frontBackHorizon - N + XE_GTAO_PI_HALF) / XE_GTAO_PI);
-
-   // Sampling direction inverts min/max angles
-   frontBackHorizon = samplingDirection >= 0.0 ? frontBackHorizon.yx : frontBackHorizon.xy;
-
-   globalOccludedBitfield = UpdateSectors(frontBackHorizon.x, frontBackHorizon.y, globalOccludedBitfield);
-}
+#if VISIBILITY_BITMASK
+#include "XeGTAO_VisibilityBitmask.hlsl"
+#endif
 
 void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, Texture2D sourceViewspaceDepth, SamplerState depthSampler, RWTexture2D<XE_GTAO_MAIN_PASS_OUTPUT_TYPE> outWorkingAOTermAndEdges)
 {
@@ -430,6 +413,9 @@ void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, 
 #endif
 
    float visibility = 0.0;
+#if XE_GTAO_NORMALIZE_VISIBILITY
+   float unoccluded = 0.0;
+#endif
 
    // see "Algorithm 1" in https://www.activision.com/cdn/research/Practical_Real_Time_Strategies_for_Accurate_Indirect_Occlusion_NEW%20VERSION_COLOR.pdf
    {
@@ -465,16 +451,26 @@ void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, 
          float phi = sliceK * XE_GTAO_PI;
          float cosPhi = cos(phi);
          float sinPhi = sin(phi);
+#if XE_GTAO_VIEW_CENTERED_SLICES
+         // Luma: Spread the slices evenly around the view vector (as in GT-VBAO), not evenly in screen space.
+         // Off center, screen space angles bunch up around the view vector by up to 1/cos(off axis angle), which biases ultrawide edges.
+         const float3 orthoDirectionVec = XeGTAO_ViewCenteredSliceDirection(viewVec, cosPhi, sinPhi);
+         // March along the slice's screen space projection
+         float2 omega = XeGTAO_ProjectSlice(orthoDirectionVec, pixCenterPos, NDC_TO_VIEW_MUL_X_PIXEL_SIZE);
+#else
          float2 omega = float2(cosPhi, -sinPhi); // lpfloat2 on omega causes issues with big radii
+#endif
 
          // convert to screen units (pixels) for later use
          omega *= screenspaceRadius;
 
+#if !XE_GTAO_VIEW_CENTERED_SLICES
          // line 8 from the paper
          const float3 directionVec = float3(cosPhi, sinPhi, 0.0);
 
          // line 9 from the paper
          const float3 orthoDirectionVec = directionVec - (dot(directionVec, viewVec) * viewVec);
+#endif
 
          // line 10 from the paper
          // axisVec is orthogonal to directionVec and viewVec, used to define projectedNormal
@@ -494,6 +490,7 @@ void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, 
          float n = signNorm * XeGTAO_FastACos(cosNorm);
 
 #if VISIBILITY_BITMASK
+         const float3 sliceWeights = XeGTAO_SliceWeights(n);
          uint globalOccludedBitfield = 0u;
 #else
          // this is a lower weight target; not using -1 as in the original paper because it is under horizon, so a 'weight' has different meaning based on the normal
@@ -544,13 +541,8 @@ void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, 
             float3 sampleDelta1 = samplePos1 - pixCenterPos; // using lpfloat for sampleDelta causes precision issues
 
 #if VISIBILITY_BITMASK
-            // Reject samples outside of the radius.
-            if (dot(sampleDelta0, sampleDelta0) < effectRadius * effectRadius) {
-               ProcessSample(sampleDelta0, viewVec, n, -1.0, globalOccludedBitfield);
-            }
-            if (dot(sampleDelta1, sampleDelta1) < effectRadius * effectRadius) {
-                ProcessSample(sampleDelta1, viewVec, n, 1.0, globalOccludedBitfield);
-            }
+            globalOccludedBitfield |= XeGTAO_SampleMask(sampleDelta0, samplePos0, viewVec, sliceWeights, -1.0, effectRadius);
+            globalOccludedBitfield |= XeGTAO_SampleMask(sampleDelta1, samplePos1, viewVec, sliceWeights, 1.0, effectRadius);
 #else
             float sampleDist0 = length(sampleDelta0);
             float sampleDist1 = length(sampleDelta1);
@@ -582,7 +574,16 @@ void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, 
          }
 
 #if VISIBILITY_BITMASK
-visibility += 1.0 - float(countbits(globalOccludedBitfield)) / float(SECTOR_COUNT);
+         float sliceVisibility = 1.0 - float(countbits(globalOccludedBitfield)) / float(SECTOR_COUNT);
+#if XE_GTAO_NORMALIZE_VISIBILITY
+         // Luma: Each sector is an equal share of this slice's cosine weighted integral, but slices are not equal.
+         // Weight them by their open integral, as GTAO does, so normals that lean away from a slice count less.
+         const float sliceWeight = projectedNormalVecLength * (cosNorm + n * sin(n));
+         visibility += sliceWeight * sliceVisibility;
+         unoccluded += sliceWeight;
+#else
+         visibility += sliceVisibility;
+#endif
 #else
 
 #if  1 // I can't figure out the slight overdarkening on high slopes, so I'm adding this fudge - in the training set, 0.05 is close (PSNR 21.34) to disabled (PSNR 21.45)
@@ -596,10 +597,18 @@ visibility += 1.0 - float(countbits(globalOccludedBitfield)) / float(SECTOR_COUN
          float iarc1 = (cosNorm + 2.0 * h1 * sin(n) - cos(2.0 * h1 - n)) / 4.0;
          float localVisibility = projectedNormalVecLength * (iarc0 + iarc1);
          visibility += localVisibility;
+#if XE_GTAO_NORMALIZE_VISIBILITY
+         // Integrate the same slice with open horizons (n +/- pi/2). This avoids darkening flat surfaces at wide FOVs.
+         unoccluded += projectedNormalVecLength * (cosNorm + n * sin(n));
+#endif
 #endif // VISIBILITY_BITMASK
 
       }
+#if XE_GTAO_NORMALIZE_VISIBILITY
+      visibility = unoccluded > 1e-5 ? visibility / unoccluded : 1.0;
+#else
       visibility /= SLICE_COUNT;
+#endif
       visibility = pow(max(0.0, visibility), max(0.05, FinalValuePowerRT)); // runtime dial (calibrated to the vanilla AO histogram); max(0,) also satisfies fxc strict X3571
       XE_GTAO_ADJUST_VISIBILITY(visibility, viewspaceZ)
    }

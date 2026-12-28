@@ -537,45 +537,15 @@ void main(
 #if 1 // Luma
   if (!forceVanilla)
   {
-    float clippedAmount = 0.5 / 32.0; // The first and last half texels of the LUT were clipped away (in gamma space)
-
-    composedColor = gamma_to_linear(composedColor, GCT_MIRROR);
-    sdrComposedColor = ((sdrComposedColor - 0.5) * (1.0 + clippedAmount)) + 0.5; // Emulate the SDR LUT error with LUT extrapolation
+    // The vanilla LUT sampling was broken, crushing blacks and boosting contrast (the LUT is sampled with the gamma 2.2 color as coordinates)
+    float3 lutSize;
+    Sampler3dTintTexture.GetDimensions(lutSize.x, lutSize.y, lutSize.z);
+    sdrComposedColor = EmulateLUTHalfTexelError(sdrComposedColor, lutSize, false);
     sdrComposedColor = gamma_to_linear(sdrComposedColor, GCT_MIRROR);
-
-    // TODO: put this in a formula given that it's identical to BS2
-    // LUTs were clipped around the first and half texel due to bad sampling math. This will emulate the shadow darkening and highlight brightening from it (contrast boost), without causing clipping.
-    // The original error applied in gamma space but we do it in linear.
-    // This doesn't look too good with the HDR boost, as it creates too much contrast, making it look like AutoHDR, and causing issues in near black visibility, due to the sky being so bright. Game looked too filmic anyway.
-#if LUT_SAMPLING_ERROR_EMULATION_MODE > 0
-    float3 previousColor = composedColor.rgb;
-    
-    // Adjust params for shadows
-    // Empyrically found values that look good
-    float adjustmentScale = 0.15; // Basically the added contrast curve strength
-    float adjustmentRange = 1.0 / 3.0; // Theoretically the added shadow crush would have happened until 0.5 (in gamma space, and ~0.218 in linear), by then it would have faded out (and highlights clipping would have begun, but we don't simulate that)
-    float adjustmentPow = 1.0; // Values > 1 might look good too, this kinda controls the "smoothness" of the contrast curve
-#if LUT_SAMPLING_ERROR_EMULATION_MODE != 2 // Per channel (it looks nicer)
-    composedColor.rgb *= lerp(adjustmentScale, 1.0, saturate(pow(linear_to_gamma(previousColor, GCT_POSITIVE) / adjustmentRange, adjustmentPow)));
-#else // LUT_SAMPLING_ERROR_EMULATION_MODE == 2 // By luminance
-    composedColor.rgb *= lerp(adjustmentScale, 1.0, saturate(pow(linear_to_gamma1(max(GetLuminance(previousColor), 0.0)) / adjustmentRange, adjustmentPow)));
-#endif // LUT_SAMPLING_ERROR_EMULATION_MODE != 2
-
-#if LUT_SAMPLING_ERROR_EMULATION_MODE != 3
-    // Adjust params for highlights
-    adjustmentScale = 1.0 - adjustmentScale; // Flip it because it looks good like this
-    adjustmentRange = 1.0 - adjustmentRange; // Do the remaining range
-    float3 highlightsPerChannelScale = lerp(1.0 / adjustmentScale, 1.0, saturate(pow((1.0 - linear_to_gamma(previousColor, GCT_SATURATE)) / adjustmentRange, adjustmentPow)));
-    float highlightsByLuminanceScale = lerp(1.0 / adjustmentScale, 1.0, saturate(pow((1.0 - linear_to_gamma1(saturate(GetLuminance(previousColor)))) / adjustmentRange, adjustmentPow)));
-#if 0 // Per channel (looks deep fried)
-    composedColor.rgb *= highlightsPerChannelScale;
-#elif 0 // By luminance (looks like AutoHDR)
-    composedColor.rgb *= highlightsByLuminanceScale;
-#else // Mixed (looks best on highlights)
-    composedColor.rgb *= lerp(highlightsPerChannelScale, highlightsByLuminanceScale, LumaSettings.DisplayMode == 1 ? 0.75 : 0.333);
-#endif
-#endif // LUT_SAMPLING_ERROR_EMULATION_MODE != 3
-#endif // LUT_SAMPLING_ERROR_EMULATION_MODE > 0
+    composedColor = gamma_to_linear(composedColor, GCT_MIRROR);
+#if LUT_SAMPLING_ERROR_EMULATION_MODE
+    composedColor = EmulateLUTHalfTexelError(composedColor, lutSize, true, 2.2);
+#endif // LUT_SAMPLING_ERROR_EMULATION_MODE
 
     float3 preLUTColor = composedColor;
     composedColor = ApplyLUT(composedColor, sdrComposedColor, Sampler3dTintTexture, Sampler3dTint_s); // Output is linear
@@ -681,7 +651,7 @@ void main(
     
     const float paperWhite = LumaSettings.GamePaperWhiteNits / sRGB_WhiteLevelNits;
     const float peakWhite = LumaSettings.PeakWhiteNits / sRGB_WhiteLevelNits;
-    bool tonemapPerChannel = LumaSettings.DisplayMode != 1; // Vanilla clipped (hue shifted) look is better preserved with this
+    bool tonemapPerChannel = true; // Vanilla clipped (hue shifted) look is better preserved with this
     if (LumaSettings.DisplayMode == 1)
     {
       DICESettings settings = DefaultDICESettings(tonemapPerChannel ? DICE_TYPE_BY_CHANNEL_PQ : DICE_TYPE_BY_LUMINANCE_PQ_CORRECT_CHANNELS_BEYOND_PEAK_WHITE);
@@ -692,11 +662,11 @@ void main(
       float shoulderStart = 0.667; // Set it higher than "MidGray", otherwise it compresses too much.
       if (tonemapPerChannel)
       {
-        composedColor = Reinhard::ReinhardRange(composedColor, shoulderStart, -1.0, peakWhite / paperWhite, false);
+        composedColor = Reinhard::ReinhardAdvanced(composedColor, shoulderStart, FLT_MAX, peakWhite / paperWhite);
       }
       else
       {
-        composedColor = RestoreLuminance(composedColor, Reinhard::ReinhardRange(GetLuminance(composedColor), shoulderStart, -1.0, peakWhite / paperWhite, false).x, true);
+        composedColor = RestoreLuminance(composedColor, Reinhard::ReinhardAdvanced(GetLuminance(composedColor), shoulderStart, FLT_MAX, peakWhite / paperWhite).x, true);
         composedColor = CorrectOutOfRangeColor(composedColor, true, true, 0.5, peakWhite / paperWhite);
       }
     }

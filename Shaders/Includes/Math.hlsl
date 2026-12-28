@@ -155,6 +155,26 @@ float InverseLerp(float a, float b, float value)
   return (value - a) / (b - a);
 }
 
+float3 InverseLerp(float3 a, float3 b, float3 value)
+{
+  // Avoid division by zero, and default to the mid point (neutral)
+  return (a == b) ? 0.5 : ((value - a) / (b - a));
+}
+
+// float store correction for R16G16B16A16_FLOAT writes that truncate towards zero.
+// Apply once to the final encoded color, just before an unblended write. Use .rgb to leave alpha alone.
+// Keep the sign and exponent, then add half an FP16 step (10 mantissa bits). As in UE, the correction
+// is partial for magnitudes below the smallest normal FP16 value (2^-14).
+float4 ApplyFP16StoreRoundingCorrection(float4 color)
+{
+  const float4 signedExponent = asfloat(asuint(color) & 0xFF800000u);
+  return color + signedExponent * (0.5 / 1024.0);
+}
+float3 ApplyFP16StoreRoundingCorrection(float3 color)
+{
+  return ApplyFP16StoreRoundingCorrection(color.rgbb).rgb;
+}
+
 float Sign_Fast(float x)
 {
 #if 1

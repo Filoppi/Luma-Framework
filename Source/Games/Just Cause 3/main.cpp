@@ -7,6 +7,7 @@
 #define AUTO_ENABLE_SR 1
 
 #define LUMA_PATCH_BYTECODE_SYNC 1
+#define LUMA_PATCH_SYNC_MODE_CLONE DEVELOPMENT
 
 // Hooking a debugger crashes the game (possibly due to Steam DRM, but there's only that version, and Steamless doesn't do anything)
 #define DISABLE_AUTO_DEBUGGER 1

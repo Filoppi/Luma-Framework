@@ -101,6 +101,7 @@ static uint32_t* FindLargestCBufferDeclaration(const uint32_t* code_u32, const s
 
       if (opcode == D3D10_SB_OPCODE_DCL_CONSTANT_BUFFER)
       {
+         if (size_u32 - offset < 4) return nullptr;
          found_first_dcl_cbuffer = true;
          // operand 0 is the cbuffer index
          const uint32_t* operand_start = code_u32 + offset + 1;
@@ -364,6 +365,7 @@ static bool IsUE4TAACandidate(const std::byte* code, size_t size, uint64_t shade
 
       if(opcode == D3D10_SB_OPCODE_DCL_RESOURCE)
       {
+         if (size_u32 - offset < 4) return false;
          // check resource type and return type
          const uint32_t resource_return_type_token = code_u32[offset + 3];
          const uint32_t register_index = code_u32[offset + 2]; // asume immediate32
@@ -573,7 +575,7 @@ static bool FindShaderInfo(const std::byte* code, size_t size, TAAShaderInfo& ta
    for (std::byte* hit : cbuffer_operand_hits)
    {
       size_t hit_offset = static_cast<size_t>(hit - code);
-      if (hit_offset + 8 > size)
+      if (hit_offset + 12 > size)
          continue; // out of bounds
       const uint32_t* hit_token = reinterpret_cast<const uint32_t*>(hit);
       uint32_t index = hit_token[2];
@@ -593,11 +595,11 @@ static bool FindShaderInfo(const std::byte* code, size_t size, TAAShaderInfo& ta
 
    // loop backwards
    int32_t best_start = UINT32_MAX;
-   for (size_t i = index_array.size() - 1; i - 3 >= 0; i--)
+   for (size_t i = index_array.size(); i >= 4; i--)
    {
-      if (index_array[i] - index_array[i - 3] == 3)
+      if (index_array[i - 1] - index_array[i - 4] == 3)
       {
-         best_start = static_cast<int32_t>(index_array[i - 3]);
+         best_start = static_cast<int32_t>(index_array[i - 4]);
          break;
       }
    }

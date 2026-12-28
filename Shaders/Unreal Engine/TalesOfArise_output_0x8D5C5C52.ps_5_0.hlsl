@@ -1,6 +1,5 @@
 #include "./includes/Common.hlsl"
 
-// ---- Created with 3Dmigoto v1.3.16 on Sun May 11 12:22:43 2025
 Texture2D<float4> t5 : register(t5);
 
 Texture3D<float4> t4 : register(t4);
@@ -40,13 +39,9 @@ cbuffer cb0 : register(b0)
   float4 cb0[54];
 }
 
+#define cmp
 
-
-
-// 3Dmigoto declarations
-#define cmp -
-
-
+// TODO: are these shader needed anymore? Aren't they automatically patched?
 void main(
   linear noperspective float2 v0 : TEXCOORD0,
   linear noperspective float2 w0 : TEXCOORD3,
@@ -57,15 +52,12 @@ void main(
   out float4 o0 : SV_Target0)
 {
   float4 r0,r1,r2,r3,r4,r5;
-  uint4 bitmask, uiDest;
-  float4 fDest;
-
   r0.xyz = t2.Sample(s2_s, v0.xy).xyz;
   r1.xyz = t2.SampleLevel(s2_s, v0.xy, 0, int2(-1, 0)).xyz;
   r2.xyz = t2.SampleLevel(s2_s, v0.xy, 0, int2(1, 0)).xyz;
   r3.xyz = t2.SampleLevel(s2_s, v0.xy, 0, int2(-1, -1)).xyz;
   r4.xyz = t2.SampleLevel(s2_s, v0.xy, 0, int2(-1, 1)).xyz;
-  r0.w = dot(r0.xyz, float3(0.300000012,0.589999974,0.109999999));
+  r0.w = dot(r0.xyz, float3(0.300000012,0.589999974,0.109999999)); // TODO: BT.601
   r5.x = dot(r1.xyz, float3(0.300000012,0.589999974,0.109999999));
   r5.y = dot(r2.xyz, float3(0.300000012,0.589999974,0.109999999));
   r5.z = dot(r3.xyz, float3(0.300000012,0.589999974,0.109999999));
@@ -154,20 +146,14 @@ void main(
     r1.z = r1.z * r1.z;
     r0.xyz = r0.xyz * r1.zzz + float3(0.00266771927,0.00266771927,0.00266771927);
     r0.xyz = log2(r0.xyz);
-    r0.xyz = saturate(r0.xyz * float3(0.0714285746,0.0714285746,0.0714285746) + float3(0.610726953,0.610726953,0.610726953));
+    r0.xyz = saturate(r0.xyz * float3(0.0714285746,0.0714285746,0.0714285746) + float3(0.610726953,0.610726953,0.610726953)); // TODO: expand LUT to HDR?
     r0.xyz = r0.xyz * float3(0.96875,0.96875,0.96875) + float3(0.015625,0.015625,0.015625);
     r0.xyz = t4.Sample(s4_s, r0.xyz).xyz;
     r2.xyz = float3(1.04999995,1.04999995,1.04999995) * r0.xyz;
-    o0.w = saturate(dot(r2.xyz, float3(0.298999995,0.587000012,0.114)));
+    o0.w = dot(r2.xyz, float3(0.298999995,0.587000012,0.114)); // Luma: removed saturate
     r0.w = r0.w * 0.00390625 + -0.001953125;
     r1.xyw = r0.xyz * float3(1.04999995,1.04999995,1.04999995) + r0.www;
   }
 
-  //r0.xyz = log2(r1.xyw);
-  //r0.xyz = cb0[50].www * r0.xyz;
-  //o0.xyz = exp2(r0.xyz);
-
-  o0.rgb = safePow(r1.xyw, cb0[50].w);
-
-  return;
+  o0.rgb = safePow(r1.xyw, cb0[50].w); // Luma: make pow safe
 }

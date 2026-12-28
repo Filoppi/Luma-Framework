@@ -42,17 +42,21 @@ float3 ApplyLUT(float3 color, Texture3D<float4> _texture, SamplerState _sampler)
 
 #if 1 // Luma: lut extrapolation
 
-#if LUT_SAMPLING_ERROR_EMULATION_MODE > 0 // Fix bad math in lut sampling that crushed blacks, we emulate it now
-    float3 previousColor = color;
+// The vanilla LUT sampling was broken, crushing blacks and boosting contrast, emulate it
+#if LUT_SAMPLING_ERROR_EMULATION_MODE == 1 // Exact, per channel (the LUT is sampled with the gamma 2.2 color as coordinates)
+  {
+    float3 lutSize;
+    _texture.GetDimensions(lutSize.x, lutSize.y, lutSize.z);
+    color = EmulateLUTHalfTexelError(color, lutSize, true, 2.2);
+  }
+#elif LUT_SAMPLING_ERROR_EMULATION_MODE >= 2 // Approximated shadow crush by luminance (doesn't boost saturation like the per channel error does)
+  {
     float adjustmentScale = 0.4; // 0.25 looks good in indoor scenes, but below 0.5 it looks nasty outdoors if we do it per channel, so we do it in linear
     float adjustmentRange = 1.0 / 3.0;
-    float adjustmentPow = 1.0;
-#if LUT_SAMPLING_ERROR_EMULATION_MODE != 2 // Per channel (it looks nicer)
-    color *= lerp(adjustmentScale, 1.0, saturate(pow(linear_to_gamma(previousColor, GCT_POSITIVE) / adjustmentRange, adjustmentPow)));
-#else // LUT_SAMPLING_ERROR_EMULATION_MODE == 2 // By luminance
-    color *= lerp(adjustmentScale, 1.0, saturate(pow(linear_to_gamma1(max(GetLuminance(previousColor), 0.0)) / adjustmentRange, adjustmentPow)));
-#endif // LUT_SAMPLING_ERROR_EMULATION_MODE != 2
-#endif // LUT_SAMPLING_ERROR_EMULATION_MODE > 0
+    color *= lerp(adjustmentScale, 1.0, saturate(linear_to_gamma1(max(GetLuminance(color), 0.0)) / adjustmentRange));
+  }
+#endif // LUT_SAMPLING_ERROR_EMULATION_MODE
+
 
   bool lutExtrapolation = true;
 #if DEVELOPMENT
@@ -232,11 +236,11 @@ void main(
      float shoulderStart = 0.333; // Set it higher than "MidGray", otherwise it compresses too much.
     if (tonemapPerChannel)
     {
-      tonemappedColor = Reinhard::ReinhardRange(tonemappedColor, shoulderStart, -1.0, peakWhite / paperWhite, false);
+      tonemappedColor = Reinhard::ReinhardAdvanced(tonemappedColor, shoulderStart, FLT_MAX, peakWhite / paperWhite);
     }
     else
     {
-      tonemappedColor = RestoreLuminance(tonemappedColor, Reinhard::ReinhardRange(GetLuminance(tonemappedColor), shoulderStart, -1.0, peakWhite / paperWhite, false).x, true);
+      tonemappedColor = RestoreLuminance(tonemappedColor, Reinhard::ReinhardAdvanced(GetLuminance(tonemappedColor), shoulderStart, FLT_MAX, peakWhite / paperWhite).x, true);
       tonemappedColor = CorrectOutOfRangeColor(tonemappedColor, true, true, 0.5, peakWhite / paperWhite);
     }
   }

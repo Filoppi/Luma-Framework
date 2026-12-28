@@ -172,6 +172,171 @@ namespace Oklab
         }
 		return oklab_to_linear_srgb(lab);
 	}
+
+	// Fixed lightness gamut mapping based on https://bottosson.github.io/posts/gamutclipping/
+	// Generate these constants for other primaries with Scripts/generate_oklab_gamut.py.
+	struct Gamut
+	{
+		float3x3 rgb_to_lms;
+		float3x3 lms_to_rgb;
+		float3x2 sectors;
+		float3 k0;
+		float3x4 k;
+		float4 blueTangent; // Tangent normal, square root coefficient and saturation of the blue primary
+	};
+
+	static const Gamut gamut_bt709 = {
+		srgb_to_oklms, oklms_to_srgb,
+		{ -1.8817032793f, -0.8093649322f,
+		   1.8144410398f, -1.1944527599f,
+		   0.1311075765f,  1.8133394420f },
+		{  0.9777349582f,  0.7554727204f,  1.4029700718f },
+		{ -0.2283322598f,  0.3930595179f, -0.0497460072f,  0.2702317586f,
+		  -0.4880668955f,  0.0992012663f,  0.1384137294f, -0.1664328291f,
+		  -0.0141873010f, -1.1965120493f, -0.5329305167f,  0.0131728798f },
+		{ -0.9948944605f,  0.1009208228f, -0.9812848853f,  0.6929311190f },
+	};
+
+	// Derive both transforms from BT.709 so D65 maps to L'M'S' = (1, 1, 1) exactly in the fit.
+	static const Gamut gamut_bt2020 = {
+		mul(srgb_to_oklms, BT2020_2_BT709), mul(BT709_2_BT2020, oklms_to_srgb),
+		{ -1.3683490446f, -0.4666476545f,
+		   2.0115082862f, -2.0379098765f,
+		   0.0645409340f,  2.2970930178f },
+		{  1.6559625170f,  0.9866252971f,  1.7848239403f },
+		{  0.5326087699f,  0.9285097712f,  0.1785038006f,  0.5727251017f,
+		  -0.6583077580f,  0.2873676099f,  0.2010294827f, -0.3611386440f,
+		  -0.0691480599f, -1.5398478452f, -0.7085803444f,  0.0648256838f },
+		{ -0.9083942908f,  0.4181145925f, -0.9568138883f,  0.9040315371f },
+	};
+
+	// S = C / L. The lower edge is a straight line from black through the cusp.
+	float max_saturation(float2 hue, float3 d, Gamut gamut, float inputRed, float smoothing)
+	{
+		// Pick the RGB channel that reaches zero. Compare all three to avoid gaps at the primaries.
+		float3 sector = mul(gamut.sectors, hue);
+
+		// Just past blue there can be two R = 0 intersections. Use the inner one if we're in that gap.
+		// Favor the outer one on exact blue so rounding doesn't change the result with exposure.
+		float tangent = dot(gamut.blueTangent.xy, hue);
+		float blueDistance = sector.x - sector.y - 2e-5;
+		bool inGap = smoothing <= 0.0 && inputRed < 0.0 && tangent > 0.0;
+		bool red = sector.x >= sector.z && (blueDistance > 0.0 || inGap);
+		bool green = sector.y >= sector.z;
+		float3 w = red ? gamut.lms_to_rgb[0] : (green ? gamut.lms_to_rgb[1] : gamut.lms_to_rgb[2]);
+		float4 k = red ? gamut.k[0] : (green ? gamut.k[1] : gamut.k[2]);
+		float S = (red ? gamut.k0.x : (green ? gamut.k0.y : gamut.k0.z)) + dot(k, float4(hue, hue.x * hue));
+
+		// The red boundary turns very sharply near blue. Fit that bend with a square root.
+		S += red ? gamut.blueTangent.z * sqrt(max(0.0, tangent)) : 0.0;
+
+		// One Halley step on dot(w, (1 + S * d)^3) = 0.
+		float3 p = 1.0 + S * d;
+		float f = dot(w, p * p * p);
+		float f1 = 3.0 * dot(w, p * p * d);
+		float f2 = 6.0 * dot(w, p * d * d);
+		S -= f * f1 / (f1 * f1 - 0.5 * f * f2);
+
+		// Avoid jumping between the two intersections on blue gradients. In this narrow
+		// transition we allow a small hue shift when we clamp the remaining negative red.
+		if (smoothing > 0.0 && red)
+			S = lerp(gamut.blueTangent.w, S, saturate(blueDistance / clamp(smoothing, 1e-6, 0.05)));
+		return S;
+	}
+
+	// Only needed when we also want to limit highlights. Peak white is normalized to 1.
+	float limit_highlights(float L, float S, float3 d, float3x3 lms_to_rgb)
+	{
+		float3 p = 1.0 + S * d;
+		float peak = max3(mul(lms_to_rgb, p * p * p));
+		if (L * L * L * peak <= 1.0)
+			return L * S;
+
+		// Approximate the upper edge by the line from the cusp to white.
+		float cuspL = pow(abs(rcp(peak)), 1.0 / 3.0);
+		float C = S * cuspL * (1.0 - L) / (1.0 - cuspL);
+
+		// Solve the local quadratic for each rising channel and take the first intersection.
+		// This is more accurate than one Halley step near bright yellows.
+		p = L + C * d;
+		float3 f = mul(lms_to_rgb, p * p * p) - 1.0;
+		float3 f1 = 3.0 * mul(lms_to_rgb, p * p * d);
+		float3 f2 = 6.0 * mul(lms_to_rgb, p * d * d);
+		float3 delta = -2.0 * f / max(f1 + sqrt(max(0.0, f1 * f1 - 2.0 * f * f2)), 1e-10);
+		return clamp(C + min3(select(f1 > 0.0, delta, FLT_MAX.xxx)), 0.0, L * S);
+	}
+
+	// Linear input and output in the target primaries. Set peakWhite > 0 to also limit positive channels.
+	// smoothing = 0 hard clips chroma. 0.05 rounds the transition from 95% to 105% of the limit.
+	// highlightDarkening blends the target lightness from fixed (0) to RGB scaled to peak (1), basically prioritizing darkening over desaturating, to compress below peak.
+	float3 gamut_map(float3 rgb, Gamut gamut, float peakWhite = 0.0, float smoothing = 0.0, float highlightDarkening = 0.0)
+	{
+		if (smoothing <= 0.0 && min3(rgb) >= 0.0 && (peakWhite <= 0.0 || max3(rgb) <= peakWhite))
+			return rgb;
+
+		// A tiny negative channel next to pure blue can make the OKLab intersection jump.
+		// Blend towards the positive RGB ratios before finding the cusp. Use the incoming
+		// hue so that changing exposure alone can't switch the correction on or off.
+		[branch]
+		if (min3(rgb) < 0.0 && rgb.b > 2.0 * max(0.0, max(rgb.r, rgb.g)))
+		{
+			float blue = 1.0 - smoothstep(0.125, 0.5, max(rgb.r, rgb.g) / rgb.b);
+			float3 rgbToY = mul(mul(BT709_2_XYZ[1], oklms_to_srgb), gamut.rgb_to_lms);
+			float3 positive = max(rgb, 0.0);
+
+			// Compensate for the luminance added by clipping. Roll off smoothly when the
+			// negative channels would otherwise take the entire gradient down to black.
+			float loss = dot(positive - rgb, rgbToY) / max(dot(positive, rgbToY), FLT_MIN);
+			// This matches 1 - loss through second order and stays positive even when loss >= 1.
+			float3 corrected = positive / (1.0 + loss + loss * loss);
+			if (blue >= 1.0 && smoothing <= 0.0 && (peakWhite <= 0.0 || corrected.b <= peakWhite))
+				return corrected;
+
+			rgb = lerp(rgb, corrected, blue);
+		}
+
+		float3 lms = mul(gamut.rgb_to_lms, rgb / (peakWhite > 0.0 ? peakWhite : 1.0));
+		float3 lab = mul(oklms_to_oklab, Sign_Fast(lms) * pow(abs(lms), 1.0 / 3.0));
+		float L = lab.x;
+		if (L <= 0.0)
+			return 0.0;
+
+		// Pick the lightness before finding the chroma limit, even if the original L exceeds white.
+		if (highlightDarkening > 0.0 && peakWhite > 0.0 && max3(rgb) > peakWhite)
+		{
+			float scale = peakWhite / max3(rgb);
+			if (highlightDarkening >= 1.0 && smoothing <= 0.0 && min3(rgb) >= 0.0)
+				return min(rgb * scale, peakWhite);
+
+			float darkenedL = L * pow(abs(scale), 1.0 / 3.0);
+			L = lerp(min(L, 1.0), darkenedL, saturate(highlightDarkening));
+		}
+
+		if (peakWhite > 0.0 && L >= 1.0)
+			return peakWhite;
+
+		float C = length(lab.yz);
+		if (C <= 1e-6 * L)
+			return peakWhite > 0.0 ? clamp(rgb, 0.0, peakWhite) : max(rgb, 0.0);
+
+		float2 hue = lab.yz / C;
+		float3 d = mul(oklab_to_oklms_, float3(0.0, hue));
+		float S = max_saturation(hue, d, gamut, rgb.r, smoothing);
+		float limit = peakWhite > 0.0 ? limit_highlights(L, S, d, gamut.lms_to_rgb) : L * S;
+		float width = saturate(smoothing) * limit;
+		if (C <= limit - width)
+			return peakWhite > 0.0 ? clamp(rgb, 0.0, peakWhite) : max(rgb, 0.0);
+
+		if (width > 0.0)
+		{
+			float t = saturate((limit + width - C) / max(2.0 * width, FLT_MIN));
+			limit -= width * t * t;
+		}
+
+		float3 p = L + limit * d;
+		float3 mapped = mul(gamut.lms_to_rgb, p * p * p);
+		return peakWhite > 0.0 ? saturate(mapped) * peakWhite : max(mapped, 0.0);
+	}
 }
 
 #endif // SRC_OKLAB_HLSL

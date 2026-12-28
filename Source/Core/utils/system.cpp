@@ -246,18 +246,19 @@ namespace System
       return false;
    }
 
-   std::vector<std::byte*> ScanMemoryForPattern(const std::byte* base, size_t size, const std::vector<BytePattern>& pattern, bool stop_at_first)
+   std::vector<std::byte*> ScanMemoryForPattern(const std::byte* base, size_t size, const std::vector<BytePattern>& pattern, bool stop_at_first, size_t step_size)
    {
-      return ScanMemoryForPattern(base, size, std::span<const BytePattern>(pattern), stop_at_first);
+      return ScanMemoryForPattern(base, size, std::span<const BytePattern>(pattern), stop_at_first, step_size);
    }
 
-   std::vector<std::byte*> ScanMemoryForPattern(const std::byte* base, size_t size, std::span<const BytePattern> pattern, bool stop_at_first)
+   std::vector<std::byte*> ScanMemoryForPattern(const std::byte* base, size_t size, std::span<const BytePattern> pattern, bool stop_at_first, size_t step_size)
    {
-      if (base == nullptr || pattern.size() == 0 || pattern.size() > size)
+      if (base == nullptr || pattern.size() == 0 || pattern.size() > size || step_size == 0)
          return {};
 
       std::vector<std::byte*> matches;
-      for (size_t i = 0; i <= size - pattern.size(); ++i)
+      const size_t last = size - pattern.size();
+      for (size_t i = 0;; i += step_size)
       {
          bool found = true;
          for (size_t j = 0; j < pattern.size(); ++j)
@@ -273,30 +274,33 @@ namespace System
             matches.push_back(const_cast<std::byte*>(base + i));
             if (stop_at_first) break;
          }
+         if (step_size > last - i) break; // Avoid stepping past the range or overflowing.
       }
       return matches;
    }
-   std::vector<std::byte*> ScanMemoryForPattern(const std::byte* base, size_t size, const std::byte* pattern, size_t pattern_size, bool stop_at_first)
+   std::vector<std::byte*> ScanMemoryForPattern(const std::byte* base, size_t size, const std::byte* pattern, size_t pattern_size, bool stop_at_first, size_t step_size)
    {
-      if (pattern == nullptr || base == nullptr || pattern_size == 0 || pattern_size > size)
+      if (pattern == nullptr || base == nullptr || pattern_size == 0 || pattern_size > size || step_size == 0)
          return {};
 
       std::vector<std::byte*> matches;
-      for (size_t i = 0; i <= size - pattern_size; ++i) {
+      const size_t last = size - pattern_size;
+      for (size_t i = 0;; i += step_size) {
          if (std::memcmp(base + i, pattern, pattern_size) == 0) {
             matches.push_back(const_cast<std::byte*>(base + i));
             if (stop_at_first) break;
          }
+         if (step_size > last - i) break; // Avoid stepping past the range or overflowing.
       }
       return matches;
    }
-   std::vector<std::byte*> ScanMemoryForPattern(const std::byte* base, size_t size, const std::vector<std::byte>& pattern, bool stop_at_first)
+   std::vector<std::byte*> ScanMemoryForPattern(const std::byte* base, size_t size, const std::vector<std::byte>& pattern, bool stop_at_first, size_t step_size)
    {
-      return ScanMemoryForPattern(base, size, pattern.data(), pattern.size(), stop_at_first);
+      return ScanMemoryForPattern(base, size, pattern.data(), pattern.size(), stop_at_first, step_size);
    }
-   std::vector<std::byte*> ScanMemoryForPattern(const std::byte* base, size_t size, const std::vector<uint8_t>& pattern, bool stop_at_first)
+   std::vector<std::byte*> ScanMemoryForPattern(const std::byte* base, size_t size, const std::vector<uint8_t>& pattern, bool stop_at_first, size_t step_size)
    {
-      return ScanMemoryForPattern(base, size, reinterpret_cast<const std::byte*>(pattern.data()), pattern.size(), stop_at_first);
+      return ScanMemoryForPattern(base, size, reinterpret_cast<const std::byte*>(pattern.data()), pattern.size(), stop_at_first, step_size);
    }
 
    bool PatchMemory(void* address, const void* data, size_t size, PatchMemoryType type)

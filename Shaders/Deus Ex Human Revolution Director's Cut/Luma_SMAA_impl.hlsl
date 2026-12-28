@@ -44,6 +44,7 @@ cbuffer SceneBuffer : register(b2)
 #define SMAA_RT_METRICS float4(1.0 / ScreenResolution, ScreenResolution) // Should use ScreenExtents here?
 #define SMAA_PRESET_ULTRA
 #define SMAA_PREDICATION 1
+#define SMAA_PREDICATION_RELATIVE_DEPTH(z) abs((z) * DepthToW.x + DepthToW.y) // Luma: Inverse view depth from the scene buffer.
 // The scene is gamma encoded (in an FP16 texture, so it has no sRGB views), the neighborhood blending decodes it to linear,
 // the same way as the FXAA and MLAA shaders that SMAA replaces, and leaves it linear, as we tonemap and encode it after anyway
 #define SMAA_CUSTOM_BLENDING_DECODE_ENCODE 1
@@ -148,11 +149,11 @@ float4 smaa_neighborhood_blending_ps(float4 position : SV_Position, float2 texco
         {
             if (tonemapPerChannel)
             {
-                color.rgb = Reinhard::ReinhardRange(color.rgb, MidGray, -1.0, peakWhite / paperWhite, false);
+                color.rgb = Reinhard::ReinhardAdvanced(color.rgb, MidGray, FLT_MAX, peakWhite / paperWhite);
             }
             else
             {
-                color.rgb = RestoreLuminance(color.rgb, Reinhard::ReinhardRange(GetLuminance(color.rgb), MidGray, -1.0, peakWhite / paperWhite, false).x, true);
+                color.rgb = RestoreLuminance(color.rgb, Reinhard::ReinhardAdvanced(GetLuminance(color.rgb), MidGray, FLT_MAX, peakWhite / paperWhite).x, true);
                 color.rgb = CorrectOutOfRangeColor(color.rgb, true, true, 0.5, 0.5, peakWhite / paperWhite);
             }
         }

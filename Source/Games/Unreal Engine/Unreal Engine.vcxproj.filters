@@ -5,6 +5,46 @@
     <ClCompile Include="..\..\Core\unity_build.cpp" />
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="includes\shader_detect.hpp" />
+    <ClInclude Include="includes\camera_hook.hpp">
+      <Filter>includes</Filter>
+    </ClInclude>
+    <ClInclude Include="includes\combine_lut.h">
+      <Filter>includes</Filter>
+    </ClInclude>
+    <ClInclude Include="includes\engine_version.hpp">
+      <Filter>includes</Filter>
+    </ClInclude>
+    <ClInclude Include="includes\game_speed_hook.hpp">
+      <Filter>includes</Filter>
+    </ClInclude>
+    <ClInclude Include="includes\high_dpi.hpp">
+      <Filter>includes</Filter>
+    </ClInclude>
+    <ClInclude Include="includes\render_target_pool.hpp">
+      <Filter>includes</Filter>
+    </ClInclude>
+    <ClInclude Include="includes\shader_detect.hpp">
+      <Filter>includes</Filter>
+    </ClInclude>
+    <ClInclude Include="includes\tonemap.h">
+      <Filter>includes</Filter>
+    </ClInclude>
+    <ClInclude Include="includes\game_id.h">
+      <Filter>includes</Filter>
+    </ClInclude>
+    <ClInclude Include="includes\head_tracking.hpp">
+      <Filter>includes</Filter>
+    </ClInclude>
+    <ClInclude Include="includes\console_variables.hpp">
+      <Filter>includes</Filter>
+    </ClInclude>
+    <ClInclude Include="includes\console_variable_editor.hpp">
+      <Filter>includes</Filter>
+    </ClInclude>
+  </ItemGroup>
+  <ItemGroup>
+    <Filter Include="includes">
+      <UniqueIdentifier>{91da22ac-aa3f-4045-8741-f516c2b73fb0}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
 </Project>

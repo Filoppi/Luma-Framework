@@ -36,6 +36,7 @@ namespace UI
 
             {
                const std::unique_lock lock(s_mutex_generic);
+               const std::shared_lock shader_lock(s_mutex_shader_registration);
                for (auto& pair : device_data.pipeline_cache_by_pipeline_handle)
                {
                   auto& cached_pipeline = pair.second;
@@ -379,16 +380,16 @@ namespace UI
 
                         if (draw_call_data.cancelled_or_replaced)
                         {
-                           name << " (cancelled/replaced)";
+                           name << " (Cancelled/Replaced)";
                            text_color = IM_COL32(128, 128, 128, 255); // Grey
                         }
                         else if (is_replaced_shader_clone && draw_call_data.drawn_origin == Shader::CloneOrigin::None)
                         {
-                           name << " (ran original)";
+                           name << " (ran original)"; // TODO: rename and clarify
                         }
                         if (!draw_call_data.replaced_slots.empty())
                         {
-                           name << " (updated)";
+                           name << " (Updated)";
                         }
 
                         if (same_as_selected)
@@ -1095,6 +1096,7 @@ namespace UI
 
                   if (pipeline && !upgraded && texture_format_upgrades_type == TextureFormatUpgradesType::AllowedEnabled && ImGui::Button("Indirect Upgrade Resource Format (By Shader)"))
                   {
+                     const std::unique_lock shader_lock(s_mutex_shader_registration);
                      auto_texture_format_upgrade_shader_hashes[pipeline->shader_hashes[0]] = AutoTextureFormatUpgradeShaderHash{ std::vector<uint8_t>(), std::vector<uint8_t>{ uint8_t(i) }, false }; // DX11 logic
                   }
 
@@ -1496,6 +1498,7 @@ namespace UI
 
                   if (pipeline && !upgraded && texture_format_upgrades_type == TextureFormatUpgradesType::AllowedEnabled && ImGui::Button("Indirect Upgrade Resource Format (By Shader)"))
                   {
+                     const std::unique_lock shader_lock(s_mutex_shader_registration);
                      auto_texture_format_upgrade_shader_hashes[pipeline->shader_hashes[0]] = AutoTextureFormatUpgradeShaderHash{ std::vector<uint8_t>{ uint8_t(i) }, std::vector<uint8_t>(), false }; // DX11 logic
                   }
 
@@ -1750,8 +1753,15 @@ namespace UI
                                  }
                               }
 
-                              if (const auto definition = native_shaders_definitions.find(draw_call_data.custom_shader_hash); is_luma_pass && definition != native_shaders_definitions.end() && definition->second.file_name)
-                                 ImGui::Text("Luma Shader: %s", definition->second.file_name);
+                              const char* luma_shader_name = nullptr;
+                              if (is_luma_pass)
+                              {
+                                 const std::shared_lock lock_shader_objects(s_mutex_shader_objects);
+                                 if (const auto definition = native_shaders_definitions.find(draw_call_data.custom_shader_hash); definition != native_shaders_definitions.end())
+                                    luma_shader_name = definition->second.file_name;
+                              }
+                              if (luma_shader_name)
+                                 ImGui::Text("Luma Shader: %s", luma_shader_name);
 
                               if (pipeline)
                               {
@@ -1784,6 +1794,9 @@ namespace UI
                                     }
                                  }
 
+                                 if (pipeline->patch_application_mode == Shader::PatchApplicationMode::Inplace)
+                                    ImGui::TextDisabled("Patched in place. Only file replacements can be unloaded.");
+
                                  if (pipeline->cloned && ImGui::Button("Unload"))
                                  {
                                     pipeline->manually_unloaded = true;
@@ -1802,6 +1815,30 @@ namespace UI
                                  {
                                     ImGui::SetTooltip("Recompile and/or load/unload the custom shader that replaces the original one.");
                                  }
+
+#if ALLOW_SHADERS_DUMPING
+                                 // Game shaders that have no replacement, neither loaded nor as a file
+                                 const uint32_t decompile_shader_hash = pipeline->shader_hashes.empty() ? 0 : pipeline->shader_hashes[0];
+                                 const bool decompiling = decompile_shader_hash != 0 && Decompiler::IsRunning(decompile_shader_hash);
+                                 if (decompile_shader_hash != 0 && (decompiling || (!custom_shader && !pipeline->cloned && !Decompiler::HasShaderFile(decompile_shader_hash))))
+                                 {
+                                    ImGui::SameLine();
+                                    ImGui::BeginDisabled(decompiling);
+                                    if (ImGui::Button(decompiling ? "Decompiling..." : "Decompile"))
+                                    {
+                                       Decompiler::Start(pipeline_handle, decompile_shader_hash, pipeline->custom_name);
+                                    }
+                                    ImGui::EndDisabled();
+                                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                                    {
+                                       ImGui::SetTooltip("Decompiles the dumped shader with 3DMigoto into an hlsl in the game shaders folder (named after the \"Shader Custom Name\"), then loads it.");
+                                    }
+                                 }
+                                 if (!Decompiler::status.empty() && !pipeline->shader_hashes.empty() && Decompiler::status_shader_hash == pipeline->shader_hashes[0])
+                                 {
+                                    ImGui::TextUnformatted(Decompiler::status.c_str());
+                                 }
+#endif
 
                                  bool copy_shader_hash = false;
                                  bool copy_shader_hash_exclude_0x = true;
@@ -2338,6 +2375,7 @@ namespace UI
          device_data.debug_draw_frozen_draw_state_stack.reset();
          device_data.debug_draw_texture = nullptr;
          device_data.debug_draw_texture_format = DXGI_FORMAT_UNKNOWN;
+         device_data.debug_draw_texture_display_encoding = DisplayEncodingType::Unknown;
          device_data.debug_draw_texture_size = {};
       }
       ImGui::SameLine();
@@ -2683,6 +2721,7 @@ namespace UI
          if (ImGui::Checkbox("Debug Draw: Auto Clear Texture", &Trace::debug_draw_auto_clear_texture)) // Is it persistent or not (in case the target texture stopped being found on newer frames). We could also "freeze" it and stop updating it, but we don't need that for now.
          {
             device_data.debug_draw_texture_format = DXGI_FORMAT_UNKNOWN;
+            device_data.debug_draw_texture_display_encoding = DisplayEncodingType::Unknown;
             device_data.debug_draw_texture_size = {};
          }
       }

@@ -1,3 +1,5 @@
+#include "Includes/Common.hlsl"
+
 cbuffer _Globals : register(b0)
 {
   float4x4 LocalToWorld : packoffset(c0);
@@ -142,7 +144,7 @@ void main(
   r0.x = dot(r2.xyz, r1.xyz);
   r1.xy = saturate(r2.xy * float2(3,3) + float2(0.5,0.5));
   r1.xyz = Texture2D_1.Sample(Texture2D_1_s, r1.xy).xyz;
-#if 1 // LUMA: make sun stronger
+#if ENABLE_LUMA // LUMA: make sun stronger
   r1.xyz *= 1.5;
 #endif
   r1.xyzw = r1.xyzz * r0.zzzz;

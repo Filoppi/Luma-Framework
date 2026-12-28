@@ -32,7 +32,8 @@ namespace Display
 	{
 		bool Init();
 		bool DeInit();
-		bool SetDisplayOutputMode(HWND hWnd, NV_DISPLAY_OUTPUT_MODE displayOutputMode, bool allowEnableHDROnDisplay = true, bool allowDisableHDROnDisplay = false);
+		bool SetDisplayOutputMode(HWND hWnd, NV_DISPLAY_OUTPUT_MODE displayOutputMode, bool allowEnableHDROnDisplay = true, bool allowDisableHDROnDisplay = false, const NV_DISPLAY_OUTPUT_MODE* requiredMode = nullptr);
+		void UpdateHDR10Plus(HWND hWnd, bool displayHDR, bool gameHDR);
 	}
 #endif
 

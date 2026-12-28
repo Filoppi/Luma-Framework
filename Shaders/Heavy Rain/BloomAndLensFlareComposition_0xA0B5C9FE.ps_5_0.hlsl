@@ -37,7 +37,7 @@ void main(
   }
 #endif
 #if 0 // Optionally pre-tonemap to 1 (in gamma space) to avoid bloom going beyond the SDR level, however it'd look clipped. At best we could pre-tonemap it, but it doesn't seem to be necessary anyway
-  o0.xyz = Reinhard::ReinhardRange(o0.xyz, 0.5, -1.0, 1.0, false); // Tonemap to 1 in gamma space
+  o0.xyz = Reinhard::ReinhardAdvanced(o0.xyz, 0.5, FLT_MAX, 1.0); // Tonemap to 1 in gamma space
 #endif
 #endif // ENABLE_LUMA
 

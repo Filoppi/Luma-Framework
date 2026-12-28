@@ -429,7 +429,11 @@
  * works for you.
  */
 #ifndef SMAA_PREDICATION_THRESHOLD
+#ifdef SMAA_PREDICATION_RELATIVE_DEPTH
+#define SMAA_PREDICATION_THRESHOLD 0.05
+#else
 #define SMAA_PREDICATION_THRESHOLD 0.01
+#endif
 #endif
 
 /**
@@ -643,8 +647,15 @@ float2 SMAACalculatePredicatedThreshold(float2 texcoord,
                                         float4 offset[3],
                                         SMAATexture2D(predicationTex)) {
     float3 neighbours = SMAAGatherNeighbours(texcoord, offset, SMAATexturePass2D(predicationTex));
+    #ifdef SMAA_PREDICATION_RELATIVE_DEPTH
+    // Luma: Compare inverse view depths relative to the nearer sample. The common scale cancels.
+    float3 depth = SMAA_PREDICATION_RELATIVE_DEPTH(neighbours);
+    float2 delta = abs(depth.xx - depth.yz);
+    float2 edges = step(max(depth.xx, depth.yz) * SMAA_PREDICATION_THRESHOLD + 1e-6, delta);
+    #else
     float2 delta = abs(neighbours.xx - neighbours.yz);
     float2 edges = step(SMAA_PREDICATION_THRESHOLD, delta);
+    #endif
     return SMAA_PREDICATION_SCALE * SMAA_THRESHOLD * (1.0 - SMAA_PREDICATION_STRENGTH * edges);
 }
 
@@ -772,6 +783,10 @@ float2 SMAALumaEdgeDetectionPS(float2 texcoord,
  * IMPORTANT NOTICE: color edge detection requires gamma-corrected colors, and
  * thus 'colorTex' should be a non-sRGB texture.
  */
+#ifndef SMAA_COLOR_EDGE_SAMPLE
+#define SMAA_COLOR_EDGE_SAMPLE(tex, uv) SMAASamplePoint(tex, uv).rgb
+#endif
+
 float2 SMAAColorEdgeDetectionPS(float2 texcoord,
                                 float4 offset[3],
                                 SMAATexture2D(colorTex)
@@ -788,13 +803,13 @@ float2 SMAAColorEdgeDetectionPS(float2 texcoord,
 
     // Calculate color deltas:
     float4 delta;
-    float3 C = SMAASamplePoint(colorTex, texcoord).rgb;
+    float3 C = SMAA_COLOR_EDGE_SAMPLE(colorTex, texcoord);
 
-    float3 Cleft = SMAASamplePoint(colorTex, offset[0].xy).rgb;
+    float3 Cleft = SMAA_COLOR_EDGE_SAMPLE(colorTex, offset[0].xy);
     float3 t = abs(C - Cleft);
     delta.x = max(max(t.r, t.g), t.b);
 
-    float3 Ctop  = SMAASamplePoint(colorTex, offset[0].zw).rgb;
+    float3 Ctop  = SMAA_COLOR_EDGE_SAMPLE(colorTex, offset[0].zw);
     t = abs(C - Ctop);
     delta.y = max(max(t.r, t.g), t.b);
 
@@ -806,11 +821,11 @@ float2 SMAAColorEdgeDetectionPS(float2 texcoord,
         discard;
 
     // Calculate right and bottom deltas:
-    float3 Cright = SMAASamplePoint(colorTex, offset[1].xy).rgb;
+    float3 Cright = SMAA_COLOR_EDGE_SAMPLE(colorTex, offset[1].xy);
     t = abs(C - Cright);
     delta.z = max(max(t.r, t.g), t.b);
 
-    float3 Cbottom  = SMAASamplePoint(colorTex, offset[1].zw).rgb;
+    float3 Cbottom  = SMAA_COLOR_EDGE_SAMPLE(colorTex, offset[1].zw);
     t = abs(C - Cbottom);
     delta.w = max(max(t.r, t.g), t.b);
 
@@ -818,11 +833,11 @@ float2 SMAAColorEdgeDetectionPS(float2 texcoord,
     float2 maxDelta = max(delta.xy, delta.zw);
 
     // Calculate left-left and top-top deltas:
-    float3 Cleftleft  = SMAASamplePoint(colorTex, offset[2].xy).rgb;
+    float3 Cleftleft  = SMAA_COLOR_EDGE_SAMPLE(colorTex, offset[2].xy);
     t = abs(Cleft - Cleftleft);
     delta.z = max(max(t.r, t.g), t.b);
 
-    float3 Ctoptop = SMAASamplePoint(colorTex, offset[2].zw).rgb;
+    float3 Ctoptop = SMAA_COLOR_EDGE_SAMPLE(colorTex, offset[2].zw);
     t = abs(Ctop - Ctoptop);
     delta.w = max(max(t.r, t.g), t.b);
 
