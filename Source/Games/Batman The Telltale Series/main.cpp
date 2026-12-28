@@ -16,8 +16,6 @@
 
 // Gives "OnDrawOrDispatch()" the original draw in all builds (by default only DEVELOPMENT ones get it): the HDR10 output redirects the game's swapchain draws through it
 #define ENABLE_POST_DRAW_DISPATCH_CALLBACK 1
-// XeSS (outside of Intel GPUs) can go through a DX11->DX12 interop device, which Core has to ignore
-#define CHECK_GRAPHICS_API_COMPATIBILITY 1
 // AMD RCAS sharpening
 #define ENABLE_RCAS 1
 // Lifts the game's 4.0 per-material light clamp in the pixel shader bytecode as they are created (see "light_cap_patch.h")
@@ -1784,9 +1782,8 @@ public:
       }
 
       // Scene draws (the same target test as the motion vector draws, see "IsSceneDraw()" in "motion_vectors.h"): the scene's depth is remembered for DLSS
-      const bool is_draw = is_graphics_draw;
       ComPtr<ID3D11Resource> scene_depth;
-      const bool scene_shaped_draw = is_draw && BatmanMotionVectors::IsSceneDraw(native_device_context, draw_targets, device_data, scene_depth);
+      const bool scene_shaped_draw = is_graphics_draw && BatmanMotionVectors::IsSceneDraw(native_device_context, draw_targets, device_data, scene_depth);
       if (scene_shaped_draw)
          game_device_data.scene_depth_any_frame = scene_depth;
       // Only the main view's scene draws are scene draws (see "main_view_dsv"): the same shaped draws of another view are counted and left vanilla (no viewport shrink, jitter or motion vectors:
@@ -1802,7 +1799,7 @@ public:
 
       // Render scale: before the upscaler, the scene draws (and the depth only ones, which have no colour target but write the scene depth) draw in the top left render size
       bool depth_only_draw = false;
-      if (is_draw && g_render_scale_active && g_pre_upscaler_phase && !scene_draw && game_device_data.scene_depth_resource)
+      if (is_graphics_draw && g_render_scale_active && g_pre_upscaler_phase && !scene_draw && game_device_data.scene_depth_resource)
       {
          const BatmanMotionVectors::NativeTargets& targets = draw_targets.Targets(native_device_context);
          if (targets.dsv && !targets.rtvs[0])
@@ -1816,7 +1813,7 @@ public:
       if (scene_draw)
          game_device_data.scene_color_frame_resource = draw_targets.Color0Resource(native_device_context);
       bool scene_sprite_draw = false;
-      if (is_draw && render_scale_pre_upscaler && !scene_draw && !depth_only_draw && game_device_data.scene_color_frame_resource && !original_shader_hashes.Contains(0x82CC606A, reshade::api::shader_stage::pixel) && !original_shader_hashes.Contains(0x1AD1137A, reshade::api::shader_stage::pixel) &&
+      if (is_graphics_draw && render_scale_pre_upscaler && !scene_draw && !depth_only_draw && game_device_data.scene_color_frame_resource && !original_shader_hashes.Contains(0x82CC606A, reshade::api::shader_stage::pixel) && !original_shader_hashes.Contains(0x1AD1137A, reshade::api::shader_stage::pixel) &&
           draw_targets.Color0Resource(native_device_context) == game_device_data.scene_color_frame_resource.get() && !draw_targets.Targets(native_device_context).rtvs[BatmanMotionVectors::kLayout.target_slot] && ReadsOnlyStaticTextures(native_device_context))
       {
          scene_sprite_draw = true;
@@ -1824,7 +1821,7 @@ public:
       }
       const bool apply_render_scale = g_render_scale_active && g_pre_upscaler_phase && (scene_draw || depth_only_draw || scene_sprite_draw);
       // An unknown pre-upscaler pass: drawn into a target that isn't the output's size, and not a pass above. At full size it would cover the sub-rect (a dev counter and a one time log)
-      if (is_draw && render_scale_pre_upscaler && !is_ao_pass && !scene_draw && !offscreen_view_draw && !depth_only_draw && !scene_sprite_draw && !original_shader_hashes.Contains(0x82CC606A, reshade::api::shader_stage::pixel) && !original_shader_hashes.Contains(0x1AD1137A, reshade::api::shader_stage::pixel))
+      if (is_graphics_draw && render_scale_pre_upscaler && !is_ao_pass && !scene_draw && !offscreen_view_draw && !depth_only_draw && !scene_sprite_draw && !original_shader_hashes.Contains(0x82CC606A, reshade::api::shader_stage::pixel) && !original_shader_hashes.Contains(0x1AD1137A, reshade::api::shader_stage::pixel))
       {
          const D3D11_TEXTURE2D_DESC* color_desc = draw_targets.Color0Desc(native_device_context);
          if (color_desc && (color_desc->Width != UINT(device_data.output_resolution.x + 0.5f) || color_desc->Height != UINT(device_data.output_resolution.y + 0.5f)))
@@ -1883,7 +1880,7 @@ public:
 
       bool replaced = false;
       // Motion vectors: the scene draw is drawn again with the motion vector shaders (b9 stays zero: the motion vectors are unjittered)
-      if (is_draw && !offscreen_view_draw)
+      if (is_graphics_draw && !offscreen_view_draw)
       {
          game_device_data.DrainDestroyedSkinnedBuffers();
          const BatmanPerf::Scope perf(BatmanPerf::MotionVectors);
@@ -1892,7 +1889,7 @@ public:
       }
       // The bloom composite (0xECA88FA4) reads this frame's glow mask at PS slot 5 (captured at the bloom prefilter below). The draw runs through the original draw.
       // Slot 5's previous SRV is restored afterwards (null when nothing was bound).
-      if (!replaced && is_draw && game_device_data.emissive_mask_srv && original_shader_hashes.Contains(0xECA88FA4, reshade::api::shader_stage::pixel))
+      if (!replaced && is_graphics_draw && game_device_data.emissive_mask_srv && original_shader_hashes.Contains(0xECA88FA4, reshade::api::shader_stage::pixel))
       {
          ComPtr<ID3D11ShaderResourceView> previous_srv;
          native_device_context->PSGetShaderResources(5, 1, previous_srv.put());
@@ -2564,22 +2561,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 
          reshade::api::format::r11g11b10_float,
       };
-      // Set this to the size and type of the main color grading LUT you might want to upgrade (optional)
-      texture_format_upgrades_lut_size = 32;
-      texture_format_upgrades_lut_dimensions = LUTDimensions::_2D;
-      // In case the textures failed to upgrade, tweak the filtering conditions to be more lenient (e.g. aspect ratio checks etc).
       texture_format_upgrades_2d_size_filters = 0 | (uint32_t)TextureFormatUpgrades2DSizeFilters::SwapchainResolution | (uint32_t)TextureFormatUpgrades2DSizeFilters::SwapchainAspectRatio;
 
-#if DEVELOPMENT // If you want to track any shader names over time, you can hardcode them here by hash (they can be a useful reference in the pipeline)
-      forced_shader_names.emplace(std::stoul("FD2925B4", nullptr, 16), "Tracked Shader Name");
-#endif
-
-#if !DEVELOPMENT // Put shaders that a previous version of the mod used but has ever since been deleted here, so that users updating the mod from an older version won't accidentally load them
-      old_shader_file_names.emplace("Bloom_0xDC9373A8.ps_5_0.hlsl");
-#endif
-
-      // Create your game sub-class instance (it will be automatically destroyed on exit).
-      // You do not need to do this if you have no custom data to store.
       game = new BatmanTheTelltaleSeries();
    }
 

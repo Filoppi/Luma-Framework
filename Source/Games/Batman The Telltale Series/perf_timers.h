@@ -16,11 +16,10 @@ namespace BatmanPerf
       Count
    };
 
+#if DEVELOPMENT
    // Average microseconds per frame and average draw handler calls per frame, over the last window (updated in "OnPresent()")
    inline uint32_t g_avg_us[Count] = {};
    inline uint32_t g_draws_avg = 0;
-
-#if DEVELOPMENT
    inline int64_t g_ticks[Count] = {};
    inline uint32_t g_draws_window = 0;
    inline uint32_t g_frames_window = 0;

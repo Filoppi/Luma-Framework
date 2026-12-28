@@ -301,36 +301,9 @@ float4 main(float4 pos : SV_Position) : SV_Target0
 
 	float2 uv = pos.xy / float2(sourceWidth, sourceHeight);
 
-#if 0 // TEST: draw gradient
-	return float4(uv.x, uv.x, uv.x, 1.0) * 2;
-#endif
-
-	float targetHeight1 = 1080.0 * DVS4;
-	float targetHeight2 = targetHeight1 * DVS5 * 0.5;
-	float mipLevel1 = log2(sourceHeight / targetHeight1);
-	float mipLevel2 = log2(sourceHeight / targetHeight2);
 	float4 color = sourceTexture.Load((int3)pos.xyz);
 	float4 mipColor1 = 0.0;
 	float4 mipColor2 = 0.0;
-#if 0
-	mipColor1 = sourceTexture.SampleLevel(linearSampler, uv, mipLevel1);
-	mipColor2 = sourceTexture.SampleLevel(linearSampler, uv, mipLevel2);
-	int offset = 5;
-	mipColor1 = sourceTexture.Load((int3)pos.xyz + int3( offset, -offset, 0)) +
-				sourceTexture.Load((int3)pos.xyz + int3(-offset,  offset, 0)) +
-				sourceTexture.Load((int3)pos.xyz + int3(-offset, -offset, 0)) +
-				sourceTexture.Load((int3)pos.xyz + int3( offset,  offset, 0)) +
-				color;
-	mipColor1 /= 5.0;
-	offset = 30;
-	mipColor2 = sourceTexture.Load((int3)pos.xyz + int3( offset, -offset, 0)) +
-				sourceTexture.Load((int3)pos.xyz + int3(-offset,  offset, 0)) +
-				sourceTexture.Load((int3)pos.xyz + int3(-offset, -offset, 0)) +
-				sourceTexture.Load((int3)pos.xyz + int3( offset,  offset, 0)) +
-				color;
-	mipColor2 /= 5.0;
-#endif
-	//return mipColor2; //TODOFT
 
 	// This case means the game currently doesn't have Luma custom shaders built in (fallback in case of problems), or has manually unloaded them, so the value of some macro defines do not matter
 	const bool modActive = LumaData.CustomData1 == 0;
@@ -350,7 +323,6 @@ float4 main(float4 pos : SV_Position) : SV_Target0
 			// HDR
 			else
 			{
-				//TODOFT: wrap in a func, given it's duplicate below too? One of the ColorGradingLUTTransferFunctionIn...
 				float3 colorGammaCorrectedByChannel = gamma_to_linear(linear_to_sRGB_gamma(color.rgb, GCT_MIRROR), GCT_MIRROR);
 				float luminanceGammaCorrected = gamma_to_linear(linear_to_sRGB_gamma(GetLuminance(color.rgb), GCT_POSITIVE).x, GCT_POSITIVE).x;
 				float3 colorGammaCorrectedByLuminance = RestoreLuminance(color.rgb, luminanceGammaCorrected);
@@ -362,7 +334,7 @@ float4 main(float4 pos : SV_Position) : SV_Target0
 				float3 colorGammaCorrectedByChannelMip2 = gamma_to_linear(linear_to_sRGB_gamma(mipColor2.rgb, GCT_MIRROR), GCT_MIRROR);
   				mipColor1.rgb = RestoreLuminance(mipColor1.rgb, colorGammaCorrectedByChannelMip1);
   				mipColor2.rgb = RestoreLuminance(mipColor2.rgb, colorGammaCorrectedByChannelMip2);
-#elif GAMMA_CORRECTION_TYPE == 3 //TODOFT: probably doesn't look good? It'd treat green and blue massively different
+#elif GAMMA_CORRECTION_TYPE == 3
   				color.rgb = colorGammaCorrectedByLuminance;
 #elif GAMMA_CORRECTION_TYPE >= 4
   				color.rgb = RestoreHueAndChrominance(colorGammaCorrectedByLuminance, colorGammaCorrectedByChannel, 0.0, 1.0);
@@ -388,40 +360,6 @@ float4 main(float4 pos : SV_Position) : SV_Target0
 			}
 		}
 		
-#if 0 // AntiBloom AutoHDR
-		// TODO: add an "unclipping" mode that tries to detect the channel value before it clipped to 1 by querying smaller mips until one isn't 1, and then tries to increase the value in the center of the clipped highlight blob. Also try "CorrectPerChannelTonemapDesaturation" to resaturate per channel tonemaped highlights.
-		float shoulderPow = 2.75f; // Default value, can be changed in the settings
-		float maxShoulderPow = lerp(shoulderPow, 1.f, LumaSettings.DevSetting01); // Default value, can be changed in the settings
-		float mipRatio1 = GetLuminance(mipColor1.rgb) / GetLuminance(color.rgb);
-		float mipRatio2 = GetLuminance(mipColor2.rgb) / GetLuminance(color.rgb);
-		float peak = 500.f;
-		float maxPeak = lerp(peak, 800.f, LumaSettings.DevSetting02);
-    	if (LumaSettings.DevSetting03 <= 0.0)
-		{
-			shoulderPow = lerp(shoulderPow, maxShoulderPow, saturate(mipRatio1 * mipRatio2 * GetLuminance(color.rgb)));
-			peak = lerp(peak, maxPeak, saturate(mipRatio1 * mipRatio2 * GetLuminance(color.rgb)));
-		}
-		if (LumaSettings.DevSetting03 > 0.75)
-		{
-			color.rgb = mipColor2.rgb;
-		}
-		else if (LumaSettings.DevSetting03 > 0.5)
-		{
-			color.rgb = mipColor1.rgb;
-		}
-		else if (LumaSettings.DevSetting03 > 0.25)
-		{
-		}
-		else
-		{
-			color.rgb = PumboAutoHDR(color.rgb, peak, LumaSettings.GamePaperWhiteNits, shoulderPow); // This won't multiply the paper white in, it just uses it as a modifier for the AutoHDR logic
-		}
-		if (LumaSettings.DevSetting03 <= 0.0)
-		{
-			color.rgb = Saturation(color.rgb, (saturate(mipRatio1 * mipRatio2 * GetLuminance(color.rgb))* 0.333 + 1.0));
-		}
-#endif
-
 #if DEVELOPMENT // Optionally clamp SDR and SDR on HDR modes (dev only)
 		if (LumaSettings.DisplayMode != 1)
 			color.rgb = saturate(color.rgb);
@@ -435,8 +373,7 @@ float4 main(float4 pos : SV_Position) : SV_Target0
 	{
 
 	float postLinearizationScale = 1.0;
-	
-//TODOFT: split this and other code behaviours into functions
+
 #if UI_DRAW_TYPE == 2 // The scene color was scaled by "scene paper white / UI paper white" (in linear space) to make the UI blend in correctly in gamma space without modifying its shaders. sRGB/2.2 gamma mismatch correction would have already applied temporarily at native SDR range on the pre-UI scene color, before scaling it by the UI factors, to then be undone. So we need to re-apply the gamma mismatch fix on the UI SDR range color (and the rest of the scene, for which the fix was already undone at that scaling level, and thus will normalize itself out).
 
   	postLinearizationScale *= UIPaperWhite;
@@ -444,7 +381,7 @@ float4 main(float4 pos : SV_Position) : SV_Target0
   	postLinearizationScale /= gamePaperWhite;
 #endif
 
-#elif UI_DRAW_TYPE == 3 // Compose UI on top of "scene" and tonemap the scene background //TODOFT6: clean up all the defines that we don't need anymore
+#elif UI_DRAW_TYPE == 3 // Compose UI on top of "scene" and tonemap the scene background
 
 	// These should imply the scene is rendering (the UI might still be all zero)
 	if (LumaData.CustomData4 != 0.f)
@@ -485,10 +422,6 @@ float4 main(float4 pos : SV_Position) : SV_Target0
 		// We could theoretically add a mode that fakes sRGB output on scRGB->2.2 but it wouldn't really be useful as the game was likely designed for 2.2 displays (unconsciously).
 		color.rgb = ColorGradingLUTTransferFunctionOut(color.rgb, LUT_EXTRAPOLATION_TRANSFER_FUNCTION_SRGB, false);
 #endif // POST_PROCESS_SPACE_TYPE == 1
-
-#if 0 // For linux support (somehow scRGB is not interpreted as linear when in SDR) //TODOFT4: expose?
-		color.rgb = linear_to_sRGB_gamma(color.rgb, GCT_NONE);
-#endif
 	}
 	// HDR and SDR in HDR: in this case the UI paper white would have already been mutliplied in, relatively to the game paper white, so we only apply the game paper white.
 	else if (LumaSettings.DisplayMode >= 1)
@@ -586,8 +519,6 @@ float4 main(float4 pos : SV_Position) : SV_Target0
 			// Depending on the HDR tonemapper, film grain and sharpening math we used, prior passes might have also generated invalid colors.
 
 #if GAMUT_MAPPING_TYPE > 0
-			float3 preColor = color.rgb;
-
 			FixColorGradingLUTNegativeLuminance(color.rgb);
 
 			bool sdr = LumaSettings.DisplayMode != 1; // "GAMUT_MAPPING_TYPE == 1" is "auto"
@@ -604,26 +535,12 @@ float4 main(float4 pos : SV_Position) : SV_Target0
 			{
 				color.rgb = BT2020_To_BT709(SimpleGamutClip(BT709_To_BT2020(color.rgb), true)); // For scRGB HDR we could go even wider than BT.2020 (e.g. AP0) but it should overall do fine.
 			}
-#if DEVELOPMENT && 0 // Display gamut mapped colors
-			if (any(abs(color.rgb - preColor.rgb) > 0.00001))
-			{
-				color.rgb = 100;
-			}
-#endif
 #endif // GAMUT_MAPPING_TYPE > 0
 		}
-		
+
 		color.rgb *= gamePaperWhite;
 	}
 	}
-
-#if 0 // Test
-	color.rgb = float3(1, 0, 0);
-#endif
-
-// #if TEST_USER_PEAK_FXAA == 0
-// 	color.rgb = min(PeakWhiteNits / sRGB_WhiteLevelNits, color.rgb);
-// #endif
 
 	return float4(color.rgb, color.a);
 }

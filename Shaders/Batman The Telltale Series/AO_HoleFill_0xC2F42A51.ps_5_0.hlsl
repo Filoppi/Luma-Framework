@@ -1,7 +1,6 @@
 // Batman The Telltale Series - game AO hole fill 0xC2F42A51.
-// Faithful translation of the dump (verified with RENDER_SCALE_PATCH 0). Picks, for each output pixel, a texel of the layered AO (pixel = floor(v0 * size), the layer from its fraction).
-// Render scale (RENDER_SCALE_PATCH 1): the pass draws in the top left, the pixel indices come from the scaled coordinate, the read is clamped to the source's sub-rect
-// (see "Includes/RenderScaleAO.hlsl").
+// Faithful translation of the dump (verified with RENDER_SCALE_PATCH 0). Picks, for each output pixel, a texel of the tiled AO atlas (pixel = floor(v0 * size), the tile from its fraction).
+// Render scale (RENDER_SCALE_PATCH 1): the pass draws in the top left and scales the pixel indices to the sub-rect (the atlas itself is not sub-rect clamped).
 
 #include "Includes/Common.hlsl"
 #include "Includes/RenderScaleAO.hlsl"
@@ -30,5 +29,5 @@ void main(
   r0.xy = r0.xy * 4.0 + r0.zw;
   r0.xy = r0.xy + 0.5;
   r0.xy = r0.xy * cb0[3].xy;
-  o0.xyzw = t0.SampleLevel(s0, RS_CL(r0.xy), 0, int2(0, 0)).xyzw;
+  o0.xyzw = t0.SampleLevel(s0, r0.xy, 0, int2(0, 0)).xyzw;
 }

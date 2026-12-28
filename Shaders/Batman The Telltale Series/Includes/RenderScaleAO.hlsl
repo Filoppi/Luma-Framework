@@ -16,8 +16,6 @@
 // A 0-1 coordinate that selects a pixel (round / floor of coord * size) -> scaled to the sub-rect
 #define RS_SC2(v) ((v) * RS_SCALE)
 #define RS_SC4(v) ((v) * RS_SCALE.xyxy)
-// Divided back out: a coordinate computed from SV_Position and the reciprocal of the (scaled down) viewport
-#define RS_UNSC2(v) ((v) / RS_SCALE)
 // The texel size in the v0 (viewport) domain of a pass that draws to the render size sub-rect
 #define RS_TEXEL(c) ((c) / RS_SCALE.xyxy)
 // A pixel radius at the full size -> the render size one
@@ -28,7 +26,6 @@
 #define RS_CL(uv) (uv)
 #define RS_SC2(v) (v)
 #define RS_SC4(v) (v)
-#define RS_UNSC2(v) (v)
 #define RS_TEXEL(c) (c)
 #define RS_RADIUS(r) (r)
 #endif

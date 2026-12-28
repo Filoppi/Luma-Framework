@@ -31,8 +31,6 @@ namespace MotionVectorPatch
 
    struct Layout
    {
-      static constexpr uint32_t NO_ROW = UINT32_MAX;
-
       // The per-draw buffer every projecting vertex shader declares: the jitter buffer's declaration goes after it. A shader without it
       // is refused.
       uint32_t object_slot;
@@ -41,23 +39,14 @@ namespace MotionVectorPatch
       // The jitter buffer. c0.xy: the upscaler's projection jitter in NDC, added to SV_Position after its unjittered copy, so motion
       // vectors never contain it.
       uint32_t jitter_slot = 9;
-      // The second run reads t0 to t<resource_slots - 1> at t<previous_resources_slot> on
-      uint32_t resource_slots = 16;
-      uint32_t previous_resources_slot = 64;
-      // Past every register the game uses, within the shader model's limit (32 on SM5, 16 vertex outputs on SM4)
+      // Past every register the game uses, within the shader model's limit (32 on SM5)
       uint32_t current_position_register;
       uint32_t previous_position_register;
       // Past the game's targets
       uint32_t target_slot;
-      // If set, the first "object_slot" row of the view projection: vertex shaders that never read it are refused (they don't draw the
-      // scene's camera view)
-      uint32_t view_projection_row = NO_ROW;
-      // If set, the second run's resource reads go to the copies at "previous_resources_slot" (declared there). Otherwise the previous
-      // frame's resources are the current ones, so they are read from the same registers.
-      bool remap_resources = true;
       // If set, the second run reads a previous position input: an added input "previous_position_semantic" (index 0) at the first free
-      // input register, declared like the POSITION input, replaces every read of the POSITION input in the second run. The first run is
-      // unchanged. The input layout must then provide that semantic too. A shader that doesn't read POSITION gets none (nothing to redirect).
+      // input register, declared like the matched candidate input, replaces every read of that input in the second run. The first run is
+      // unchanged. The input layout must then provide that semantic too. A shader that doesn't read any candidate gets none.
       bool previous_position_input = false;
       std::string_view previous_position_semantic = "LUMAPREVPOS";
       // The game inputs the second run may redirect to the added one, in order: the first the shader reads is redirected (the others stay)
@@ -74,47 +63,9 @@ namespace MotionVectorPatch
       }
    };
 
-   // D3D9 games through dgVoodoo: the slots and registers come from its translation, not the game
-   namespace DgVoodoo
-   {
-      // dgVoodoo mirrors every D3D9 vertex shader constant into vc4 (c<N> at cb4[N + 20]); the second run reads the previous
-      // frame's copy at b10. vc3 holds dgVoodoo's own per-device constants, the same in both runs.
-      constexpr uint32_t OBJECT_SLOT = 4;
-      constexpr uint32_t OBJECT_ROW_OFFSET = 20;
-      constexpr std::pair<uint32_t, uint32_t> PREVIOUS_SLOTS[] = {{OBJECT_SLOT, 10}};
-      constexpr uint32_t JITTER_SLOT = 9;
-      // The second run reads t0-t15 at t64-t79
-      constexpr uint32_t RESOURCE_SLOTS = 16;
-      constexpr uint32_t PREVIOUS_RESOURCES_SLOT = 64;
-      // Past every register the translated shaders use (vertex outputs end at o12), within SM4's 16 vertex outputs
-      // (D3D10_VS_OUTPUT_REGISTER_COUNT), which dgVoodoo 2.81.3 emits
-      constexpr uint32_t CURRENT_POSITION_REGISTER = 14;
-      constexpr uint32_t PREVIOUS_POSITION_REGISTER = 15;
-      // Past D3D9's 4 simultaneous targets, within SM4's 8
-      constexpr uint32_t TARGET_SLOT = 4;
-
-      constexpr Layout MakeLayout(uint32_t view_projection_row = Layout::NO_ROW)
-      {
-         return {
-            .object_slot = OBJECT_SLOT,
-            .previous_slots = PREVIOUS_SLOTS,
-            .jitter_slot = JITTER_SLOT,
-            .resource_slots = RESOURCE_SLOTS,
-            .previous_resources_slot = PREVIOUS_RESOURCES_SLOT,
-            .current_position_register = CURRENT_POSITION_REGISTER,
-            .previous_position_register = PREVIOUS_POSITION_REGISTER,
-            .target_slot = TARGET_SLOT,
-            .view_projection_row = view_projection_row,
-         };
-      }
-   } // namespace DgVoodoo
-
-   // Batman: The Telltale Series (native DX11, SM5). Its per-draw constants of the previous frame are the second run's copies at cb10-cb13
-   // (cb0-cb3 are the current ones), its resources are read from the same registers, and the second run reads a previous copy of the
-   // position input: TEXCOORD7 if the shader reads it, else POSITION, else none.
-   // Register scan of "Dump" (96 VS, 481 PS): VS outputs o0-o7 (max 7), VS inputs v0-v6, PS inputs v0-v8 (max 8), PS targets o0-o3 (max 3).
-   // The position registers are past all of them (9 and 10); the target is past the targets (o4). VS constant buffers are cb0-cb5, so
-   // the jitter (cb9) and the previous copies (cb10-cb13) are free.
+   // Batman: The Telltale Series (native DX11, SM5). Per-draw constants of the previous frame are read from cb10-cb13
+   // (cb0-cb3 are current), and the second run reads a previous copy of TEXCOORD7 if present, else POSITION, else none.
+   // VS outputs end at o7, PS inputs at v8, PS targets at o3, VS cbuffers at cb5; o9/o10, o4, cb9 and cb10-cb13 are free.
    namespace Batman
    {
       constexpr std::pair<uint32_t, uint32_t> PREVIOUS_SLOTS[] = {{0, 10}, {1, 11}, {2, 12}, {3, 13}};
@@ -130,8 +81,6 @@ namespace MotionVectorPatch
             .current_position_register = 9,
             .previous_position_register = 10,
             .target_slot = 4,
-            .view_projection_row = Layout::NO_ROW,
-            .remap_resources = false,
             .previous_position_input = true,
             .previous_position_candidates = PREVIOUS_POSITION_CANDIDATES,
          };
@@ -180,19 +129,14 @@ namespace MotionVectorPatch
                                                                                                        { return instruction.opcode == D3D10_SB_OPCODE_RET; }) != 1)
          return (*error = "returns", std::vector<uint8_t>());
 
-      // Added declarations: each per-draw constant buffer again at its previous frame slot (same size and indexing), each resource
-      // again at the second run's slots, the jitter buffer, the two outputs, one temp
-      const auto is_resource_declaration = [](D3D10_SB_OPCODE_TYPE opcode)
-      { return opcode == D3D10_SB_OPCODE_DCL_RESOURCE || opcode == D3D11_SB_OPCODE_DCL_RESOURCE_RAW || opcode == D3D11_SB_OPCODE_DCL_RESOURCE_STRUCTURED; };
+      // Added declarations: each per-draw constant buffer again at its previous frame slot (same size and indexing),
+      // the jitter buffer, the two outputs, and one temp
       size_t object_index = first_body;
       for (size_t i = 0; i < first_body; i++)
       {
          const Instruction& instruction = instructions[i];
          if (instruction.opcode == D3D10_SB_OPCODE_DCL_INDEX_RANGE || instruction.opcode == D3D11_SB_OPCODE_DCL_FUNCTION_BODY)
             return (*error = "declarations", std::vector<uint8_t>());
-         // A 1D immediate register: operand token, then the slot
-         if (layout.remap_resources && is_resource_declaration(instruction.opcode) && (instruction.length < 3 || DECODE_D3D10_SB_OPERAND_TYPE(tokens[instruction.begin + 1]) != D3D10_SB_OPERAND_TYPE_RESOURCE || DECODE_D3D10_SB_OPERAND_INDEX_DIMENSION(tokens[instruction.begin + 1]) != D3D10_SB_OPERAND_INDEX_1D || tokens[instruction.begin + 2] >= layout.resource_slots))
-            return (*error = "resources", std::vector<uint8_t>());
          if (instruction.opcode == D3D10_SB_OPCODE_DCL_CONSTANT_BUFFER && instruction.length == 4)
          {
             const uint32_t slot = tokens[instruction.begin + 2];
@@ -268,12 +212,7 @@ namespace MotionVectorPatch
                added.assign(tokens.begin() + instruction.begin, tokens.begin() + instruction.begin + instruction.length);
                added[2] = previous_input_register;
             }
-            if (layout.remap_resources && is_resource_declaration(instruction.opcode))
-            {
-               added.assign(tokens.begin() + instruction.begin, tokens.begin() + instruction.begin + instruction.length);
-               added[2] += layout.previous_resources_slot;
-            }
-            else if (instruction.opcode == D3D10_SB_OPCODE_DCL_CONSTANT_BUFFER && instruction.length == 4)
+            if (instruction.opcode == D3D10_SB_OPCODE_DCL_CONSTANT_BUFFER && instruction.length == 4)
             {
                if (layout.PreviousSlot(tokens[instruction.begin + 2]) != tokens[instruction.begin + 2])
                {
@@ -299,7 +238,6 @@ namespace MotionVectorPatch
 
       // The two runs. Outputs are only ever destinations in vertex shaders.
       std::vector<uint32_t> body;
-      bool projects = layout.view_projection_row == Layout::NO_ROW;
       for (int run = 0; run < 2; run++)
       {
          const bool previous = run == 1;
@@ -340,24 +278,13 @@ namespace MotionVectorPatch
                   }
                   else if (previous && redirect && type == D3D10_SB_OPERAND_TYPE_INPUT && index_position != NO_INDEX && DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(0, token) == D3D10_SB_OPERAND_INDEX_IMMEDIATE32 && tokens[index_position] == source_input_register)
                   {
-                     // The second run reads the previous position input instead of POSITION
+                     // The second run reads the previous position input instead of the original candidate input
                      body[offset + index_position - instruction.begin] = previous_input_register;
                   }
                   else if (previous && type == D3D10_SB_OPERAND_TYPE_CONSTANT_BUFFER && index_position != NO_INDEX)
                   {
                      uint32_t& index = body[offset + index_position - instruction.begin];
                      index = layout.PreviousSlot(index);
-                  }
-                  else if (type == D3D10_SB_OPERAND_TYPE_CONSTANT_BUFFER && DECODE_D3D10_SB_OPERAND_INDEX_DIMENSION(token) == D3D10_SB_OPERAND_INDEX_2D && index_position != NO_INDEX && tokens[index_position] == layout.object_slot && DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(1, token) == D3D10_SB_OPERAND_INDEX_IMMEDIATE32)
-                  {
-                     const uint32_t row = tokens[index_position + 1];
-                     projects |= row >= layout.view_projection_row && row < layout.view_projection_row + 4;
-                  }
-                  else if (previous && layout.remap_resources && type == D3D10_SB_OPERAND_TYPE_RESOURCE)
-                  {
-                     if (index_position == NO_INDEX || DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(0, token) != D3D10_SB_OPERAND_INDEX_IMMEDIATE32)
-                        return supported = false;
-                     body[offset + index_position - instruction.begin] += layout.previous_resources_slot;
                   }
                   return true; });
             if (!walked || !supported)
@@ -393,8 +320,6 @@ namespace MotionVectorPatch
          }
       }
 
-      if (!projects)
-         return (*error = "screen space (view projection unused)", std::vector<uint8_t>());
       declarations.insert(declarations.end(), body.begin(), body.end());
       WriteProgram(&declarations, program);
 
@@ -418,9 +343,8 @@ namespace MotionVectorPatch
       return _stricmp(element.name.c_str(), "SV_Target") == 0;
    }
 
-   // A pixel shader's container, signatures and program, checked for the pixel shader patches: game targets below the layout's
-   // "target_slot", inputs below the added ones, one final ret. "targets_only" also refuses other outputs (depth writers such as
-   // dgVoodoo's depth restores, as a target declared after oDepth).
+   // A pixel shader's container, signatures and program, checked for the pixel shader patch: game targets below the layout's
+   // "target_slot", inputs below the added ones, one final ret.
    struct PixelShader
    {
       std::vector<Chunk> chunks;
@@ -434,7 +358,7 @@ namespace MotionVectorPatch
       size_t first_body = 0;
    };
 
-   inline bool ReadPixelShader(const uint8_t* code, size_t size, const Layout& layout, PixelShader* shader, std::string* error, bool targets_only)
+   inline bool ReadPixelShader(const uint8_t* code, size_t size, const Layout& layout, PixelShader* shader, std::string* error)
    {
       if (!ReadChunks(code, size, &shader->chunks))
          return (*error = "container", false);
@@ -445,7 +369,7 @@ namespace MotionVectorPatch
          return (*error = "chunks", false);
       const auto target = std::ranges::find_if(shader->outputs, IsTarget);
       if (target == shader->outputs.end() || std::ranges::any_of(shader->outputs, [&](const SignatureElement& element)
-                                                { return (IsTarget(element) ? element.reg >= layout.target_slot : targets_only); }) ||
+                                                { return IsTarget(element) && element.reg >= layout.target_slot; }) ||
           std::ranges::any_of(shader->inputs, [&](const SignatureElement& element)
              { return element.reg >= layout.current_position_register; }))
          return (*error = "signatures", false);
@@ -533,7 +457,7 @@ namespace MotionVectorPatch
    inline std::vector<uint8_t> PatchPixelShader(const uint8_t* code, size_t size, const Layout& layout, std::string* error)
    {
       PixelShader shader;
-      if (!ReadPixelShader(code, size, layout, &shader, error, /* targets_only */ false))
+      if (!ReadPixelShader(code, size, layout, &shader, error))
          return std::vector<uint8_t>();
       const auto& tokens = shader.tokens;
       const auto& instructions = shader.instructions;

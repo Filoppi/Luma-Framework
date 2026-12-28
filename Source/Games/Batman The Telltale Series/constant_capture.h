@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -66,9 +65,7 @@ namespace ConstantCapture
    // ("g_rows" for this frame's records, "g_previous_rows" for last frame's), empty without shadow data
    struct Slot
    {
-      uint64_t buffer = 0; // raw ID3D11Buffer*, 0 if the slot is empty
-      uint32_t first_constant = 0;
-      uint32_t num_constants = 0;
+      uint64_t buffer = 0;      // raw ID3D11Buffer*, 0 if the slot is empty
       uint32_t rows_offset = 0; // the copy of the bound range, in the arena
       uint32_t rows_size = 0;   // its size in bytes (0 if none)
    };
@@ -384,8 +381,6 @@ namespace ConstantCapture
          {
             Slot& slot = record.slots[i];
             slot.buffer = uint64_t(uintptr_t(cb_buffers[i]));
-            slot.first_constant = cb_first_constant[i];
-            slot.num_constants = cb_num_constants[i];
             if (!cb_buffers[i])
                continue;
             const auto shadow_it = g_shadows.find(slot.buffer);
