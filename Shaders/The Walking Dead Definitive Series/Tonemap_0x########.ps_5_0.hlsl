@@ -2,7 +2,7 @@
 // 0x1AF00D20 = 0x71E80209 plus an additive overlay (t0, e.g. light shafts from 0x847B3B52), resources shifted by one
 // 0x2A9397C5 = 0x71E80209 with a per-channel curve, a per-channel clip (cb0[37].xyz, 0.45 in A New Frontier) and a gain/offset (cb0[4])
 // 0x0A252228 = depth of field + 0xB4511668's gradient grade + scalar curve (Final Season), DOF/tonemap constants in cb1, grade in cb2
-// The Walking Dead Definitive Series - grade and tonemap pass, six hashes:
+// The Walking Dead Definitive Series - grade and tonemap pass, 13 hashes:
 //   0x70F2E90E = Definitive menu grade (grade in cb2, vignette from cb1[16] / cb1[39])
 //   0xF0D113B3 = Season 1 menu grade (grade in cb1, no vignette; alpha = sqrt(luma) of the graded colour)
 //   0xB4511668 = Season 1 gameplay tonemap: the 0x70F2E90E grade, then the white clamp (cb1[37].w), the per-channel two-segment rational curve (cb1[5], [6], [9]) and the vignette (cb1)
@@ -16,7 +16,7 @@
 // The chain is linear space. TONEMAP_TYPE == 0 is the exact vanilla dump for every hash.
 // TONEMAP_TYPE >= 1:
 //   sdrColor = the vanilla result (white clamp included on the tonemap hashes). It drives alpha and the SDR output.
-//   Curve hashes (0xB4511668 / 0x0855D3C9 / 0x71E80209 / 0x1AF00D20 / 0x2A9397C5) in HDR: x = max(r0,0) / W, neutral = TwdCompressMaxChannel(x),
+//   Curve hashes (0xB4511668 / 0x0855D3C9 / 0x71E80209 / 0x1AF00D20 / 0x2A9397C5 / 0x0A252228 / 0x70170639 / 0xE5BFCF53 / 0xF29AB300) in HDR: x = max(r0,0) / W, neutral = TwdCompressMaxChannel(x),
 //     graded = TwdGrade(neutral * W), S = luma(TwdGrade(W)), UpgradeToneMap(x * S, neutral * S, graded), hue restored toward graded, then the vignette.
 //     Below half the clip point the result equals vanilla exactly. Seasons 1/2 (0xB4511668 / 0x0855D3C9) keep their original path: no division by W, no S.
 //   Other hashes in HDR: color = the tonemap without the white clamp (curve input max(c, 0)), with hue and chroma restored from sdrColor.
@@ -27,7 +27,7 @@
 #include "../Includes/Tonemap.hlsl"
 
 // Hashes without a grade read the scene straight from t0 and only use cb0.
-#if _0855D3C9 || _F3B2850E || _588F0A7D || _71E80209 || _1AF00D20 || _2A9397C5 || _70170639
+#if _0855D3C9 || _F3B2850E || _588F0A7D || _71E80209 || _1AF00D20 || _2A9397C5 || _70170639 || _E5BFCF53
 #define TWD_NO_GRADE 1
 #endif
 
@@ -92,7 +92,7 @@ cbuffer cb1 : register(b1)
 #elif TWD_NO_GRADE
 // No grade constants: the tonemap reads cb0 only.
 #else
-#error "Tonemap_0x70F2E90E_0xF0D113B3_0xB4511668_0x0855D3C9_0xF3B2850E: define _70F2E90E, _F0D113B3, _B4511668, _0855D3C9 or _F3B2850E"
+#error "Tonemap_0x########.ps_5_0.hlsl: define _70F2E90E, _F0D113B3, _B4511668, _0855D3C9, _F3B2850E, _588F0A7D, _71E80209, _1AF00D20, _2A9397C5, _0A252228, _70170639, _E5BFCF53 or _F29AB300"
 #endif
 
 #if _B4511668 || _F29AB300 || _0A252228 || _70170639 || _E5BFCF53
@@ -208,6 +208,7 @@ float3 TwdCompressMaxChannel(float3 c)
   return c * (mc / m);
 }
 
+#if _588F0A7D
 // Season 2 menu tonemap (0x588F0A7D): (c * cb0[4].x + cb0[4].y) / (luma(c) + cb0[4].w).
 float3 TwdReinhard(float3 c)
 {
@@ -215,13 +216,18 @@ float3 TwdReinhard(float3 c)
   float inv = 1.0 / (lum + cb0[4].w);
   return (c * cb0[4].x + cb0[4].y) * inv;
 }
+#endif
 
 // Vanilla vignette and luminance-driven tint. k16 = [16], k39 = [39].
 float3 TwdVignette(float3 c, float2 uv, float4 k16, float4 k39)
 {
   float3 tint = k16.xyz * dot(c, float3(0.3, 0.59, 0.11)) - c;
   float2 q = uv * 2.0 - 1.0;
+#if TONEMAP_TYPE >= 1
+  float e = exp2(log2(max(dot(q, q) * 0.5, 1e-12)) * k39.z);
+#else
   float e = exp2(log2(dot(q, q) * 0.5) * k39.z);
+#endif
   e = min(e, 1.0);
   e = e * k39.y + k39.x;
   e = e * k16.w;
@@ -237,7 +243,11 @@ float3 TwdVignetteRadial(float3 c, float2 uv, out float f)
   float d2 = dot(q, q);
   float h = d2 * 0.5;
   f = saturate((sqrt(d2) - TM_CB[18].x) * TM_CB[18].y) * TM_CB[18].z;
+#if TONEMAP_TYPE >= 1
+  float e = exp2(log2(max(h, 1e-12)) * TM_CB[39].z);
+#else
   float e = exp2(log2(h) * TM_CB[39].z);
+#endif
   e = min(e, 1.0);
   e = e * TM_CB[39].y + TM_CB[39].x;
   e = e * TM_CB[16].w;
@@ -274,7 +284,7 @@ float3 TwdLevelsHDR(float3 c)
 #else
 #define DOF_CB cb0
 #endif
-// 0x71E80209 / 0x1AF00D20 / 0x2A9397C5 / 0x0A252228 depth of field composite, mirrors the dump op by op (r0..r7 = the dump's registers).
+// 0x71E80209 / 0x1AF00D20 / 0x2A9397C5 / 0x0A252228 / 0xE5BFCF53 depth of field composite, mirrors the dump op by op (r0..r7 = the dump's registers).
 // t0 / t1 = half-res blur layers (bicubic 4-tap upsample, s0 / s1), t2 = full-res scene (alpha = depth / CoC, s2).
 float3 TwdDOFComposite(float2 uv)
 {
@@ -501,7 +511,8 @@ void main(
 #if _70170639 || _E5BFCF53
   float radialF;
   sdrColor = TwdVignetteRadial(TwdGrade(min(r0, clipW)), v0.xy, radialF);
-  sdrColor = TwdRadialBlend(sdrColor, radialF, TWD_RADIAL_T.Sample(TWD_RADIAL_S, v0.xy).xyz);
+  float3 radialTex = TWD_RADIAL_T.Sample(TWD_RADIAL_S, v0.xy).xyz;
+  sdrColor = TwdRadialBlend(sdrColor, radialF, radialTex);
 #else
   sdrColor = TwdVignette(TwdGrade(min(r0, clipW)), v0.xy, TM_CB[16], TM_CB[39]);
 #endif
@@ -528,9 +539,8 @@ void main(
     float hs = saturate(LumaSettings.GameSettings.VanillaHueRestore);
     hdrGraded = RestoreHueAndChrominance(hdrGraded, graded, 0.75 * hs, hs);
 #if _70170639 || _E5BFCF53
-    float radialH;
-    color = TwdVignetteRadial(hdrGraded, v0.xy, radialH);
-    color = TwdRadialBlend(color, radialH, TWD_RADIAL_T.Sample(TWD_RADIAL_S, v0.xy).xyz);
+    color = TwdVignette(hdrGraded, v0.xy, TM_CB[16], TM_CB[39]);
+    color = TwdRadialBlend(color, radialF, radialTex);
 #else
     color = TwdVignette(hdrGraded, v0.xy, TM_CB[16], TM_CB[39]);
 #endif
@@ -562,7 +572,11 @@ void main(
 #endif
 
   // Vanilla alpha, from the vanilla colour.
+#if TONEMAP_TYPE >= 1
+  float alpha = sqrt(max(dot(sdrColor, float3(0.3, 0.59, 0.11)), 0.0));
+#else
   float alpha = sqrt(dot(sdrColor, float3(0.3, 0.59, 0.11)));
+#endif
 
 #if TONEMAP_TYPE >= 1 && !(_B4511668 || _0855D3C9 || _588F0A7D || _71E80209 || _1AF00D20 || _2A9397C5 || _0A252228 || _F29AB300 || _70170639 || _E5BFCF53)
   if (TwdUseHDRPath()) // HDR (the tonemap hashes above restore hue in their own HDR path)

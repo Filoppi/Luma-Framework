@@ -4,10 +4,13 @@ env:
   # TWD supplies this from offsetof(CB::LumaGlobalSettings, DisplayMode) through PatchOptions.
   # DisplayMode 1 = HDR (the component is x, the offset is 16 byte aligned).
   display_mode_element: 2
+  # Cbuffer element of LumaGameSettings row 1 (7 in development builds, 5 in release).
+  # .z = SDRTonemap (>0 enables SDR rolloff path). Supplied by main.cpp.
+  sdr_tonemap_element: 7
 steps:
-  # Purpose: safety net for tonemap permutations that have no HLSL replacement. In HDR the game clamps the
-  # tonemapped value to its SDR white (min against cbN[37].w), which flattens highlights. This recipe removes
-  # that clamp in HDR only (the SDR path is untouched), so the curve keeps running past SDR white.
+  # Purpose: safety net for tonemap permutations that have no HLSL replacement. When DisplayMode == 1 || SDRTonemap > 0,
+  # the game's clamp to SDR white (min against cbN[37].w) flattens highlights. This recipe removes that clamp when
+  # DisplayMode == 1 || SDRTonemap > 0, so the curve keeps running past SDR white.
   # Replaced hashes never reach this recipe: an HLSL replacement for a hash wins over any patch clone.
   #
   # Two probe designs, each gating the same clip removal on cbN (N = 1 or 0, two parallel sets):
@@ -150,7 +153,7 @@ steps:
               immediates_u32: [0, 5]
               components: { selection_mode: swizzle, value: wwww }
 
-  # One added temp for the HDR flag, and the luma_settings cbuffer (register 13), as in FFXV.
+  # Two added temps for the DisplayMode / SDRTonemap flags, and the luma_settings cbuffer (register 13, 8 elements for dev row 7 / release row 5).
   # Added when the gate of either register matches: gate N = DOF probe N OR the full family signature for N.
   - kind: add_resource
     name: add_hdr_clip_resources
@@ -168,17 +171,19 @@ steps:
                 - is: probe_clamp_cb1
                 - is: probe_knee_cb1
                 - is: probe_curve_cb1
-    temps: [hdr_flag]
+    temps: [hdr_flag, sdr_flag]
     cbuffers:
       - handle: luma_settings
         register_index: 13
-        elements: 4
+        elements: 8
 
   # Clip removal: "min rX.xyz, rS, cbN[37].<swizzle>" becomes
   #   min rT.xyz, rS, cbN[37].<swizzle>
   #   ieq rT.w, cb13[<DisplayMode element>].x, l(1)
+  #   ilt rF.w, l(0, 0, 0, 0), cb13[<SDRTonemap element>].z
+  #   or  rT.w, rT.wwww, rF.wwww
   #   movc rX.xyz, rT.wwww, rS, rT.xyzx
-  # i.e. the clipped value is kept only when the display is not HDR. In HDR the unclipped value is kept.
+  # i.e. the unclipped value is kept when DisplayMode == 1 || SDRTonemap > 0, and the clipped value otherwise.
   # The clamp source and the limit are captured without constraints, so the DOF variants' .xyzx/.wwww forms
   # and the family's cbN[37].wwww form all match. One .xyz rule and one .yzw twin per cbuffer register,
   # each gated on that register's DOF or family signature.
@@ -224,6 +229,27 @@ steps:
               components: { selection_mode: select, value: x }
             - type: immediate32
               immediates_u32: [1]
+        - opcode: ilt
+          operands:
+            - type: temp
+              handle: { name: sdr_flag }
+              components: { selection_mode: mask, value: w }
+            - type: immediate32
+              immediates_u32: [0, 0, 0, 0]
+            - type: constant_buffer
+              handle: { name: luma_settings, element_index: sdr_tonemap_element }
+              components: { selection_mode: select, value: z }
+        - opcode: or
+          operands:
+            - type: temp
+              handle: { name: hdr_flag }
+              components: { selection_mode: mask, value: w }
+            - type: temp
+              handle: { name: hdr_flag }
+              components: { selection_mode: swizzle, value: wwww }
+            - type: temp
+              handle: { name: sdr_flag }
+              components: { selection_mode: swizzle, value: wwww }
         - opcode: movc
           operands:
             - capture: clip_dest
@@ -278,6 +304,27 @@ steps:
               components: { selection_mode: select, value: x }
             - type: immediate32
               immediates_u32: [1]
+        - opcode: ilt
+          operands:
+            - type: temp
+              handle: { name: sdr_flag }
+              components: { selection_mode: mask, value: x }
+            - type: immediate32
+              immediates_u32: [0, 0, 0, 0]
+            - type: constant_buffer
+              handle: { name: luma_settings, element_index: sdr_tonemap_element }
+              components: { selection_mode: select, value: z }
+        - opcode: or
+          operands:
+            - type: temp
+              handle: { name: hdr_flag }
+              components: { selection_mode: mask, value: x }
+            - type: temp
+              handle: { name: hdr_flag }
+              components: { selection_mode: swizzle, value: xxxx }
+            - type: temp
+              handle: { name: sdr_flag }
+              components: { selection_mode: swizzle, value: xxxx }
         - opcode: movc
           operands:
             - capture: clip_dest
@@ -331,6 +378,27 @@ steps:
               components: { selection_mode: select, value: x }
             - type: immediate32
               immediates_u32: [1]
+        - opcode: ilt
+          operands:
+            - type: temp
+              handle: { name: sdr_flag }
+              components: { selection_mode: mask, value: w }
+            - type: immediate32
+              immediates_u32: [0, 0, 0, 0]
+            - type: constant_buffer
+              handle: { name: luma_settings, element_index: sdr_tonemap_element }
+              components: { selection_mode: select, value: z }
+        - opcode: or
+          operands:
+            - type: temp
+              handle: { name: hdr_flag }
+              components: { selection_mode: mask, value: w }
+            - type: temp
+              handle: { name: hdr_flag }
+              components: { selection_mode: swizzle, value: wwww }
+            - type: temp
+              handle: { name: sdr_flag }
+              components: { selection_mode: swizzle, value: wwww }
         - opcode: movc
           operands:
             - capture: clip_dest
@@ -385,6 +453,27 @@ steps:
               components: { selection_mode: select, value: x }
             - type: immediate32
               immediates_u32: [1]
+        - opcode: ilt
+          operands:
+            - type: temp
+              handle: { name: sdr_flag }
+              components: { selection_mode: mask, value: x }
+            - type: immediate32
+              immediates_u32: [0, 0, 0, 0]
+            - type: constant_buffer
+              handle: { name: luma_settings, element_index: sdr_tonemap_element }
+              components: { selection_mode: select, value: z }
+        - opcode: or
+          operands:
+            - type: temp
+              handle: { name: hdr_flag }
+              components: { selection_mode: mask, value: x }
+            - type: temp
+              handle: { name: hdr_flag }
+              components: { selection_mode: swizzle, value: xxxx }
+            - type: temp
+              handle: { name: sdr_flag }
+              components: { selection_mode: swizzle, value: xxxx }
         - opcode: movc
           operands:
             - capture: clip_dest

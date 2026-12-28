@@ -1,4 +1,4 @@
-// Mod-local copy of Shaders/Global/Luma_DisplayComposition.hlsl (TWD): ComposeUI blends the UI in linear, as the game did. Keep the rest in sync with the global file.
+// Mod-local copy of Shaders/Global/Luma_DisplayComposition.hlsl (TWD): ComposeUI blends the UI in linear, as the game did; "TWD_SCENE_ROLLOFF" rolls the scene off before the UI. Keep the rest in sync with the global file.
 #include "../../Includes/Common.hlsl"
 #include "../../Includes/ColorGradingLUT.hlsl" // Use this as it has some gamma correction helpers
 #include "../../Includes/Reinhard.hlsl"
@@ -427,6 +427,9 @@ float4 main(float4 pos : SV_Position) : SV_Target0
 		if (LumaSettings.DisplayMode != 1)
 			color.rgb = saturate(color.rgb);
 #endif
+#if TWD_SCENE_ROLLOFF // TWD: the highlights rolloff of the scene (see "Luma_TWD_DisplayComposition.hlsl")
+		color.rgb = TwdSceneRolloff(color.rgb);
+#endif
 		color.rgb *= gamePaperWhite;
 		return float4(color.rgb, color.a);
 	}
@@ -446,6 +449,9 @@ float4 main(float4 pos : SV_Position) : SV_Target0
 	// These should imply the scene is rendering (the UI might still be all zero)
 	if (LumaData.CustomData4 != 0.f)
 	{
+#if TWD_SCENE_ROLLOFF // TWD: roll the scene's highlights off (in scene paper white units) BEFORE the UI is composed, so the UI and its brightness don't move it
+		color.rgb = TwdSceneRolloff(color.rgb);
+#endif
 		color.rgb = ComposeUI(pos.xyz, color.rgb, gamePaperWhite, UIPaperWhite);
 		
 		//color.rgb = game_gamma_to_linear(uiTexture.Load((int3)pos.xyz, GCT_MIRROR).rgb);

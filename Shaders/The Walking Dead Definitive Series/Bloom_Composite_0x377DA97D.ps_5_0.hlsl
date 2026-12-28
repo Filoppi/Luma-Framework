@@ -2,7 +2,7 @@
 // Vanilla decodes each RGBM mip (t1..t4) as rgb * 2 * a, sums them with the scene t0 * cb0[7].z and multiplies by cb0[7].y.
 // TONEMAP_TYPE == 0 is the exact vanilla dump.
 // TONEMAP_TYPE != 0 samples the mips with a bicubic B-spline (4 bilinear fetches, same kernel as Bloom.hlsl's bicubic upsample).
-// The filter runs on the encoded texels before the rgb * 2 * a decode, the same order as vanilla's bilinear sampling.
+// Prefilter writes linear bloom with constant a = 0.5 when TONEMAP_TYPE != 0, so the bicubic filter runs on linear bloom while preserving rgb * 2 * a compatibility.
 
 #include "Includes/Common.hlsl"
 
@@ -29,7 +29,7 @@ float4 sample_bspline4(Texture2D<float4> tex, SamplerState smp, float2 uv)
 {
   float2 src_size;
   tex.GetDimensions(src_size.x, src_size.y);
-  const float2 inv_src_size = rcp(src_size);
+  const float2 inv_src_size = rcp(max(src_size, 1.0));
 
   float2 coord_grid = uv * src_size - 0.5;
   float2 index = floor(coord_grid);
