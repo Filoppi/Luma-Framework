@@ -618,6 +618,13 @@
       <TreatWarningAsError>false</TreatWarningAsError>
     </ClCompile>
   </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="hdr_swapchain.h" />
+    <ClInclude Include="sampler_upgrade.h" />
+    <ClInclude Include="render_scale_hook.h" />
+    <ClInclude Include="camera_jitter.h" />
+    <ClInclude Include="sticky_cb_delivery.h" />
+  </ItemGroup>
   <!-- Apply feature settings after the final per-configuration properties. -->
   <Import Project="..\Luma.DXP.props" Condition="Exists('..\Luma.DXP.props')" />
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
