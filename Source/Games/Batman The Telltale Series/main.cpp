@@ -1,18 +1,7 @@
-// Specify a define with the name of the game here (GAME_*).
-// This is optional but can be used to hardcode custom (per game) behaviours in the core library,
-// or other reasons. We can't automate it through the project define system (based on the project name) because
-// we need these defines to be upper case and space free.
 #define GAME_BATMAN_THE_TELLTALE_SERIES 1
 
-//// Define all the global "core" defines before including its files: ////
-
-// Enable support for Geometry Shaders (GS), rather rare.
 #define GEOMETRY_SHADER_SUPPORT 0
-
-// Enable to stop "You can now attach the debugger" popup.
 #define DISABLE_AUTO_DEBUGGER 0
-
-// DLSS/FSR/XeSS are toggled via the "Luma Properties" page in the project properties (UseLumaNGX/UseLumaFSR/UseLumaXeSS/UseLumaFSR4).
 
 // Gives "OnDrawOrDispatch()" the original draw in all builds (by default only DEVELOPMENT ones get it): the HDR10 output redirects the game's swapchain draws through it
 #define ENABLE_POST_DRAW_DISPATCH_CALLBACK 1
@@ -67,7 +56,7 @@ struct BatmanTheTelltaleSeriesGameDeviceData final : public GameDeviceData
    // The mod's sampler variants (anisotropic filtering, render scale mip bias, see "texture_filtering.h"); released with the device data
    BatmanTexFilter::Cache tex_filter;
 
-   // Guards the lazily created textures (never held across draws)
+   // Guards hdr10_scene_* creation and teardown (never held across draws or D3D creates)
    std::mutex resources_mutex;
 
    // HDR10 output: the game's draws on the swapchain go to this float texture instead (a 10 bit UNORM swapchain would clip the scene at SDR white),
@@ -181,7 +170,7 @@ struct BatmanTheTelltaleSeriesGameDeviceData final : public GameDeviceData
          skinned_previous.erase(buffer);
    }
 
-   // Motion vectors stage b2: the patched scene draws and their motion vector target (see "motion_vectors.h")
+   // Patched scene draws and their motion vector target (see "motion_vectors.h")
    BatmanMotionVectors::State batman_mv;
 };
 
@@ -443,7 +432,7 @@ constexpr uint32_t tonemap_type_hash = char_ptr_crc32("TONEMAP_TYPE");
 // The scene draws are shifted by this frame's sub-pixel jitter (in pixels, picked once per frame in "OnPresent()", only if DLSS drew last frame).
 float g_dlss_jitter_x = 0.f;
 float g_dlss_jitter_y = 0.f;
-// Dev toggles flipping the sign of the motion vectors scale (off = negative, as in Just Cause 3)
+// Dev toggles flipping the sign of the motion vectors scale (off = positive, on = negative)
 bool g_dlss_mv_flip_x = false;
 bool g_dlss_mv_flip_y = false;
 // The game's motion vectors are computed from the (jittered) rasterized position: on a static camera they equal minus this frame's jitter
@@ -451,7 +440,7 @@ bool g_dlss_mvs_jittered = false;
 // DLSS draws of this frame, and of the last finished frame (exposed to the MCP as a counter)
 uint32_t g_dlss_draws_frame = 0;
 uint32_t g_dlss_draws_last_frame = 0;
-// Motion vectors step 1: skinning compute dispatches (0xCA3E1CA3) of this frame and of the last finished frame, how many had last frame's vertices kept, and the kept buffers (see "CopySkinnedPreviousVertices()")
+// Skinning compute dispatches (0xCA3E1CA3) of this frame and the last finished frame, valid/invalid previous snapshots, and tracked buffers (see "CopySkinnedPreviousVertices()")
 uint32_t g_skin_dispatches_frame = 0;
 uint32_t g_skin_dispatches_last_frame = 0;
 uint32_t g_skin_prev_valid_frame = 0;
@@ -570,7 +559,6 @@ public:
       return patched;
    }
 
-   // You can define any data to initialize once here
    void OnInit(bool async) override
    {
 #if LUMA_HAS_RECIPE_PROVIDERS
@@ -593,7 +581,7 @@ public:
       // For the MCP "luma_dev_values" tool
       Mcp::RegisterToggles({{"DLSS MV Flip X", &g_dlss_mv_flip_x}, {"DLSS MV Flip Y", &g_dlss_mv_flip_y}, {"DLSS MVs Jittered", &g_dlss_mvs_jittered}});
       Mcp::RegisterCounters({{"dlss.draws", &g_dlss_draws_last_frame}, {"mv.skin_dispatches", &g_skin_dispatches_last_frame}, {"mv.skin_prev_valid", &g_skin_prev_valid_last_frame}, {"mv.skin_prev_invalid", &g_skin_prev_invalid_last_frame}, {"mv.skin_buffers", &g_skin_buffers}, {"mv.cb_shadows", &ConstantCapture::g_cb_shadows_last_frame}, {"mv.records", &ConstantCapture::g_records_last_frame}, {"mv.prev_found", &ConstantCapture::g_prev_found_last_frame}, {"mv.no_shadow_b0", &ConstantCapture::g_no_shadow_last_frame[0]}, {"mv.no_shadow_b1", &ConstantCapture::g_no_shadow_last_frame[1]}, {"mv.no_shadow_b2", &ConstantCapture::g_no_shadow_last_frame[2]}, {"mv.no_shadow_b3", &ConstantCapture::g_no_shadow_last_frame[3]}, {"mv.cb_static_bound", &ConstantCapture::g_cb_static_bound_last_frame}, {"mv.map_write_only", &ConstantCapture::g_map_write_only_last_frame}, {"mv.map_discard", &ConstantCapture::g_map_discard_last_frame}});
-      // Motion vectors stage b2 (see "motion_vectors.h"): the dev toggle, counters and the motion vector target for the MCP ("luma_read_resource" "batman.mv")
+      // Motion vectors (see "motion_vectors.h"): dev toggles, counters, and target for MCP ("luma_read_resource" "batman.mv")
       Mcp::RegisterToggles({{"mv.enable", &BatmanMotionVectors::g_enable}, {"mv.fill", &BatmanMotionVectors::g_fill_enable}});
       Mcp::RegisterCounters({{"mv.fill_dispatches", &BatmanMotionVectors::g_fill_dispatches_last_frame}, {"mv.drawn", &BatmanMotionVectors::g_drawn_last_frame}, {"mv.refused_target", &BatmanMotionVectors::g_refused_target_last_frame}, {"mv.refused_blend", &BatmanMotionVectors::g_refused_blend_last_frame}, {"mv.refused_shader", &BatmanMotionVectors::g_refused_shader_last_frame}, {"mv.skinned_prev_bound", &BatmanMotionVectors::g_skinned_prev_bound_last_frame}});
       Mcp::RegisterTextures({{"batman.mv", [](DeviceData& device_data) -> ID3D11DeviceChild*
@@ -623,30 +611,23 @@ public:
          reshade::register_event<reshade::addon_event::destroy_resource>(OnDestroyResourceBatman);
       }
 
-      // You can add shader defines that will end up in the advanced settings for users to modify here.
-      // These will be defined in the shaders, so they can be used to do static branches in them.
-      // Ideally they should also be defined in the game's Settings.hlsl file.
       std::vector<ShaderDefineData> game_shader_defines_data = {
          {"TONEMAP_TYPE", /*default value*/ '1', true, false, /*tooltip*/ "0 - Vanilla SDR\n1 - Luma HDR (Vanilla+)", /*max value*/ 1},
       };
       shader_defines_data.append_range(game_shader_defines_data);
-      assert(shader_defines_data.size() < MAX_SHADER_DEFINES); // Make sure there's room for at least one extra custom define to add for development (this isn't really relevant outside of development)
+      assert(shader_defines_data.size() < MAX_SHADER_DEFINES);
 
-      // Define these according to the game's original technical details and the mod's implementation (see their declarations for more).
-      GetShaderDefineData(POST_PROCESS_SPACE_TYPE_HASH).SetDefaultValue('1'); // Linear: the game lights in linear and the vanilla swapchain is written through an sRGB view (hardware encode), so the post chain values are linear.
-      GetShaderDefineData(EARLY_DISPLAY_ENCODING_HASH).SetDefaultValue('0');  // Whether we do gamma correction and paper white scaling during post processing or we delay them until the final display composition pass
-      GetShaderDefineData(VANILLA_ENCODING_TYPE_HASH).SetDefaultValue('0');   // What SDR transfer curve was the game using? Most modern games used sRGB in SDR
-      GetShaderDefineData(GAMMA_CORRECTION_TYPE_HASH).SetDefaultValue('1');   // What SDR transfer curve to we want to emulate? This is relevant even if we work in linear space, as there can be a gamma mismatch on it
-      GetShaderDefineData(UI_DRAW_TYPE_HASH).SetDefaultValue('3');            // Separate: the mod draws the UI into Luma's UI texture (see OnDrawOrDispatch), for an independent UI paper white
+      GetShaderDefineData(POST_PROCESS_SPACE_TYPE_HASH).SetDefaultValue('1'); // Linear: the game lights in linear and writes the vanilla swapchain through an sRGB view.
+      GetShaderDefineData(EARLY_DISPLAY_ENCODING_HASH).SetDefaultValue('0');  // Delay gamma correction and paper white scaling until display composition.
+      GetShaderDefineData(VANILLA_ENCODING_TYPE_HASH).SetDefaultValue('0');   // Vanilla SDR used sRGB encoding.
+      GetShaderDefineData(GAMMA_CORRECTION_TYPE_HASH).SetDefaultValue('1');   // Emulate gamma 2.2 display response.
+      GetShaderDefineData(UI_DRAW_TYPE_HASH).SetDefaultValue('3');            // Separate: UI is redirected into Luma's UI texture for independent UI paper white.
 
-      // Customize the cbuffers indexes here. They should be between 0 and 13 ("D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - 1"),
-      // set them to invalid values (e.g. -1) to not set them (they won't be uploaded to the GPU, and thus not usable in shaders). All their values need to be different if they are valid.
-      // These will be automatically sent to the GPU for every shader pass the mod overrides.
-      // Off: the mod applies the anisotropic filtering and the render scale's texture mip bias to the samplers itself (see "texture_filtering.h")
+      // Disabled: the mod applies anisotropic filtering and render-scale mip bias directly (see "texture_filtering.h")
       enable_samplers_upgrade = false;
       luma_settings_cbuffer_index = 13;
-      luma_data_cbuffer_index = 12; // Needed for debugging textures and having custom per pass data (including handling the final pass properly).
-      luma_ui_cbuffer_index = -1;   // Optional, see "UI_DRAW_TYPE" (this is for type 1)
+      luma_data_cbuffer_index = 12;
+      luma_ui_cbuffer_index = -1;
 
       default_luma_global_game_settings.HighlightsRolloffStrength = cb_luma_global_settings.GameSettings.HighlightsRolloffStrength = 1.f;
       default_luma_global_game_settings.HighlightsRolloffMode = cb_luma_global_settings.GameSettings.HighlightsRolloffMode = 1;
@@ -681,7 +662,6 @@ public:
       }
    }
 
-   // This needs to be overridden with your own "GameDeviceData" sub-class (destruction is automatically handled)
    void OnCreateDevice(ID3D11Device* native_device, DeviceData& device_data) override
    {
       device_data.game = new BatmanTheTelltaleSeriesGameDeviceData;
@@ -980,7 +960,7 @@ public:
    {
       const BatmanPerf::Scope perf_total(BatmanPerf::DrawTotal);
       BatmanPerf::CountDraw();
-      // Motion vectors stage a: records the scene draws' vertex constants (reads only, see "constant_capture.h")
+      // Track bloom prefilter boundary for constant capture (see "constant_capture.h")
       {
          const BatmanPerf::Scope perf(BatmanPerf::Capture);
          ConstantCapture::OnDrawOrDispatch(original_shader_hashes);
@@ -1534,7 +1514,7 @@ public:
       draw_data.jitter_x = g_dlss_jitter_x;
       draw_data.jitter_y = g_dlss_jitter_y;
       draw_data.reset = reset;
-      draw_data.near_plane = 0.1; // Same as Just Cause 3 (not from the game's CPU projection)
+      draw_data.near_plane = 0.1; // Fallback camera clip planes (not read from CPU projection)
       draw_data.far_plane = 40000.0;
       draw_data.vert_fov = 0.60894538;
       draw_data.frame_index = cb_luma_global_settings.FrameIndex;
@@ -1606,7 +1586,7 @@ public:
       auto& game_device_data = GetGameDeviceData(device_data);
 
       // Render scale, the game's AO chain: before the upscaler its draws go to the render size sub-rect (viewport) and read the sources' sub-rects (shader UV scale), the values are set before
-      // the cbuffers below are. Everything else about them is vanilla: after the upscaler, with the scale off or with a source that can't be read the values stay (1,1) / (1,1) and the viewport is kept.
+      // the cbuffers below are. Otherwise the values stay (1, 1) / kRenderUVNoClamp (65504) and the viewport is kept.
       t_ao_uv_scale[0] = t_ao_uv_scale[1] = 1.f;
       t_ao_uv_max[0] = t_ao_uv_max[1] = kRenderUVNoClamp;
       const bool is_graphics_draw = original_draw_dispatch_func && (stages & reshade::api::shader_stage::all_graphics) != 0;
@@ -2146,7 +2126,7 @@ public:
       BatmanTexFilter::g_biased_draws = BatmanTexFilter::g_biased_draws_frame;
       BatmanTexFilter::g_biased_draws_frame = 0;
 
-      // Lets the shaders know SR engaged this frame (like Just Cause 3)
+      // Notify shaders whether SR engaged this frame
       cb_luma_global_settings.SRType = sr_drawn ? static_cast<uint32_t>(sr_type) + 1 : 0;
       cb_luma_global_settings.GameSettings.EmissiveBoost = GetAppliedEmissiveBoost();
       cb_luma_global_settings.GameSettings.SkyHighlightBoost = GetAppliedSkyHighlightBoost();
@@ -2509,7 +2489,6 @@ public:
 
    void PrintImGuiAbout() override
    {
-      // Remember to credit Luma developers, the game mod creators, and all third party code that is used (plus, optionally, testers too)
       ImGui::Text("Batman The Telltale Series Luma mod");
       ImGui::Text("Mod made by Ostad.");
       ImGui::Text("Upscaling: NVIDIA DLSS, AMD FidelityFX Super Resolution 3 and 4, and Intel XeSS.");
@@ -2518,20 +2497,16 @@ public:
    }
 };
 
-// This is where everything starts from, the very first call to the dll.
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved)
 {
    if (ul_reason_for_call == DLL_PROCESS_ATTACH)
    {
-      // Setup the globals (e.g. name etc). It's good to do this stuff before registering the ReShade addon, to make sure the names are up to date.
       const char* project_name = PROJECT_NAME;
-      const char* cleared_project_name = (project_name[0] == '_') ? (project_name + 1) : project_name; // Remove the potential "_" at the beginning. This can include spaces!
+      const char* cleared_project_name = (project_name[0] == '_') ? (project_name + 1) : project_name;
 
-      uint32_t mod_version = 1; // Increase this to reset the game settings and shader binaries after making large changes to your mod
+      uint32_t mod_version = 1;
       Globals::SetGlobals(cleared_project_name, "Batman The Telltale Series Luma mod", "", mod_version);
 
-      // The following can be toggled in the dev settings (it generally only fully applies after changing the game's resolution).
-      // Default these to "false" for the mod to not do "anything" that might cause issues with the game by default.
       swapchain_format_upgrade_type = TextureFormatUpgradesType::AllowedEnabled;
       force_vanilla_swapchain_linear = true; // The game writes the swapchain through an sRGB view: vanilla output was sRGB encoded by the hardware.
       use_os_reference_white_level = false;  // Explicit Scene and UI Paper White sliders (the OS reference white mode only shows one), as the UI is separated

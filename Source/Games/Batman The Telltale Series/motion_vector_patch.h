@@ -15,7 +15,7 @@
 // Vertex shaders run twice: the second run reads the previous frame's per-draw constants (and resources) from other slots, and only
 // its SV_Position is kept, as an extra output. The first run's SV_Position is also copied to an extra output (outputs can't be read
 // back), then jittered. Pixel shaders write the UV space delta from the current to the previous position to an extra target.
-// The slots and registers are described by a "Layout" (see "MotionVectorPatches.h").
+// The slots and registers are described by "Layout" (see "Batman::MakeLayout()").
 namespace MotionVectorPatch
 {
    using namespace DXBC;

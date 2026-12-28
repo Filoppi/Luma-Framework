@@ -2,7 +2,6 @@
 // cleared to at the frame's first scene draw (see "motion_vectors.h"). Those get the camera motion, reprojected from the scene depth (unjittered,
 // UV space, previous minus current, as the patched draws write them). Other pixels are left as they are. With the fill off, or no depth to read,
 // the sentinel pixels get zero, so DLSS never reads the sentinel.
-// Development builds only (see "main.cpp").
 
 // Read the sentinel as a float16 test: anything at or above it (NaN included, it fails "< sentinel") is a pixel no draw wrote.
 #define MOTION_VECTOR_SENTINEL 65504.0

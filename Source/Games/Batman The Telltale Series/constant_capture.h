@@ -1,8 +1,8 @@
 #pragma once
 
-// Motion vectors, stage a: the vertex shader constants of every scene draw, captured per frame and matched to the same draw of the last frame.
-// Nothing rendered changes: the constant buffers are only copied (the game's writes are redirected into our staging memory and copied on to the real buffer at its Unmap).
-// Built in every build type: "main.cpp" registers its handlers in all builds (only the "mv.*" counters need DEVELOPMENT).
+// Vertex shader constant buffer capture for motion vectors: records each scene draw's constants per frame
+// and matches them to the same draw from the previous frame. Writes are redirected through staging memory
+// and copied back to the real buffer on Unmap. Registered in all builds (counters exposed in DEVELOPMENT).
 
 #include <algorithm>
 #include <array>

@@ -26,7 +26,7 @@ void main(
 #if TONEMAP_TYPE == 0
   float3 c = saturate(src.rgb * cb0[18].y + cb0[18].z);
   o0.rgb = exp2(log2(c) * cb0[18].w);
-  o0.a = src.a; // Batman's dump writes the sampled alpha (TWD wrote 1)
+  o0.a = src.a;
 #else
   if (LumaSettings.DisplayMode != 1) // SDR: the vanilla math (the in-game brightness slider applies, as in the original)
   {

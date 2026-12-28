@@ -6,10 +6,8 @@
 #include "../../../Source/Core/includes/shader_types.h"
 #endif
 
-// Mirrors c++ name spaces.
 namespace CB
 {
-	// Define the game specific cbuffer settings here. They don't need 4 bytes alignment.
 	struct LumaGameSettings
 	{
 		float HighlightsRolloffStrength;
@@ -25,13 +23,12 @@ namespace CB
 		float EmissiveBoost; // 1-4 (HDR): brightness multiplier for glowing materials (the game's per material bloom glow mask), 1 = vanilla
 	};
 	
-	// Define the game specific cbuffer (instance/pass) data here
 	struct LumaGameData
 	{
 		float SkyExpand; // 1 = this sky backdrop draw is part of the scene (before the bloom prefilter), 0 = after it (menu backdrops in the UI phase)
 		float2 RenderUVScale; // Render scale, game AO chain draws only: texture UV scale to the render size sub-rect of the full size targets, (1,1) = vanilla (see "RenderScaleAO.hlsl")
 		float RenderUVPadding; // Keeps RenderUVMax on its own 16 byte row, the same in HLSL and c++
-		float2 RenderUVMax; // Max UV inside the render size sub-rect of the pass's source texture (last texel centre), (1,1) = vanilla
+		float2 RenderUVMax; // Max UV inside the render size sub-rect of the pass's source texture (last texel centre), 65504 = unclamped vanilla
 	};
 }
 

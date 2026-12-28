@@ -3,9 +3,8 @@
 #include <algorithm>
 #include <cmath>
 
-// Emissive Boost "Auto": scales the boost to the display's peak brightness, so glowing materials keep the same relative brightness on any display.
-// Same idea as the highlight boosts of the System Shock 2 mod ("UpdateAppliedHighlightBoosts()"): a reference highlight on a reference display is moved to the
-// same perceptual (PQ) position between paper white and the peak on this display, after the display rolloff.
+// Auto highlight boosts: scales emissive, sky, and FX boosts to the display's peak brightness so glowing elements keep
+// the same perceptual (PQ) position between scene paper white and display peak after the display rolloff.
 // "DisplayRolloff()" mirrors the Batman display rolloff of "Luma_Batman_DisplayComposition.hlsl" (Tonemap::CInfinityRollOff::Apply, one channel).
 namespace BatmanEmissiveAuto
 {
@@ -81,7 +80,7 @@ namespace BatmanEmissiveAuto
       const double target_nits = PQToNits(white_pq + position * (NitsToPQ(peak_nits) - white_pq));
       return InverseDisplayRolloff(target_nits / white_nits, peak, strength);
    }
-   // The Emissive Boost for a display with "peak_nits" peak and "white_nits" paper white (the brighter of the scene and UI whites), with the display rolloff "strength"
+   // The Emissive Boost for a display with "peak_nits" peak and "white_nits" scene paper white, with the display rolloff "strength"
    inline float AutoEmissiveBoost(double peak_nits, double white_nits, double strength)
    {
       if (peak_nits <= white_nits * 1.001)

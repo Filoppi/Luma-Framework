@@ -1,8 +1,8 @@
 #pragma once
 
-// Motion vectors, stage b2: the scene draws (recorded by "constant_capture.h", before the bloom prefilter) are drawn again with patched shaders,
-// which write the motion vectors of every pixel to an extra target (RT slot 4). Everything else draws normally. No upscaler reads it yet.
-// Runs in every build (see "main.cpp"). The input layouts' elements are captured by the mod (see "InputElement"), the shader bytecode is the pipeline cache's.
+// Motion vectors for DLSS/FSR/XeSS: replays opaque scene draws (before the bloom prefilter) with patched VS/PS shaders
+// that write UV-space motion vectors to RT slot 4, using previous-frame constants from "constant_capture.h".
+// Runs in all builds (see "main.cpp"). Input layouts and shader bytecode are captured at pipeline creation.
 
 #include <cctype>
 #include <cmath>
@@ -344,7 +344,7 @@ namespace BatmanMotionVectors
       state.srv.reset();
       state.uav.reset();
       state.texture.reset();
-      // The fill reads and writes the target through a UAV (typed loads, as the BL2 fill does): only with the format's support
+      // The fill reads and writes the target through a UAV (typed loads): only enabled when the format supports it
       D3D11_FEATURE_DATA_FORMAT_SUPPORT2 support = {DXGI_FORMAT_R16G16_FLOAT};
       const bool typed_uav_load = SUCCEEDED(device->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2, &support, sizeof(support))) && (support.OutFormatSupport2 & D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD) != 0;
       const CD3D11_TEXTURE2D_DESC desc(DXGI_FORMAT_R16G16_FLOAT, width, height, 1, 1, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE | (typed_uav_load ? D3D11_BIND_UNORDERED_ACCESS : 0u));
@@ -697,7 +697,7 @@ namespace BatmanMotionVectors
             if (desc.Format == DXGI_FORMAT_R32G8X24_TYPELESS)
             {
                const D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {.Format = DXGI_FORMAT_R32_FLOAT, .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D, .Texture2D = {.MostDetailedMip = 0, .MipLevels = 1}};
-               // Fails for a non typeless depth texture: the fill then only zeroes the sentinel pixels
+               // If SRV creation fails, the fill falls back to zeroing sentinel pixels instead of reprojecting
                const HRESULT hr = device->CreateShaderResourceView(depth, &srv_desc, depth_srv.put());
                if (FAILED(hr))
                   LogOnce(reshade::log::level::warning, std::format("Batman: motion vectors fill depth SRV creation failed (0x{:08X}), zeroing the sentinel pixels instead of reprojecting", static_cast<unsigned int>(hr)));
@@ -747,9 +747,9 @@ namespace BatmanMotionVectors
       return true;
    }
 
-   // Draws the scene draw "draw" (just recorded by ConstantCapture) with the motion vector shaders, its target at RT slot 4. Returns false if it isn't
-   // a scene draw or is refused (the caller draws it normally, nothing has been changed then). The game's targets, shaders, input layout, VB 15 and
-   // vertex constant buffers 9-13 are restored after the draw.
+   // Replays the current opaque scene draw with patched motion vector shaders, binding the MV target at RT slot 4.
+   // Returns false if the draw is not an eligible scene draw or is refused (leaving device state unchanged).
+   // Restores targets, blend state, shaders, input layout, VB 15, and VS constant buffers 9-13 after the draw.
    template <typename SkinnedMap>
    bool TryDraw(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, DrawTargets& draw_targets, State& state,
       const SkinnedMap& skinned_previous, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, std::function<void()>* original_draw_dispatch_func)

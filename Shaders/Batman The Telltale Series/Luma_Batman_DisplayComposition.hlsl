@@ -6,7 +6,7 @@
 //   With the separated UI ("BATMAN_SCENE_ROLLOFF", UI_DRAW_TYPE 3) the rolloff runs on the SCENE only, inside the composition right before the UI is composed,
 //   in units of the scene paper white, so the UI (and its brightness) never moves it. Otherwise it runs on the final image (UI_DRAW_TYPE 2: in units of the brighter white).
 //   The HDR10 variant reads the redirected float scene at t64 (the global composition's "sourceTexture" slot) instead of the swapchain copy.
-// - SDR (BATMAN_HDR10_OUTPUT 0): returns the composition color, with 8 bit output dithering when "Dithering" is on (SDR only, as in Luma's SS2 mod).
+// - SDR (BATMAN_HDR10_OUTPUT 0): returns the composition color, with 8 bit output dithering when "Dithering" is on (SDR only, TONEMAP_TYPE >= 1).
 #ifndef BATMAN_HDR10_OUTPUT
 #define BATMAN_HDR10_OUTPUT 0
 #endif

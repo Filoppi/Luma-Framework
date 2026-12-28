@@ -1,6 +1,6 @@
 // Batman The Telltale Series - render scale helpers for the game's AO chain replacements (AO_*.ps_5_0.hlsl).
 // While an upscaler runs below the output size, the chain is drawn in the top left of its (full size) targets, and the texture reads of every pass are
-// scaled to that sub-rect. LumaData.GameData.RenderUVScale / RenderUVMax are set per draw by the mod: (1,1) / (1,1) is the vanilla math.
+// scaled to that sub-rect. LumaData.GameData.RenderUVScale / RenderUVMax are set per draw by the mod: (1,1) / 65504 is the vanilla math.
 // RENDER_SCALE_PATCH 0 compiles every helper out: the shaders are then the exact vanilla dumps (op list diff against Dump/).
 
 #ifndef RENDER_SCALE_PATCH
