@@ -145,7 +145,7 @@ struct BatmanTheTelltaleSeriesGameDeviceData final : public GameDeviceData
    };
    std::unordered_map<ID3D11BlendState*, UIBlendState> ui_blend_states;
 
-   // Motion vectors step 1: last frame's skinned vertices of a skinning output buffer (u0 of 0xCA3E1CA3), keyed by that buffer (raw, no AddRef)
+   // Last frame's skinned vertices of a skinning output buffer (u0 of 0xCA3E1CA3), keyed by that buffer (raw, erased on destroy_resource)
    struct SkinnedPrevious
    {
       ComPtr<ID3D11Buffer> previous;
@@ -155,6 +155,33 @@ struct BatmanTheTelltaleSeriesGameDeviceData final : public GameDeviceData
       bool previous_valid = false;
    };
    std::unordered_map<ID3D11Buffer*, SkinnedPrevious> skinned_previous;
+   std::mutex skinned_destroyed_mutex;
+   std::vector<ID3D11Buffer*> skinned_destroyed;
+   std::atomic<bool> skinned_destroyed_pending = false;
+
+   void QueueDestroyedSkinnedBuffer(ID3D11Buffer* buffer)
+   {
+      if (!buffer)
+         return;
+      {
+         const std::lock_guard lock(skinned_destroyed_mutex);
+         skinned_destroyed.push_back(buffer);
+      }
+      skinned_destroyed_pending = true;
+   }
+
+   void DrainDestroyedSkinnedBuffers()
+   {
+      if (!skinned_destroyed_pending.exchange(false))
+         return;
+      std::vector<ID3D11Buffer*> destroyed;
+      {
+         const std::lock_guard lock(skinned_destroyed_mutex);
+         destroyed.swap(skinned_destroyed);
+      }
+      for (ID3D11Buffer* buffer : destroyed)
+         skinned_previous.erase(buffer);
+   }
 
    // Motion vectors stage b2: the patched scene draws and their motion vector target (see "motion_vectors.h")
    BatmanMotionVectors::State batman_mv;
@@ -486,6 +513,15 @@ void OnDestroyPipelineMotionVectors(reshade::api::device* device, reshade::api::
    BatmanMotionVectors::OnDestroyPipelineInputLayout(static_cast<BatmanTheTelltaleSeriesGameDeviceData*>(device_data->game)->batman_mv, pipeline);
 }
 
+void OnDestroyResourceBatman(reshade::api::device* device, reshade::api::resource resource)
+{
+   if (!device || device->get_api() != reshade::api::device_api::d3d11 || resource.handle == 0)
+      return;
+   ConstantCapture::OnDestroyResource(device, resource);
+   if (DeviceData* const device_data = device->get_private_data<DeviceData>(); device_data && device_data->game)
+      static_cast<BatmanTheTelltaleSeriesGameDeviceData*>(device_data->game)->QueueDestroyedSkinnedBuffer(reinterpret_cast<ID3D11Buffer*>(uintptr_t(resource.handle)));
+}
+
 // Whether the resource is a swapchain back buffer. One entry is cached (the last resource tested), reset each frame in "OnPresent()".
 bool IsBackBuffer(DeviceData& device_data, BatmanTheTelltaleSeriesGameDeviceData& game_device_data, ID3D11Resource* resource)
 {
@@ -586,7 +622,7 @@ public:
          reshade::register_event<reshade::addon_event::update_buffer_region>(ConstantCapture::OnUpdateBufferRegion);
          reshade::register_event<reshade::addon_event::init_pipeline>(OnInitPipelineMotionVectors);
          reshade::register_event<reshade::addon_event::destroy_pipeline>(OnDestroyPipelineMotionVectors);
-         reshade::register_event<reshade::addon_event::destroy_resource>(ConstantCapture::OnDestroyResource);
+         reshade::register_event<reshade::addon_event::destroy_resource>(OnDestroyResourceBatman);
       }
 
       // You can add shader defines that will end up in the advanced settings for users to modify here.
@@ -722,10 +758,10 @@ public:
    // (bound at "hdr10_scene_slot"). The UI isn't affected by this. The float scene is cleared after every present.
    // UI separation: the game's grade (tonemap, grade or passthrough) marks the start of its UI, whose draws (to the scene or the swapchain) are then drawn on Luma's UI texture,
    // which the display composition blends with its own paper white. Returns true if the draw was replaced (by the redirect).
-   bool TryDrawUIOnUITexture(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data, BatmanMotionVectors::DrawTargets& draw_targets, reshade::api::shader_stage stages, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, bool is_custom_pass, std::function<void()>* original_draw_dispatch_func)
+   bool TryDrawUIOnUITexture(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, const CommandListData& cmd_list_data, DeviceData& device_data, BatmanMotionVectors::DrawTargets& draw_targets, reshade::api::shader_stage stages, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, bool is_custom_pass, std::function<void()>* original_draw_dispatch_func)
    {
+      (void)is_custom_pass;
       BatmanMotionVectors::CreatingOwnObjects creating_own_objects;
-      // Note: "is_custom_pass" is true for any draw whose shader Luma replaced (e.g. our tonemap), so it can't be used to skip draws here
       if ((stages & reshade::api::shader_stage::all_graphics) == 0)
          return false;
       auto& game_device_data = GetGameDeviceData(device_data);
@@ -736,19 +772,41 @@ public:
       {
          game_device_data.mask_composite_drawn = true;
       }
-      // A Luma replaced draw that isn't one of the other replaced passes (bloom, final) is a tonemap patched by the DXP recipe "Batman_TonemapClipHDR", which handles every tonemap variant (there is no HLSL tonemap).
-      // Keep this exclusion list in sync with the mod's non tonemap shader replacements.
-      // Only a patched draw right after the mask composite (the tonemap slot) counts, in case the recipe ever matches a non tonemap shader.
-      const bool is_patched_tonemap = is_custom_pass && game_device_data.mask_composite_drawn && !game_device_data.ui_phase && !original_shader_hashes.Contains(0x82CC606A, reshade::api::shader_stage::pixel) && !original_shader_hashes.Contains(0xECA88FA4, reshade::api::shader_stage::pixel) && !original_shader_hashes.Contains(0xB63CFF4E, reshade::api::shader_stage::pixel);
-      for (const uint32_t hash : ui_phase_start_pixel_shader_hashes)
+      // Check whether the currently bound pixel shader matched the tonemap DXP recipe right after the mask composite.
+      // Inspecting recipe_results directly avoids misclassifying other custom shaders (Bloom_Blur, Moon, Sky, AO, FX recipe) as a tonemap,
+      // and still detects the tonemap when TONEMAP_TYPE == 0 swapped the clone back to the original shader.
+      bool starts_ui_phase = false;
+#if LUMA_HAS_RECIPE_PROVIDERS
+      if (game_device_data.mask_composite_drawn && !game_device_data.ui_phase && cmd_list_data.pipeline_state_custom_pixel_shader.handle != 0 && cmd_list_data.custom_pixel_pipeline.patch_data)
       {
-         if (is_patched_tonemap || original_shader_hashes.Contains(hash, reshade::api::shader_stage::pixel))
+         constexpr uint32_t tonemap_recipe_hash = CompileTimeStringHash(kTonemapClipHDRRecipe);
+         for (const auto& result : cmd_list_data.custom_pixel_pipeline.patch_data->recipe_results)
          {
-            game_device_data.ui_scene_resource.reset();
-            game_device_data.ui_scene_resource = draw_targets.Color0Resource(native_device_context); // a new reference (the struct owns its own)
-            game_device_data.ui_phase = true;
-            return false; // The grade itself isn't redirected
+            if (result && result->recipe_hash == tonemap_recipe_hash)
+            {
+               starts_ui_phase = true;
+               break;
+            }
          }
+      }
+#endif
+      if (!starts_ui_phase)
+      {
+         for (const uint32_t hash : ui_phase_start_pixel_shader_hashes)
+         {
+            if (original_shader_hashes.Contains(hash, reshade::api::shader_stage::pixel))
+            {
+               starts_ui_phase = true;
+               break;
+            }
+         }
+      }
+      if (starts_ui_phase)
+      {
+         game_device_data.ui_scene_resource.reset();
+         game_device_data.ui_scene_resource = draw_targets.Color0Resource(native_device_context); // a new reference (the struct owns its own)
+         game_device_data.ui_phase = true;
+         return false; // The grade itself isn't redirected
       }
 
       // The final pass (copies the scene to the swapchain) isn't UI
@@ -820,9 +878,9 @@ public:
             if (rt.RenderTargetWriteMask & (D3D11_COLOR_WRITE_ENABLE_RED | D3D11_COLOR_WRITE_ENABLE_GREEN | D3D11_COLOR_WRITE_ENABLE_BLUE))
                rt.RenderTargetWriteMask = static_cast<UINT8>(rt.RenderTargetWriteMask | D3D11_COLOR_WRITE_ENABLE_ALPHA);
          }
-         else
+         else if (rt.RenderTargetWriteMask & (D3D11_COLOR_WRITE_ENABLE_RED | D3D11_COLOR_WRITE_ENABLE_GREEN | D3D11_COLOR_WRITE_ENABLE_BLUE))
          {
-            // Opaque UI: the alpha is written as one (from the blend factor, which is set to one for these draws)
+            // Opaque UI with color writes: write alpha as one (from the blend factor) so depth/stencil-only UI draws don't stamp opaque alpha
             rt.BlendEnable = TRUE;
             rt.SrcBlend = D3D11_BLEND_ONE;
             rt.DestBlend = D3D11_BLEND_ZERO;
@@ -855,11 +913,12 @@ public:
       return true;
    }
 
-   // Motion vectors step 1: copies the skinned vertices the skinning compute shader is about to overwrite (u0, still last frame's) into a buffer kept per u0
+   // Copies the skinned vertices the skinning compute shader is about to overwrite (u0, still last frame's) into a buffer kept per u0
    void CopySkinnedPreviousVertices(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data)
    {
       BatmanMotionVectors::CreatingOwnObjects creating_own_objects;
       auto& game_device_data = GetGameDeviceData(device_data);
+      game_device_data.DrainDestroyedSkinnedBuffers();
       const uint32_t frame = cb_luma_global_settings.FrameIndex;
       g_skin_dispatches_frame++;
 
@@ -882,6 +941,15 @@ public:
 
       auto [it, inserted] = game_device_data.skinned_previous.try_emplace(u0_buffer.get());
       BatmanTheTelltaleSeriesGameDeviceData::SkinnedPrevious& entry = it->second;
+      if (!inserted && entry.previous && entry.source == t1_resource.get() && entry.byte_width == desc.ByteWidth && entry.last_frame == frame)
+      {
+         // Same buffer + source dispatched again this frame: keep the snapshot captured before the first dispatch
+         if (entry.previous_valid)
+            g_skin_prev_valid_frame++;
+         else
+            g_skin_prev_invalid_frame++;
+         return;
+      }
       bool valid = !inserted && entry.previous && entry.source == t1_resource.get() && entry.byte_width == desc.ByteWidth && entry.last_frame == frame - 1;
 
       if (!entry.previous || entry.byte_width != desc.ByteWidth)
@@ -931,7 +999,7 @@ public:
       bool ui_drawn = false;
       {
          const BatmanPerf::Scope perf(BatmanPerf::UI);
-         ui_drawn = TryDrawUIOnUITexture(native_device, native_device_context, device_data, draw_targets, stages, original_shader_hashes, is_custom_pass, original_draw_dispatch_func);
+         ui_drawn = TryDrawUIOnUITexture(native_device, native_device_context, cmd_list_data, device_data, draw_targets, stages, original_shader_hashes, is_custom_pass, original_draw_dispatch_func);
       }
       if (ui_drawn)
          return DrawOrDispatchOverrideType::Replaced;
@@ -1581,6 +1649,7 @@ public:
       D3D11_VIEWPORT ao_scaled_viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
       UINT ao_viewport_count = 0;
       bool ao_draw = false;
+      bool is_ao_pass = false;
       if (is_graphics_draw && render_scale_pre_upscaler)
       {
          uint32_t ao_hash = 0;
@@ -1592,6 +1661,7 @@ public:
                break;
             }
          }
+         is_ao_pass = ao_hash != 0;
          if (ao_hash != 0 && !is_custom_pass)
          {
             // The replacement didn't run (it failed to compile / load): the vanilla shader would read unscaled UVs, so the draw stays at full size
@@ -1639,6 +1709,27 @@ public:
                {
                   t_ao_uv_max[0] = (float(RenderScaledExtent(source_desc.Width, g_render_scale_x)) - 0.5f) / float(source_desc.Width);
                   t_ao_uv_max[1] = (float(RenderScaledExtent(source_desc.Height, g_render_scale_y)) - 0.5f) / float(source_desc.Height);
+               }
+               // AO_0xDB98E602 reads both quarter-res depth (t0) and full-res normals (t1) with RenderUVMax:
+               // clamp to the tighter of both sub-rects so t1 never samples past its last rendered texel.
+               if (ao_hash == 0xDB98E602)
+               {
+                  ComPtr<ID3D11ShaderResourceView> t1_srv;
+                  native_device_context->PSGetShaderResources(1, 1, t1_srv.put());
+                  ComPtr<ID3D11Resource> t1_resource;
+                  ComPtr<ID3D11Texture2D> t1_texture;
+                  if (t1_srv)
+                     t1_srv->GetResource(t1_resource.put());
+                  if (t1_resource && SUCCEEDED(t1_resource->QueryInterface(IID_PPV_ARGS(t1_texture.put()))))
+                  {
+                     D3D11_TEXTURE2D_DESC t1_desc = {};
+                     t1_texture->GetDesc(&t1_desc);
+                     if (t1_desc.Width > 0 && t1_desc.Height > 0)
+                     {
+                        t_ao_uv_max[0] = (std::min)(t_ao_uv_max[0], (float(RenderScaledExtent(t1_desc.Width, g_render_scale_x)) - 0.5f) / float(t1_desc.Width));
+                        t_ao_uv_max[1] = (std::min)(t_ao_uv_max[1], (float(RenderScaledExtent(t1_desc.Height, g_render_scale_y)) - 0.5f) / float(t1_desc.Height));
+                     }
+                  }
                }
                // The hole fill reads the tiled atlas, not a screen image: a sub-rect clamp of the whole atlas would be wrong
                if (ao_hash == 0xC2F42A51)
@@ -1733,7 +1824,7 @@ public:
       }
       const bool apply_render_scale = g_render_scale_active && g_pre_upscaler_phase && (scene_draw || depth_only_draw || scene_sprite_draw);
       // An unknown pre-upscaler pass: drawn into a target that isn't the output's size, and not a pass above. At full size it would cover the sub-rect (a dev counter and a one time log)
-      if (is_draw && render_scale_pre_upscaler && !scene_draw && !offscreen_view_draw && !depth_only_draw && !scene_sprite_draw && !original_shader_hashes.Contains(0x82CC606A, reshade::api::shader_stage::pixel) && !original_shader_hashes.Contains(0x1AD1137A, reshade::api::shader_stage::pixel))
+      if (is_draw && render_scale_pre_upscaler && !is_ao_pass && !scene_draw && !offscreen_view_draw && !depth_only_draw && !scene_sprite_draw && !original_shader_hashes.Contains(0x82CC606A, reshade::api::shader_stage::pixel) && !original_shader_hashes.Contains(0x1AD1137A, reshade::api::shader_stage::pixel))
       {
          const D3D11_TEXTURE2D_DESC* color_desc = draw_targets.Color0Desc(native_device_context);
          if (color_desc && (color_desc->Width != UINT(device_data.output_resolution.x + 0.5f) || color_desc->Height != UINT(device_data.output_resolution.y + 0.5f)))
@@ -1741,8 +1832,7 @@ public:
             g_rs_unknown_prepasses_frame++;
             BatmanMotionVectors::LogOnce(reshade::log::level::info, std::format("Batman: render scale, pre-upscaler draw into a {}x{} target with PS 0x{:08X} (not an AO pass)", color_desc->Width, color_desc->Height, uint32_t(original_shader_hashes.pixel_shaders[0])));
          }
-         // The bloom prefilter (it triggers the upscaler below) isn't an unknown pass
-         else if (color_desc && !original_shader_hashes.Contains(0x82CC606A, reshade::api::shader_stage::pixel))
+         else if (color_desc)
          {
             g_rs_unknown_scene_rt_draws_frame++;
             BatmanMotionVectors::LogOnce(reshade::log::level::info, std::format("Batman: render scale, pre-upscaler draw into an output size target that isn't a scene / depth only / AO draw, PS 0x{:08X} (drawn full size over the sub-rect)", uint32_t(original_shader_hashes.pixel_shaders[0])));
@@ -1795,6 +1885,7 @@ public:
       // Motion vectors: the scene draw is drawn again with the motion vector shaders (b9 stays zero: the motion vectors are unjittered)
       if (is_draw && !offscreen_view_draw)
       {
+         game_device_data.DrainDestroyedSkinnedBuffers();
          const BatmanPerf::Scope perf(BatmanPerf::MotionVectors);
          if (BatmanMotionVectors::TryDraw(native_device, native_device_context, cmd_list_data, device_data, draw_targets, game_device_data.batman_mv, game_device_data.skinned_previous, original_shader_hashes, original_draw_dispatch_func))
             replaced = true;
@@ -2069,7 +2160,8 @@ public:
       g_dlss_draws_frame = 0;
       device_data.has_drawn_sr = false;
 
-      // Motion vectors step 1: drop the previous frame copies of skinning buffers not dispatched for 120 frames
+      // Drop previous frame copies of destroyed skinning buffers or buffers not dispatched for 120 frames
+      game_device_data.DrainDestroyedSkinnedBuffers();
       const uint32_t frame_now = cb_luma_global_settings.FrameIndex;
       for (auto skin_it = game_device_data.skinned_previous.begin(); skin_it != game_device_data.skinned_previous.end();)
       {

@@ -159,7 +159,7 @@ namespace DXBC
       while (i < tokens.size())
       {
          const D3D10_SB_OPCODE_TYPE opcode = DECODE_D3D10_SB_OPCODE_TYPE(tokens[i]);
-         const size_t length = (opcode == D3D10_SB_OPCODE_CUSTOMDATA ? (i + 1 < tokens.size() ? tokens[i + 1] : 0) : DECODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(tokens[i]));
+         const size_t length = (opcode == D3D10_SB_OPCODE_CUSTOMDATA ? (i + 1 < tokens.size() && tokens[i + 1] >= 2 ? tokens[i + 1] : 0) : DECODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(tokens[i]));
          if (length == 0 || i + length > tokens.size())
             return false;
          instructions->push_back({.begin = i, .length = length, .opcode = opcode});
@@ -276,7 +276,7 @@ namespace DXBC
          const Instruction& instruction = instructions[i];
          const size_t position = declarations.size();
          declarations.insert(declarations.end(), tokens.begin() + instruction.begin, tokens.begin() + instruction.begin + instruction.length);
-         if (instruction.opcode == D3D10_SB_OPCODE_DCL_TEMPS)
+         if (instruction.opcode == D3D10_SB_OPCODE_DCL_TEMPS && instruction.length >= 2)
          {
             *first_temp = declarations[position + 1];
             declarations[position + 1] += added_temps;

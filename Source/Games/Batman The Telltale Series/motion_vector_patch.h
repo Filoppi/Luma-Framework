@@ -273,17 +273,21 @@ namespace MotionVectorPatch
                added.assign(tokens.begin() + instruction.begin, tokens.begin() + instruction.begin + instruction.length);
                added[2] += layout.previous_resources_slot;
             }
-            else if (instruction.opcode == D3D10_SB_OPCODE_DCL_CONSTANT_BUFFER && instruction.length == 4 && layout.PreviousSlot(tokens[instruction.begin + 2]) != tokens[instruction.begin + 2])
+            else if (instruction.opcode == D3D10_SB_OPCODE_DCL_CONSTANT_BUFFER && instruction.length == 4)
             {
-               added.assign(tokens.begin() + instruction.begin, tokens.begin() + instruction.begin + instruction.length);
-               added[2] = layout.PreviousSlot(added[2]);
+               if (layout.PreviousSlot(tokens[instruction.begin + 2]) != tokens[instruction.begin + 2])
+               {
+                  added.assign(tokens.begin() + instruction.begin, tokens.begin() + instruction.begin + instruction.length);
+                  added[2] = layout.PreviousSlot(added[2]);
+               }
                if (i == object_index)
                {
                   // The jitter: one register, immediate indexing
+                  const size_t jitter_offset = added.size();
                   added.insert(added.end(), tokens.begin() + instruction.begin, tokens.begin() + instruction.begin + instruction.length);
-                  added[instruction.length] &= ~D3D10_SB_CONSTANT_BUFFER_ACCESS_PATTERN_MASK;
-                  added[instruction.length + 2] = layout.jitter_slot;
-                  added[instruction.length + 3] = 1;
+                  added[jitter_offset] &= ~D3D10_SB_CONSTANT_BUFFER_ACCESS_PATTERN_MASK;
+                  added[jitter_offset + 2] = layout.jitter_slot;
+                  added[jitter_offset + 3] = 1;
                }
             }
             if (i == last_output)
@@ -344,7 +348,7 @@ namespace MotionVectorPatch
                      uint32_t& index = body[offset + index_position - instruction.begin];
                      index = layout.PreviousSlot(index);
                   }
-                  else if (type == D3D10_SB_OPERAND_TYPE_CONSTANT_BUFFER && index_position != NO_INDEX && tokens[index_position] == layout.object_slot && DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(1, token) == D3D10_SB_OPERAND_INDEX_IMMEDIATE32)
+                  else if (type == D3D10_SB_OPERAND_TYPE_CONSTANT_BUFFER && DECODE_D3D10_SB_OPERAND_INDEX_DIMENSION(token) == D3D10_SB_OPERAND_INDEX_2D && index_position != NO_INDEX && tokens[index_position] == layout.object_slot && DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(1, token) == D3D10_SB_OPERAND_INDEX_IMMEDIATE32)
                   {
                      const uint32_t row = tokens[index_position + 1];
                      projects |= row >= layout.view_projection_row && row < layout.view_projection_row + 4;

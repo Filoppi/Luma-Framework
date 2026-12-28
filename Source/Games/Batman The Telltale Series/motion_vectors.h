@@ -10,6 +10,7 @@
 #include <format>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -98,8 +99,8 @@ namespace BatmanMotionVectors
 
    struct PatchedVertexShader
    {
-      ComPtr<ID3D11VertexShader> shader; // null if refused
-      std::vector<uint8_t> bytecode;     // the patched container (the input layouts are created against it)
+      ComPtr<ID3D11VertexShader> shader;                    // null if refused
+      std::shared_ptr<const std::vector<uint8_t>> bytecode; // the patched container (the input layouts are created against it)
       MotionVectorPatch::PreviousInputRedirect redirect;
    };
    struct PatchedPixelShader
@@ -133,6 +134,13 @@ namespace BatmanMotionVectors
          UINT source_input_slot = 0;          // the source element's InputSlot (read by TryDraw), valid when "augmented" is set
       };
       std::map<std::pair<ID3D11InputLayout*, uint32_t>, AugmentedLayout> input_layouts;
+      // Patched blend states for scene draws whose RT4 blend/write mask would block motion vector writes
+      struct MVBlendState
+      {
+         ComPtr<ID3D11BlendState> original;
+         ComPtr<ID3D11BlendState> patched;
+      };
+      std::unordered_map<ID3D11BlendState*, MVBlendState> mv_blend_states;
       // The pipeline capture (own mutex)
       Capture capture;
    };
@@ -275,26 +283,51 @@ namespace BatmanMotionVectors
       }
    };
 
-   // The target's size is the output's. Recreated on a size change, cleared (once per frame) by the caller.
-   // Whether the draw being recorded is a scene draw: RT0 at the output size and single sampled, no motion vector target, a depth stencil view with the depth test on.
-   // Its depth resource is returned in "depth". Same target test as "TryDraw()" (without its other refusals, e.g. blending, which only the motion vector draw has).
-   inline bool IsSceneDraw(ID3D11DeviceContext* native_device_context, DrawTargets& draw_targets, DeviceData& device_data, ComPtr<ID3D11Resource>& depth)
+   enum class SceneTargetStatus : uint8_t
    {
-      depth.reset();
+      NotScene,
+      NonSingleSampled,
+      Valid,
+   };
+
+   // Shared target check for scene draws: RT0 at output size, no target bound at or above kLayout.target_slot, depth stencil bound with depth test enabled.
+   inline SceneTargetStatus CheckSceneTargets(ID3D11DeviceContext* native_device_context, DrawTargets& draw_targets, DeviceData& device_data, UINT& width, UINT& height, ComPtr<ID3D11Resource>* depth_out = nullptr)
+   {
+      if (depth_out)
+         depth_out->reset();
       const NativeTargets& targets = draw_targets.Targets(native_device_context);
-      if (!targets.rtvs[0] || !targets.dsv || targets.rtvs[kLayout.target_slot])
-         return false;
+      if (!targets.rtvs[0] || !targets.dsv)
+         return SceneTargetStatus::NotScene;
+      for (UINT slot = kLayout.target_slot; slot < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; slot++)
+      {
+         if (targets.rtvs[slot])
+            return SceneTargetStatus::NotScene;
+      }
+      if (!draw_targets.DepthTestEnabled(native_device_context))
+         return SceneTargetStatus::NotScene;
       const D3D11_TEXTURE2D_DESC* color_desc = draw_targets.Color0Desc(native_device_context);
       if (!color_desc)
-         return false;
-      const UINT width = UINT(device_data.output_resolution.x + 0.5f);
-      const UINT height = UINT(device_data.output_resolution.y + 0.5f);
-      if (color_desc->Width != width || color_desc->Height != height || color_desc->SampleDesc.Count != 1 || color_desc->ArraySize != 1)
-         return false;
-      if (!draw_targets.DepthTestEnabled(native_device_context))
-         return false;
-      targets.dsv->GetResource(depth.put());
-      return depth.get() != nullptr;
+         return SceneTargetStatus::NotScene;
+      width = UINT(device_data.output_resolution.x + 0.5f);
+      height = UINT(device_data.output_resolution.y + 0.5f);
+      if (color_desc->Width != width || color_desc->Height != height)
+         return SceneTargetStatus::NotScene;
+      if (color_desc->SampleDesc.Count != 1 || color_desc->ArraySize != 1)
+         return SceneTargetStatus::NonSingleSampled;
+      if (depth_out)
+      {
+         targets.dsv->GetResource(depth_out->put());
+         if (!depth_out->get())
+            return SceneTargetStatus::NotScene;
+      }
+      return SceneTargetStatus::Valid;
+   }
+
+   // Whether the draw being recorded is a scene draw; returns its depth resource in "depth".
+   inline bool IsSceneDraw(ID3D11DeviceContext* native_device_context, DrawTargets& draw_targets, DeviceData& device_data, ComPtr<ID3D11Resource>& depth)
+   {
+      UINT width = 0, height = 0;
+      return CheckSceneTargets(native_device_context, draw_targets, device_data, width, height, std::addressof(depth)) == SceneTargetStatus::Valid;
    }
 
    inline bool EnsureTarget(ID3D11Device* device, State& state, UINT width, UINT height)
@@ -397,8 +430,8 @@ namespace BatmanMotionVectors
       return false;
    }
 
-   // The patched vertex shader of a hash (lazily, once), refused ones are kept as null
-   inline const PatchedVertexShader& GetVertexShader(ID3D11Device* device, DeviceData& device_data, State& state, reshade::api::pipeline pipeline, uint32_t hash)
+   // The patched vertex shader of a hash (lazily, once), refused ones are kept as null. Returned by value so callers never hold a map reference across locks.
+   inline PatchedVertexShader GetVertexShader(ID3D11Device* device, DeviceData& device_data, State& state, reshade::api::pipeline pipeline, uint32_t hash)
    {
       const CreatingOwnObjects creating_own_objects; // the D3D objects below are the mod's (see "g_creating_own_objects")
       {
@@ -408,19 +441,24 @@ namespace BatmanMotionVectors
       }
       PatchedVertexShader patched;
       std::string error = "no bytecode";
+      std::vector<uint8_t> bytecode;
       {
          const std::shared_lock lock(s_mutex_generic);
          std::vector<uint8_t> original;
          if (FindPipelineBytecode(device_data, state, pipeline, original))
-            patched.bytecode = MotionVectorPatch::PatchVertexShader(original.data(), original.size(), kLayout, &error, &patched.redirect);
+            bytecode = MotionVectorPatch::PatchVertexShader(original.data(), original.size(), kLayout, &error, &patched.redirect);
       }
-      if (!patched.bytecode.empty())
+      if (!bytecode.empty())
       {
-         if (FAILED(device->CreateVertexShader(patched.bytecode.data(), patched.bytecode.size(), nullptr, patched.shader.put())))
+         if (FAILED(device->CreateVertexShader(bytecode.data(), bytecode.size(), nullptr, patched.shader.put())))
          {
             error = "create";
             patched.shader.reset();
-            patched.bytecode.clear();
+            bytecode.clear();
+         }
+         else
+         {
+            patched.bytecode = std::make_shared<const std::vector<uint8_t>>(std::move(bytecode));
          }
       }
       if (!patched.shader.get())
@@ -432,8 +470,8 @@ namespace BatmanMotionVectors
       return state.vertex_shaders.try_emplace(hash, std::move(patched)).first->second;
    }
 
-   // The patched pixel shader of a hash (lazily, once), refused ones are kept as null
-   inline const PatchedPixelShader& GetPixelShader(ID3D11Device* device, DeviceData& device_data, State& state, reshade::api::pipeline pipeline, uint32_t hash)
+   // The patched pixel shader of a hash (lazily, once), refused ones are kept as null. Returned by value so callers never hold a map reference across locks.
+   inline PatchedPixelShader GetPixelShader(ID3D11Device* device, DeviceData& device_data, State& state, reshade::api::pipeline pipeline, uint32_t hash)
    {
       const CreatingOwnObjects creating_own_objects; // the D3D objects below are the mod's (see "g_creating_own_objects")
       {
@@ -489,6 +527,8 @@ namespace BatmanMotionVectors
          if (const auto it = state.input_layouts.find(key); it != state.input_layouts.end())
             return it->second.augmented;
       }
+      if (!vertex.bytecode || vertex.bytecode->empty())
+         return {};
       // Format, offset and class of the redirected element, read from the previous frame's copy of the vertex buffer (slot 15)
       D3D11_INPUT_ELEMENT_DESC added = source;
       added.SemanticName = vertex.redirect.added_semantic.data();
@@ -497,7 +537,7 @@ namespace BatmanMotionVectors
       std::vector<D3D11_INPUT_ELEMENT_DESC> augmented_descs = descs;
       augmented_descs.push_back(added);
       ComPtr<ID3D11InputLayout> augmented;
-      if (FAILED(device->CreateInputLayout(augmented_descs.data(), UINT(augmented_descs.size()), vertex.bytecode.data(), vertex.bytecode.size(), augmented.put())))
+      if (FAILED(device->CreateInputLayout(augmented_descs.data(), UINT(augmented_descs.size()), vertex.bytecode->data(), vertex.bytecode->size(), augmented.put())))
       {
          LogOnce(reshade::log::level::warning, "Batman: motion vectors input layout refused");
          augmented.reset();
@@ -505,6 +545,32 @@ namespace BatmanMotionVectors
       const std::lock_guard lock(state.mutex);
       state.input_layouts.try_emplace(key, State::AugmentedLayout{original, augmented, source.InputSlot});
       return augmented;
+   }
+
+   // Cached blend state clone with RT kLayout.target_slot forced to opaque RG writes (leaves all other targets unchanged)
+   inline ComPtr<ID3D11BlendState> GetMVBlendState(ID3D11Device* device, State& state, const ComPtr<ID3D11BlendState>& original, const D3D11_BLEND_DESC& original_desc)
+   {
+      const CreatingOwnObjects creating_own_objects;
+      {
+         const std::lock_guard lock(state.mutex);
+         if (const auto it = state.mv_blend_states.find(original.get()); it != state.mv_blend_states.end())
+            return it->second.patched;
+      }
+      D3D11_BLEND_DESC desc = original_desc;
+      if (!desc.IndependentBlendEnable)
+      {
+         for (UINT i = 1; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++)
+            desc.RenderTarget[i] = desc.RenderTarget[0];
+         desc.IndependentBlendEnable = TRUE;
+      }
+      D3D11_RENDER_TARGET_BLEND_DESC& mv_rt = desc.RenderTarget[kLayout.target_slot];
+      mv_rt.BlendEnable = FALSE;
+      mv_rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_RED | D3D11_COLOR_WRITE_ENABLE_GREEN;
+      ComPtr<ID3D11BlendState> patched;
+      if (FAILED(device->CreateBlendState(&desc, patched.put())))
+         return {};
+      const std::lock_guard lock(state.mutex);
+      return state.mv_blend_states.try_emplace(original.get(), State::MVBlendState{original, patched}).first->second.patched;
    }
 
    // The semantic name of an element (case insensitive, as DirectX matches them)
@@ -691,30 +757,17 @@ namespace BatmanMotionVectors
       if (!g_enable || !original_draw_dispatch_func || ConstantCapture::g_bloom_prefilter_seen || device_data.sr_type == SR::Type::None || device_data.sr_suppressed)
          return false;
 
-      // Scene target: RT0 at the output size with depth test on (a null depth state is the default one: depth on)
-      const NativeTargets& targets = draw_targets.Targets(native_device_context);
-      if (!targets.rtvs[0] || !targets.dsv)
+      // Scene target: RT0 at output size, single sampled, no target at or above kLayout.target_slot, depth test on
+      UINT width = 0, height = 0;
+      const SceneTargetStatus target_status = CheckSceneTargets(native_device_context, draw_targets, device_data, width, height);
+      if (target_status == SceneTargetStatus::NotScene)
          return false;
-      for (UINT slot = kLayout.target_slot; slot < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; slot++)
-      {
-         if (targets.rtvs[slot])
-            return false;
-      }
-      if (!draw_targets.DepthTestEnabled(native_device_context))
-         return false;
-
-      const D3D11_TEXTURE2D_DESC* color_desc = draw_targets.Color0Desc(native_device_context);
-      if (!color_desc)
-         return false;
-      const UINT width = UINT(device_data.output_resolution.x + 0.5f);
-      const UINT height = UINT(device_data.output_resolution.y + 0.5f);
-      if (color_desc->Width != width || color_desc->Height != height)
-         return false;
-      if (color_desc->SampleDesc.Count != 1 || color_desc->ArraySize != 1)
+      if (target_status == SceneTargetStatus::NonSingleSampled)
       {
          g_refused_target_frame++;
          return false;
       }
+      const NativeTargets& targets = draw_targets.Targets(native_device_context);
 
       // The target is cleared at the first scene draw of the frame (its creation holds no lock, the flag is read under the lock)
       if (!EnsureTarget(native_device, state, width, height))
@@ -731,19 +784,32 @@ namespace BatmanMotionVectors
          native_device_context->ClearRenderTargetView(state.rtv.get(), sentinel);
       }
 
-      // Opaque scene draws only
+      // Opaque scene draws only (refuse blended RT0 or color-write-disabled RT0); ensure RT4 writes RG without blending
       ComPtr<ID3D11BlendState> blend_state;
       FLOAT blend_factor[4] = {};
       UINT sample_mask = 0;
       native_device_context->OMGetBlendState(blend_state.put(), blend_factor, &sample_mask);
+      ComPtr<ID3D11BlendState> mv_blend_state;
       if (blend_state.get())
       {
          D3D11_BLEND_DESC blend_desc = {};
          blend_state->GetDesc(&blend_desc);
-         if (blend_desc.RenderTarget[0].BlendEnable)
+         const UINT8 rt0_rgb = D3D11_COLOR_WRITE_ENABLE_RED | D3D11_COLOR_WRITE_ENABLE_GREEN | D3D11_COLOR_WRITE_ENABLE_BLUE;
+         if (blend_desc.RenderTarget[0].BlendEnable || (blend_desc.RenderTarget[0].RenderTargetWriteMask & rt0_rgb) == 0)
          {
             g_refused_blend_frame++;
             return false;
+         }
+         const D3D11_RENDER_TARGET_BLEND_DESC& mv_rt = blend_desc.IndependentBlendEnable ? blend_desc.RenderTarget[kLayout.target_slot] : blend_desc.RenderTarget[0];
+         const UINT8 rg_mask = D3D11_COLOR_WRITE_ENABLE_RED | D3D11_COLOR_WRITE_ENABLE_GREEN;
+         if (mv_rt.BlendEnable || (mv_rt.RenderTargetWriteMask & rg_mask) != rg_mask)
+         {
+            mv_blend_state = GetMVBlendState(native_device, state, blend_state, blend_desc);
+            if (!mv_blend_state.get())
+            {
+               g_refused_blend_frame++;
+               return false;
+            }
          }
       }
 
@@ -756,8 +822,8 @@ namespace BatmanMotionVectors
          g_refused_shader_frame++;
          return false;
       }
-      const PatchedVertexShader& vertex = GetVertexShader(native_device, device_data, state, cmd_list_data.pipeline_state_original_vertex_shader, vertex_hash);
-      const PatchedPixelShader& pixel = GetPixelShader(native_device, device_data, state, cmd_list_data.pipeline_state_original_pixel_shader, pixel_hash);
+      const PatchedVertexShader vertex = GetVertexShader(native_device, device_data, state, cmd_list_data.pipeline_state_original_vertex_shader, vertex_hash);
+      const PatchedPixelShader pixel = GetPixelShader(native_device, device_data, state, cmd_list_data.pipeline_state_original_pixel_shader, pixel_hash);
       if (!vertex.shader.get() || !pixel.shader.get())
       {
          g_refused_shader_frame++;
@@ -944,10 +1010,15 @@ namespace BatmanMotionVectors
             g_skinned_prev_bound_frame++;
       }
 
+      if (mv_blend_state.get())
+         native_device_context->OMSetBlendState(mv_blend_state.get(), blend_factor, sample_mask);
+
       (*original_draw_dispatch_func)();
       g_drawn_frame++;
 
-      // Restored: the targets, the shaders, the input layout, VB 15 and the constant buffers 9-13
+      // Restored: the targets, blend state, shaders, input layout, VB 15 and constant buffers 9-13
+      if (mv_blend_state.get())
+         native_device_context->OMSetBlendState(blend_state.get(), blend_factor, sample_mask);
       native_device_context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, targets.rtvs, targets.dsv);
       native_device_context->VSSetShader(saved_vertex_shader.get(), nullptr, 0);
       native_device_context->PSSetShader(saved_pixel_shader.get(), nullptr, 0);
@@ -1026,8 +1097,6 @@ namespace BatmanMotionVectors
    // "destroy_pipeline" (all builds): forgets the elements and the bytecode of a destroyed pipeline (its address can come back)
    inline void OnDestroyPipelineInputLayout(State& state, reshade::api::pipeline pipeline)
    {
-      if (g_creating_own_objects)
-         return;
       const std::lock_guard lock(state.capture.mutex);
       state.capture.input_layout_elements.erase(reinterpret_cast<ID3D11InputLayout*>(uintptr_t(pipeline.handle)));
       state.capture.pipeline_bytecode.erase(pipeline.handle);

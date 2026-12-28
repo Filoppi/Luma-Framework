@@ -60,10 +60,12 @@ namespace BatmanPrepassFamily
          bool has_position = false, has_constants = false;
          DXBC::WalkOperands(tokens, mul, [&](size_t token_position, size_t first_index_position)
             {
-               const D3D10_SB_OPERAND_TYPE type = DECODE_D3D10_SB_OPERAND_TYPE(tokens[token_position]);
-               if (type == D3D10_SB_OPERAND_TYPE_INPUT && first_index_position != DXBC::NO_INDEX)
+               const uint32_t op_token = tokens[token_position];
+               const D3D10_SB_OPERAND_TYPE type = DECODE_D3D10_SB_OPERAND_TYPE(op_token);
+               const uint32_t dim = DECODE_D3D10_SB_OPERAND_INDEX_DIMENSION(op_token);
+               if (type == D3D10_SB_OPERAND_TYPE_INPUT && dim == D3D10_SB_OPERAND_INDEX_1D && first_index_position != DXBC::NO_INDEX && DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(0, op_token) == D3D10_SB_OPERAND_INDEX_IMMEDIATE32)
                   has_position |= int64_t(tokens[first_index_position]) == position_register;
-               else if (type == D3D10_SB_OPERAND_TYPE_CONSTANT_BUFFER && first_index_position != DXBC::NO_INDEX && first_index_position + 1 < tokens.size())
+               else if (type == D3D10_SB_OPERAND_TYPE_CONSTANT_BUFFER && dim == D3D10_SB_OPERAND_INDEX_2D && first_index_position != DXBC::NO_INDEX && first_index_position + 1 < tokens.size() && DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(0, op_token) == D3D10_SB_OPERAND_INDEX_IMMEDIATE32 && DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(1, op_token) == D3D10_SB_OPERAND_INDEX_IMMEDIATE32)
                   has_constants |= tokens[first_index_position] == kInvSizeConstantBuffer && tokens[first_index_position + 1] == kInvSizeConstantRow;
                return true; });
          if (!has_position || !has_constants)
