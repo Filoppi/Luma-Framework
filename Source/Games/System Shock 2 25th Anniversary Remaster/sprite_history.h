@@ -60,10 +60,16 @@ namespace SS2SpriteHistory
 
       struct GroupKeyHash
       {
-         size_t operator()(const GroupKey& key) const noexcept { return std::hash<uint64_t>()(static_cast<uint64_t>(key.first) * 0x9E3779B97F4A7C15ull ^ static_cast<uint64_t>(static_cast<uint32_t>(key.second))); }
+         size_t operator()(const GroupKey& key) const noexcept
+         {
+            return std::hash<uint64_t>()(static_cast<uint64_t>(key.first) * 0x9E3779B97F4A7C15ull ^ static_cast<uint64_t>(static_cast<uint32_t>(key.second)));
+         }
       };
 
-      inline uint64_t BitmapKey(int32_t object, uint32_t order) { return (static_cast<uint64_t>(static_cast<uint32_t>(object)) << 32) | order; }
+      inline uint64_t BitmapKey(int32_t object, uint32_t order)
+      {
+         return (static_cast<uint64_t>(static_cast<uint32_t>(object)) << 32) | order;
+      }
 
       struct SlotSet
       {
@@ -153,7 +159,10 @@ namespace SS2SpriteHistory
       inline std::atomic<int64_t> frame_atomic = 0;
       inline std::atomic<int64_t> last_wanted_frame = -1000000;
       inline std::atomic<bool> upload_skipped_inactive = false;
-      inline bool IsActive() { return frame_atomic.load(std::memory_order_relaxed) - last_wanted_frame.load(std::memory_order_relaxed) <= kWantedGraceFrames; }
+      inline bool IsActive()
+      {
+         return frame_atomic.load(std::memory_order_relaxed) - last_wanted_frame.load(std::memory_order_relaxed) <= kWantedGraceFrames;
+      }
 
       inline std::vector<BitmapRecord> bitmaps;
       inline std::unordered_map<int32_t, uint32_t> bitmap_orders;
@@ -391,7 +400,8 @@ namespace SS2SpriteHistory
          const size_t n = indices != nullptr ? indices->size() : all_quads.size();
          if (n < 3)
             return false;
-         const auto quad_at = [&](size_t k) -> const Quad& { return all_quads[indices != nullptr ? (*indices)[k] : k]; };
+         const auto quad_at = [&](size_t k) -> const Quad&
+         { return all_quads[indices != nullptr ? (*indices)[k] : k]; };
          double pc[3] = {}, cc[3] = {};
          for (size_t k = 0; k < n; k++)
          {
@@ -407,8 +417,8 @@ namespace SS2SpriteHistory
             pc[c] /= static_cast<double>(n);
             cc[c] /= static_cast<double>(n);
          }
-         double s[9] = {};    // sum (p - pc) (c - cc)^T
-         double cov[9] = {};  // sum (p - pc) (p - pc)^T
+         double s[9] = {};   // sum (p - pc) (c - cc)^T
+         double cov[9] = {}; // sum (p - pc) (p - pc)^T
          for (size_t k = 0; k < n; k++)
          {
             const Quad& q = quad_at(k);
@@ -431,10 +441,10 @@ namespace SS2SpriteHistory
                return false;
          }
          const double sxx = s[0], sxy = s[1], sxz = s[2], syx = s[3], syy = s[4], syz = s[5], szx = s[6], szy = s[7], szz = s[8];
-         double nm[16] = {sxx + syy + szz, syz - szy,        szx - sxz,         sxy - syx,
-                          syz - szy,       sxx - syy - szz,  sxy + syx,         szx + sxz,
-                          szx - sxz,       sxy + syx,       -sxx + syy - szz,   syz + szy,
-                          sxy - syx,       szx + sxz,        syz + szy,        -sxx - syy + szz};
+         double nm[16] = {sxx + syy + szz, syz - szy, szx - sxz, sxy - syx,
+            syz - szy, sxx - syy - szz, sxy + syx, szx + sxz,
+            szx - sxz, sxy + syx, -sxx + syy - szz, syz + szy,
+            sxy - syx, szx + sxz, syz + szy, -sxx - syy + szz};
          double w[4], v[16];
          JacobiEigen<4>(nm, w, v);
          int best = 0;
@@ -562,8 +572,8 @@ namespace SS2SpriteHistory
          }
          const double angle = RotationDegrees(fit);
          reshade::log::message(reshade::log::level::info, std::format("[SS2 Sprite Diag] group P=0x{:X} obj={} type[4C]={} motion[50]={} launch[54]={} byte[F1]={} live[68]={} start={} quads={} fit={} residual={:.5f} angle={:.2f}deg t=({:.4f},{:.4f},{:.4f})",
-                                                                      group.group, group.object, diag.render_type, diag.motion, diag.launch, diag.byte_f1, diag.live, group.start, quads.size(), state, residual, angle, fit.t[0], fit.t[1], fit.t[2])
-                                                                 .c_str());
+                                                             group.group, group.object, diag.render_type, diag.motion, diag.launch, diag.byte_f1, diag.live, group.start, quads.size(), state, residual, angle, fit.t[0], fit.t[1], fit.t[2])
+                                                             .c_str());
          const size_t picks[4] = {0, 1, 2, quads.size() - 1};
          for (size_t n = 0; n < 4; n++)
          {
@@ -582,13 +592,13 @@ namespace SS2SpriteHistory
                for (int c = 0; c < 3; c++)
                   vel[c] = group.vel[static_cast<size_t>(quad.slot) * 3 + c];
             reshade::log::message(reshade::log::level::info, std::format("[SS2 Sprite Diag]  quad {} slot={} vstart={}{} centre=({:.4f},{:.4f},{:.4f}) pos=({:.4f},{:.4f},{:.4f}) vel=({:.4f},{:.4f},{:.4f}) fitres={:.5f}",
-                                                                          j, quad.slot, quad.start, corners, quad.centre[0], quad.centre[1], quad.centre[2], quad.local[0], quad.local[1], quad.local[2], vel[0], vel[1], vel[2],
-                                                                          [&]
-                                                                          {
-                                                                             const Vec3 fitted = ApplyRigid(fit, quad.local);
-                                                                             return std::sqrt(std::pow(fitted[0] - quad.centre[0], 2.f) + std::pow(fitted[1] - quad.centre[1], 2.f) + std::pow(fitted[2] - quad.centre[2], 2.f));
-                                                                          }())
-                                                                     .c_str());
+                                                                j, quad.slot, quad.start, corners, quad.centre[0], quad.centre[1], quad.centre[2], quad.local[0], quad.local[1], quad.local[2], vel[0], vel[1], vel[2],
+                                                                [&]
+                                                                {
+                                                                   const Vec3 fitted = ApplyRigid(fit, quad.local);
+                                                                   return std::sqrt(std::pow(fitted[0] - quad.centre[0], 2.f) + std::pow(fitted[1] - quad.centre[1], 2.f) + std::pow(fitted[2] - quad.centre[2], 2.f));
+                                                                }())
+                                                                .c_str());
          }
       }
 #endif
@@ -662,7 +672,8 @@ namespace SS2SpriteHistory
             const uint32_t live = static_cast<uint32_t>(group.live);
             const std::vector<float>& positions_copy = group.pos;
             const std::vector<float>& velocities_copy = group.vel;
-            const auto no_history = [&](uint32_t slot) { return group.relaunched.Contains(slot) || static_cast<int32_t>(slot) >= group.prev_live; };
+            const auto no_history = [&](uint32_t slot)
+            { return group.relaunched.Contains(slot) || static_cast<int32_t>(slot) >= group.prev_live; };
 
             const std::vector<int32_t>* list = nullptr;
             if (group.render_type == kRenderTypeIndexed)
@@ -693,7 +704,7 @@ namespace SS2SpriteHistory
                   SafeReadGroupDiag(group.group, header);
                   const auto upd = diag_updates.find(group.group);
                   text = std::format("[SS2 Particle Diag] P=0x{:X} obj={} motion[50]={} launch[54]={} dt={:.6f}s ms={} updates={} dtsum={:.6f} life_ok={}", group.group, group.object, header.motion, header.launch, dt,
-                                     static_cast<int32_t>(dt * 1000.f), upd != diag_updates.end() ? upd->second.first : 0u, upd != diag_updates.end() ? upd->second.second : 0.0, have_life);
+                     static_cast<int32_t>(dt * 1000.f), upd != diag_updates.end() ? upd->second.first : 0u, upd != diag_updates.end() ? upd->second.second : 0.0, have_life);
                }
                for (uint32_t s = 0; s < 10; s++)
                {
@@ -714,7 +725,7 @@ namespace SS2SpriteHistory
                         last = std::format(" life_last={} pos_last=({:.4f},{:.4f},{:.4f}) err={:.4f}", old->second.life, q[0], q[1], q[2], err);
                      }
                      text += std::format(" | s{} reL={} life={} pos=({:.4f},{:.4f},{:.4f}) vel=({:.4f},{:.4f},{:.4f}) prev=({:.4f},{:.4f},{:.4f}){}", s, no_history(s) ? 1 : 0, life[s], p[0], p[1], p[2], v[0], v[1], v[2],
-                                         rw[0], rw[1], rw[2], last);
+                        rw[0], rw[1], rw[2], last);
                   }
                   diag_slots[slot_key] = SlotDiag{{p[0], p[1], p[2]}, life[s]};
                }
@@ -956,8 +967,14 @@ namespace SS2SpriteHistory
       struct ObjectScope
       {
          int32_t saved;
-         explicit ObjectScope(int32_t object) : saved(current_object) { current_object = object; }
-         ~ObjectScope() { current_object = saved; }
+         explicit ObjectScope(int32_t object) : saved(current_object)
+         {
+            current_object = object;
+         }
+         ~ObjectScope()
+         {
+            current_object = saved;
+         }
       };
 
       inline uint64_t DispatchDetour(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
@@ -1172,10 +1189,13 @@ namespace SS2SpriteHistory
       if (Detail::frame % 60 == 0)
       {
          const int64_t oldest = static_cast<int64_t>(Detail::frame) - Detail::kMaxGroupAgeFrames;
-         std::erase_if(Detail::begin_info, [&](const auto& entry) { return entry.second.frame < oldest; });
-         std::erase_if(Detail::accums, [&](const auto& entry) { return entry.second.last_touched < oldest; });
+         std::erase_if(Detail::begin_info, [&](const auto& entry)
+            { return entry.second.frame < oldest; });
+         std::erase_if(Detail::accums, [&](const auto& entry)
+            { return entry.second.last_touched < oldest; });
 #if DEVELOPMENT
-         std::erase_if(Detail::diag_slots, [&](const auto& entry) { return !Detail::live_previous.contains(entry.first.first) && !Detail::live_current.contains(entry.first.first); });
+         std::erase_if(Detail::diag_slots, [&](const auto& entry)
+            { return !Detail::live_previous.contains(entry.first.first) && !Detail::live_current.contains(entry.first.first); });
 #endif
       }
       Detail::uploads_this_frame = 0;
@@ -1212,7 +1232,7 @@ namespace SS2SpriteHistory
       if (Detail::frame % 300 == 0)
       {
          Detail::Log(reshade::log::level::info, std::format("vertices {}, bitmaps {} (history {}), groups {}, particles {}, relaunched {}, fit bad {}, outliers {}, gt samples {} mean {} max {} (1/1000)", g_vertices_last_frame, g_bitmaps_last_frame,
-                                                            g_bitmaps_history_last_frame, g_groups_last_frame, g_particles_last_frame, g_relaunched_last_frame, g_fit_bad_last_frame, g_outliers_last_frame, g_gt_samples_last_frame, g_gt_mean_milli_last_frame, g_gt_max_milli_last_frame));
+                                                   g_bitmaps_history_last_frame, g_groups_last_frame, g_particles_last_frame, g_relaunched_last_frame, g_fit_bad_last_frame, g_outliers_last_frame, g_gt_samples_last_frame, g_gt_mean_milli_last_frame, g_gt_max_milli_last_frame));
       }
 #endif
    }
@@ -1253,12 +1273,27 @@ namespace SS2SpriteHistory
 
 #else
 
-   inline void Install() {}
-   inline void OnFramePresented(SS2MotionHistory::DeviceState* = nullptr) {}
-   inline void NoteWanted() {}
-   inline bool GetPrevPositions(std::vector<float>&, uint32_t&, uint64_t&) { return false; }
-   inline bool PeekPrevPositionCount(uint32_t&) { return false; }
-   inline bool CopyPrevPositions(void*, uint32_t) { return false; }
+   inline void Install()
+   {
+   }
+   inline void OnFramePresented(SS2MotionHistory::DeviceState* = nullptr)
+   {
+   }
+   inline void NoteWanted()
+   {
+   }
+   inline bool GetPrevPositions(std::vector<float>&, uint32_t&, uint64_t&)
+   {
+      return false;
+   }
+   inline bool PeekPrevPositionCount(uint32_t&)
+   {
+      return false;
+   }
+   inline bool CopyPrevPositions(void*, uint32_t)
+   {
+      return false;
+   }
 
 #endif
 } // namespace SS2SpriteHistory

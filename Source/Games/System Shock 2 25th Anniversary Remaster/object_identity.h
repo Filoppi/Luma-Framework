@@ -168,7 +168,8 @@ namespace SS2ObjectIdentity
 
             if (previous != nullptr)
             {
-               const auto it = std::lower_bound(previous->begin(), previous->end(), key, [](const std::pair<Key, int32_t>& item, const Key& k) { return item.first < k; });
+               const auto it = std::lower_bound(previous->begin(), previous->end(), key, [](const std::pair<Key, int32_t>& item, const Key& k)
+                  { return item.first < k; });
                if (it != previous->end() && it->first == key)
                {
                   remap[command] = it->second;
@@ -178,7 +179,8 @@ namespace SS2ObjectIdentity
             }
             ++no_history;
          }
-         std::sort(snapshot.begin(), snapshot.end(), [](const std::pair<Key, int32_t>& a, const std::pair<Key, int32_t>& b) { return a.first < b.first; });
+         std::sort(snapshot.begin(), snapshot.end(), [](const std::pair<Key, int32_t>& a, const std::pair<Key, int32_t>& b)
+            { return a.first < b.first; });
          renderer.objects += header.count;
       }
 
@@ -346,8 +348,8 @@ namespace SS2ObjectIdentity
       if (++Detail::frame % 300 == 0)
       {
          Detail::Log(reshade::log::level::info, std::format("uploads MD {} MM {}, objects MD {} MM {}, matched {}, no history {}, dupes {}, invalid {}, unknown this {}",
-                                                            g_uploads_last_frame[0], g_uploads_last_frame[1], g_objects_last_frame[0], g_objects_last_frame[1], g_matched_last_frame,
-                                                            g_no_history_last_frame, g_dupes_last_frame, g_invalid_last_frame, g_unknown_this_last_frame));
+                                                   g_uploads_last_frame[0], g_uploads_last_frame[1], g_objects_last_frame[0], g_objects_last_frame[1], g_matched_last_frame,
+                                                   g_no_history_last_frame, g_dupes_last_frame, g_invalid_last_frame, g_unknown_this_last_frame));
       }
 #endif
       Detail::matched = Detail::no_history = Detail::dupes = Detail::invalid = Detail::unknown_this = 0;
@@ -368,9 +370,16 @@ namespace SS2ObjectIdentity
 
 #else
 
-   inline void Install() {}
-   inline void OnFramePresented() {}
-   inline bool GetRemap(int, uint32_t, std::vector<int32_t>&) { return false; }
+   inline void Install()
+   {
+   }
+   inline void OnFramePresented()
+   {
+   }
+   inline bool GetRemap(int, uint32_t, std::vector<int32_t>&)
+   {
+      return false;
+   }
 
 #endif
 } // namespace SS2ObjectIdentity

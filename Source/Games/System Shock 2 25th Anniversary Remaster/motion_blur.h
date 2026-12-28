@@ -43,11 +43,17 @@ namespace SS2MotionBlur
    {
       return g_frame_rate_independent ? (std::clamp)(float(kReferenceFrameTime / (std::max)(g_frame_time, 1e-5)), 0.25f, 8.f) : 1.f;
    }
-   inline float GetMaxRadiusPercent() { return (std::clamp)(g_max_radius, 2.f, 10.f); }
+   inline float GetMaxRadiusPercent()
+   {
+      return (std::clamp)(g_max_radius, 2.f, 10.f);
+   }
 
    inline std::atomic<bool> g_ran_this_frame = false;
 
-   inline bool IsActive() { return g_mode > 0; }
+   inline bool IsActive()
+   {
+      return g_mode > 0;
+   }
 
    struct Constants
    {
@@ -316,7 +322,7 @@ namespace SS2MotionBlur
          native_device_context->CSSetConstantBuffers(0, 1, &constants_buffer);
          native_device_context->CSSetSamplers(0, 1, &sampler);
 
-         auto dispatch = [&](int pass, [[maybe_unused]] const char* name, ID3D11ShaderResourceView* const (&srvs)[7], ID3D11UnorderedAccessView* uav, UINT groups_x, UINT groups_y)
+         auto dispatch = [&](int pass, [[maybe_unused]] const char* name, ID3D11ShaderResourceView* const(&srvs)[7], ID3D11UnorderedAccessView* uav, UINT groups_x, UINT groups_y)
          {
             native_device_context->CSSetShader(cs[pass], nullptr, 0);
             native_device_context->CSSetShaderResources(0, 7, srvs);

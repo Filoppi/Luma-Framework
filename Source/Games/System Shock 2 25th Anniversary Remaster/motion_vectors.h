@@ -67,7 +67,9 @@ namespace SS2MotionVectors
          uint32_t pass = g_pass.load();
          if (pass == 0 && g_before_pass_one_clear && IsActive())
             g_before_pass_one_clear(cmd_list, dsv);
-         while (pass < uint32_t(kMaxPasses - 1) && !g_pass.compare_exchange_weak(pass, pass + 1)) {}
+         while (pass < uint32_t(kMaxPasses - 1) && !g_pass.compare_exchange_weak(pass, pass + 1))
+         {
+         }
       }
       return false;
    }

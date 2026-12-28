@@ -16,7 +16,10 @@ namespace SS2SceneDepth
    inline std::atomic<bool> g_composited_this_frame = false;
    inline std::atomic<bool> g_mask_written_this_frame = false;
 
-   inline bool IsEnabled() { return g_requested.load(std::memory_order_relaxed) || g_toggle; }
+   inline bool IsEnabled()
+   {
+      return g_requested.load(std::memory_order_relaxed) || g_toggle;
+   }
 
    struct Constants
    {
@@ -237,7 +240,6 @@ namespace SS2SceneDepth
          native_device_context->CSSetUnorderedAccessViews(0, 2, null_uavs, nullptr);
          ID3D11ShaderResourceView* const null_srv = nullptr;
          native_device_context->CSSetShaderResources(0, 1, &null_srv);
-
       }
       g_mask_written_this_frame = write_mask;
       g_composited_this_frame = true;

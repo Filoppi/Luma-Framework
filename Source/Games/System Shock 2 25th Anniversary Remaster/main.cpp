@@ -111,7 +111,7 @@ struct SS2GameDeviceData final : public GameDeviceData
    ComPtr<ID3D11Texture2D> boost_mask_texture;
    ComPtr<ID3D11UnorderedAccessView> boost_mask_uav;
    ComPtr<ID3D11ShaderResourceView> boost_mask_srv;
-   uint64_t boost_mask_frame = UINT64_MAX;        // The frame it was cleared and written in
+   uint64_t boost_mask_frame = UINT64_MAX;     // The frame it was cleared and written in
    ComPtr<ID3D11Resource> scene_render_target; // The world shader's render target this frame (held: super resolution, motion blur and the warp test use it later in the frame), reset in "OnPresent()"
 };
 
@@ -149,7 +149,7 @@ namespace
    constexpr uint32_t dev_debug_show_boosts = 1u << 5;             // "SS2_DEBUG_SHOW_BOOSTS" in Includes/DevFlags.hlsl (also makes the boost mask be read)
 
    // The Dark material shaders (all replaced): world, lightmapped or unlit (bilinear and bicubic lightmap variants), and objects (plain and alpha tested)
-   constexpr uint32_t world_pixel_shader_hashes[] = {0x80336E8B, 0xA6CC80BC}; // shader_hash::world_lightmapped, world_lightmapped_bicubic
+   constexpr uint32_t world_pixel_shader_hashes[] = {0x80336E8B, 0xA6CC80BC};   // shader_hash::world_lightmapped, world_lightmapped_bicubic
    constexpr uint32_t objects_pixel_shader_hashes[] = {0xF9570072, 0xB93962EF}; // shader_hash::objects, objects_alpha_test
 
    // The game's shaders the draw logic and the dev shader names refer to, spelled once
@@ -745,8 +745,8 @@ public:
       default_luma_global_game_settings.LumaBloomIntensity = cb_luma_global_settings.GameSettings.LumaBloomIntensity = 1.f;
       default_luma_global_game_settings.LumaBloomThreshold = cb_luma_global_settings.GameSettings.LumaBloomThreshold = 0.45f; // The game's Dark bloom threshold (0.7, gamma space) in linear
 
-      default_user_settings.HDRLighting = user_settings.HDRLighting = 0.5f;                                         // The deepest lightmap disc centers up to ~1.51x (~2.5x brighter), see the slider's readout
-      default_user_settings.HDRReflections = user_settings.HDRReflections = 0.5f;                                   // Cube map reflections up to 2x
+      default_user_settings.HDRLighting = user_settings.HDRLighting = 0.5f;       // The deepest lightmap disc centers up to ~1.51x (~2.5x brighter), see the slider's readout
+      default_user_settings.HDRReflections = user_settings.HDRReflections = 0.5f; // Cube map reflections up to 2x
       default_luma_global_game_settings.PrismHighlights = cb_luma_global_settings.GameSettings.PrismHighlights = 1.f;
       default_luma_global_game_settings.PrismShadows = cb_luma_global_settings.GameSettings.PrismShadows = 0.72f;
       default_luma_global_game_settings.PrismShadowSoftness = cb_luma_global_settings.GameSettings.PrismShadowSoftness = 0.56f;
@@ -758,9 +758,9 @@ public:
       default_luma_global_game_settings.PrismFlare = cb_luma_global_settings.GameSettings.PrismFlare = 0.f;
       default_luma_global_game_settings.PrismWhiteClip = cb_luma_global_settings.GameSettings.PrismWhiteClip = 12.f; // Paper whites
       default_luma_global_game_settings.PrismGamutGuard = cb_luma_global_settings.GameSettings.PrismGamutGuard = 1.f;
-      default_luma_global_game_settings.PrismPrimaries = cb_luma_global_settings.GameSettings.PrismPrimaries = 0.f;   // SS2 (authored)
-      default_user_settings.EmissiveBrightness = user_settings.EmissiveBrightness = 1.f; // Vanilla
-      default_user_settings.EmissiveHighlights = user_settings.EmissiveHighlights = 4.f; // Measured with a shader test: corridor lamp panels ~690 nits median, ~1300 at the 90th percentile (203 nits paper white, no correction)
+      default_luma_global_game_settings.PrismPrimaries = cb_luma_global_settings.GameSettings.PrismPrimaries = 0.f; // SS2 (authored)
+      default_user_settings.EmissiveBrightness = user_settings.EmissiveBrightness = 1.f;                            // Vanilla
+      default_user_settings.EmissiveHighlights = user_settings.EmissiveHighlights = 4.f;                            // Measured with a shader test: corridor lamp panels ~690 nits median, ~1300 at the 90th percentile (203 nits paper white, no correction)
       // Set from the sliders every frame ("UpdateAppliedHighlightBoosts()"), scene referred (Prism maps them to the display)
       default_luma_global_game_settings.AppliedLightPoolBoost = cb_luma_global_settings.GameSettings.AppliedLightPoolBoost = 1.f;
       default_luma_global_game_settings.AppliedReflectionBoost = cb_luma_global_settings.GameSettings.AppliedReflectionBoost = 1.f;
@@ -816,23 +816,29 @@ public:
       Mcp::RegisterToggles({{"Scene Depth Composite", &SS2SceneDepth::g_toggle}});
       Mcp::RegisterToggles({{"Motion Blur Debug", &SS2MotionBlur::g_debug}});
       Mcp::RegisterCounters({{"mb.runs", &SS2MotionBlur::g_runs_last_frame}, {"mb.fps_factor_x100", &SS2MotionBlur::g_fps_factor_x100}});
-      Mcp::RegisterTextures({{"ss2.mb_velocity", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).motion_blur.velocity.get(); }}});
-      Mcp::RegisterTextures({{"ss2.mv_character_mask", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).motion_vectors.character_mask.get(); }}});
+      Mcp::RegisterTextures({{"ss2.mb_velocity", [](DeviceData& device_data) -> ID3D11DeviceChild*
+         { return GetGameDeviceData(device_data).motion_blur.velocity.get(); }}});
+      Mcp::RegisterTextures({{"ss2.mv_character_mask", [](DeviceData& device_data) -> ID3D11DeviceChild*
+         { return GetGameDeviceData(device_data).motion_vectors.character_mask.get(); }}});
       Mcp::RegisterToggles({{"SR Jitter Flip X", &SS2SR::g_flip_jitter_x}, {"SR Jitter Flip Y", &SS2SR::g_flip_jitter_y}, {"SR MV Flip X", &SS2SR::g_flip_mv_x}, {"SR MV Flip Y", &SS2SR::g_flip_mv_y}, {"SR Auto Exposure", &SS2SR::g_auto_exposure}});
       Mcp::RegisterCounters({{"sr.draws", &SS2SR::g_draws}, {"sr.resets", &SS2SR::g_resets}, {"sr.failures", &SS2SR::g_failures}});
       Mcp::RegisterCounters({{"depth.saved", &SS2SceneDepth::g_saved_last_frame}, {"depth.composited", &SS2SceneDepth::g_composited_last_frame}});
-      Mcp::RegisterTextures({{"ss2.scene_depth", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).scene_depth.world_depth.get(); }}}); // The pass composites in place on the world depth
+      Mcp::RegisterTextures({{"ss2.scene_depth", [](DeviceData& device_data) -> ID3D11DeviceChild*
+         { return GetGameDeviceData(device_data).scene_depth.world_depth.get(); }}}); // The pass composites in place on the world depth
       Mcp::RegisterToggles({{"MV Draws", &SS2MotionVectors::g_enable}, {"MV Fill", &SS2MotionFill::g_enable}, {"MV Force", &SS2MotionVectors::g_dev_force}, {"Sprite Diagnostics", &SS2SpriteHistory::g_diagnostics}});
       Mcp::RegisterCounters({{"mv.fill_runs", &SS2MotionFill::g_runs_last_frame}, {"mv.fill_at_clear", &SS2MotionFill::g_at_clear_last_frame}, {"mv.fill_at_prefilter", &SS2MotionFill::g_at_prefilter_last_frame}});
       Mcp::RegisterCounters({{"mv.drawn", &SS2MotionVectors::g_drawn_last_frame}, {"mv.no_object_history", &SS2MotionVectors::g_no_object_history_last_frame}, {"mv.refused_target", &SS2MotionVectors::g_refused_target_last_frame}, {"mv.refused_depth", &SS2MotionVectors::g_refused_depth_last_frame}, {"mv.drawn_blended", &SS2MotionVectors::g_drawn_blended_last_frame}, {"mv.blend_clones", &SS2MotionVectors::g_blend_clones}, {"mv.passes", &SS2MotionVectors::g_passes_last_frame}, {"mv.pass1_drawn", &SS2MotionVectors::g_pass1_drawn_last_frame}, {"mv.refused_not_custom", &SS2MotionVectors::g_refused_not_custom_last_frame}, {"mv.refused_mismatch", &SS2MotionVectors::g_refused_mismatch_last_frame}});
-      Mcp::RegisterTextures({{"ss2.mv", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).motion_vectors.texture.get(); }}});
+      Mcp::RegisterTextures({{"ss2.mv", [](DeviceData& device_data) -> ID3D11DeviceChild*
+         { return GetGameDeviceData(device_data).motion_vectors.texture.get(); }}});
       Mcp::RegisterToggles({{"MV Warp Test", &SS2MVWarpTest::g_enable}, {"MV Jitter", &SS2Jitter::g_toggle}});
       Mcp::RegisterCounters({{"jitter.patched_writes", &SS2Jitter::g_patched_writes_last_frame}, {"jitter.skipped_ortho", &SS2Jitter::g_skipped_ortho_last_frame}, {"jitter.index", &SS2Jitter::g_index_last_frame}});
       Mcp::RegisterToggles({{"Sprite MV", &SS2SpriteMotionVectors::g_enable}, {"Sprite MV Force", &SS2SpriteMotionVectors::g_force}, {"Sprite MV Strict Coverage", &SS2SpriteMotionVectors::g_strict_coverage}});
       Mcp::RegisterCounters({{"mv.sprite_eligible", &SS2SpriteMotionVectors::g_eligible_last_frame}, {"mv.sprite_drawn", &SS2SpriteMotionVectors::g_drawn_last_frame}, {"mv.sprite_no_history", &SS2SpriteMotionVectors::g_no_history_last_frame}, {"mv.sprite_refused_depth", &SS2SpriteMotionVectors::g_refused_depth_last_frame}});
       Mcp::RegisterCounters({{"mv.warp_runs", &SS2MVWarpTest::g_runs}});
-      Mcp::RegisterTextures({{"ss2.mv_object_motion", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).motion_fill.object_motion.get(); }}});
-      Mcp::RegisterTextures({{"ss2.mv_warp", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).mv_warp_test.output.get(); }}});
+      Mcp::RegisterTextures({{"ss2.mv_object_motion", [](DeviceData& device_data) -> ID3D11DeviceChild*
+         { return GetGameDeviceData(device_data).motion_fill.object_motion.get(); }}});
+      Mcp::RegisterTextures({{"ss2.mv_warp", [](DeviceData& device_data) -> ID3D11DeviceChild*
+         { return GetGameDeviceData(device_data).mv_warp_test.output.get(); }}});
       Mcp::RegisterCounters({{"mv.prev_valid_md", &SS2MotionHistory::g_prev_valid_last_frame[0]}, {"mv.prev_valid_mm", &SS2MotionHistory::g_prev_valid_last_frame[1]}, {"mv.remap_valid_md", &SS2MotionHistory::g_remap_valid_last_frame[0]}, {"mv.remap_valid_mm", &SS2MotionHistory::g_remap_valid_last_frame[1]}, {"mv.resized", &SS2MotionHistory::g_resized_last_frame}, {"mv.buffer_mismatch", &SS2MotionHistory::g_buffer_mismatch_last_frame}, {"mv.camera_valid", &SS2MotionHistory::g_camera_valid_last_frame}, {"mv.camera_moved", &SS2MotionHistory::g_camera_moved_last_frame}, {"mv.cb_shadows", &SS2MotionHistory::g_cb_shadows_last_frame}});
       Mcp::RegisterCounters({{"mv.hook_installed", &SS2ObjectIdentity::g_hook_installed}, {"mv.uploads_md", &SS2ObjectIdentity::g_uploads_last_frame[0]}, {"mv.uploads_mm", &SS2ObjectIdentity::g_uploads_last_frame[1]}, {"mv.objects_md", &SS2ObjectIdentity::g_objects_last_frame[0]}, {"mv.objects_mm", &SS2ObjectIdentity::g_objects_last_frame[1]}, {"mv.matched", &SS2ObjectIdentity::g_matched_last_frame}, {"mv.no_history", &SS2ObjectIdentity::g_no_history_last_frame}, {"mv.dupes", &SS2ObjectIdentity::g_dupes_last_frame}, {"mv.invalid", &SS2ObjectIdentity::g_invalid_last_frame}, {"mv.unknown_this", &SS2ObjectIdentity::g_unknown_this_last_frame}});
       Mcp::RegisterCounters({{"mv.sprite_vertices", &SS2SpriteHistory::g_vertices_last_frame}, {"mv.sprite_bitmaps", &SS2SpriteHistory::g_bitmaps_last_frame}, {"mv.sprite_bitmaps_history", &SS2SpriteHistory::g_bitmaps_history_last_frame}, {"mv.sprite_groups", &SS2SpriteHistory::g_groups_last_frame}, {"mv.sprite_particles", &SS2SpriteHistory::g_particles_last_frame}, {"mv.sprite_relaunched", &SS2SpriteHistory::g_relaunched_last_frame}, {"mv.sprite_fit_bad", &SS2SpriteHistory::g_fit_bad_last_frame}, {"mv.sprite_outliers", &SS2SpriteHistory::g_outliers_last_frame}, {"mv.sprite_gt_samples", &SS2SpriteHistory::g_gt_samples_last_frame}, {"mv.sprite_gt_mean_milli", &SS2SpriteHistory::g_gt_mean_milli_last_frame}, {"mv.sprite_gt_max_milli", &SS2SpriteHistory::g_gt_max_milli_last_frame}, {"mv.sprite_hooks", &SS2SpriteHistory::g_hooks_installed}});
@@ -1445,7 +1451,7 @@ public:
          };
          // Capture a single pointer so std::function stays within SBO (avoids per-draw heap allocation).
          const std::function<void()> before_draw = (is_custom_pass && !updated_cbuffers) ? std::function<void()>([setup = &before_draw_setup]()
-                                                                                                                   { (*setup)(); })
+                                                                                              { (*setup)(); })
                                                                                          : std::function<void()>();
          return SS2MotionVectors::TryDraw(native_device, native_device_context, game_device_data.motion_history, game_device_data.motion_vectors, cmd_list_data, original_shader_hashes, *original_draw_dispatch_func, before_draw);
       }
@@ -1660,7 +1666,8 @@ public:
          else
             ImGui::SameLine();
       };
-      auto slider_width = [&]() { ImGui::SetNextItemWidth(-reset_button_width); };
+      auto slider_width = [&]()
+      { ImGui::SetNextItemWidth(-reset_button_width); };
       const char* const needs_luma_tonemap = "Off: needs the Luma HDR (Vanilla+) tonemap type (Advanced Settings).";
       const char* const needs_hdr = luma_tonemap ? "Off: needs HDR output." : needs_luma_tonemap;
       auto float_setting_changed = [&](float& value, const char* name)
@@ -1737,7 +1744,7 @@ public:
          if (ImGui::SliderFloat("##HDRLighting", &user_settings.HDRLighting, 0.f, 1.f, user_settings.HDRLighting > 0.f ? "%.2f" : "Off"))
             float_setting_changed(user_settings.HDRLighting, "HDRLighting");
          boost_tooltip("The brightest patches of light that lamps cast on walls and floors were cut off flat in the original game's lighting.\n"
-                 "This rebuilds them as smooth highlights that rise towards their center. 0 turns it off.",
+                       "This rebuilds them as smooth highlights that rise towards their center. 0 turns it off.",
             "The lightmap atlas is 8-bit and was baked clipped: about 7% of the lit texels sit at 255, in flat discs at the centers of the light pools.\n"
             "A compute pass measures each texel's distance to the real falloff edge, and the lightmap is scaled by a dome that leaves the edge\n"
             "at the typical falloff slope and tends to 1 + 2x this value, all channels together. The distance is capped at 12 texels,\n"
@@ -1745,28 +1752,28 @@ public:
          reset_button(user_settings.HDRLighting, default_user_settings.HDRLighting, "HDRLighting");
          row("Reflections");
          slider_width();
-         if (ImGui::SliderFloat("##HDRReflections",&user_settings.HDRReflections, 0.f, 1.f, user_settings.HDRReflections > 0.f ? "%.2f" : "Off"))
+         if (ImGui::SliderFloat("##HDRReflections", &user_settings.HDRReflections, 0.f, 1.f, user_settings.HDRReflections > 0.f ? "%.2f" : "Off"))
             float_setting_changed(user_settings.HDRReflections, "HDRReflections");
          boost_tooltip("Shiny surfaces reflect a stored picture of their surroundings that can't go brighter than white.\n"
-                 "This lets the brightest parts of those reflections, mostly reflected lamps, shine brighter, while the rest stays as it was. 0 turns it off.",
+                       "This lets the brightest parts of those reflections, mostly reflected lamps, shine brighter, while the rest stays as it was. 0 turns it off.",
             "The cube maps are 8-bit (or BC7), so reflected lights stop at 1 times the surface lighting. Their top quarter (max channel above 0.75,\n"
             "gamma space) is expanded by a C1 quadratic that reaches 1 + 2x this value at white, hue preserving; the rest is unchanged.\n"
             "Capped at 2x, as steeper curves turn the 8-bit steps of the cube maps into visible bands.");
          reset_button(user_settings.HDRReflections, default_user_settings.HDRReflections, "HDRReflections");
          row("Lamps & Screens Brightness");
          slider_width();
-         if (ImGui::SliderFloat("##EmissiveBrightness",&user_settings.EmissiveBrightness, 1.f, 4.f, "%.2fx"))
+         if (ImGui::SliderFloat("##EmissiveBrightness", &user_settings.EmissiveBrightness, 1.f, 4.f, "%.2fx"))
             float_setting_changed(user_settings.EmissiveBrightness, "EmissiveBrightness");
          boost_tooltip("Overall brightness of lamps, screens and indicator lights, darker parts included. 1 matches the original game.",
             "Linear scale of the emissive term only (texture x Illumination x Color of self-illuminated materials); the lit part of the surface is untouched.");
          reset_button(user_settings.EmissiveBrightness, default_user_settings.EmissiveBrightness, "EmissiveBrightness");
          row("Lamps & Screens Highlights");
          slider_width();
-         if (ImGui::SliderFloat("##EmissiveHighlights",&user_settings.EmissiveHighlights, 1.f, 10.f, "%.1fx"))
+         if (ImGui::SliderFloat("##EmissiveHighlights", &user_settings.EmissiveHighlights, 1.f, 10.f, "%.1fx"))
             float_setting_changed(user_settings.EmissiveHighlights, "EmissiveHighlights");
          boost_tooltip("How bright the brightest parts of lamps and screens get (light panels, bulbs, screen text), while frames and darker areas stay as they are.\n"
-                 "The centers of bright areas rise the most, so lamps get a natural hot spot with a hint of their color instead of a flat white shape.\n"
-                 "1 matches the original game.",
+                       "The centers of bright areas rise the most, so lamps get a natural hot spot with a hint of their color instead of a flat white shape.\n"
+                       "1 matches the original game.",
             "Emissive boost weighted by the 4th power of the texel's linear brightness and by how deep it sits inside the texture's bright area,\n"
             "read from a ~8x8 mip (plateau edges keep 35%), since the art draws lamp cores as flat white. The excess above paper white takes on\n"
             "half of the chroma of its surroundings in the texture. Added to the pixel as linear light.");
@@ -1795,52 +1802,52 @@ public:
       end_rows();
       if (ImGui::TreeNodeEx("Options##Prism", ImGuiTreeNodeFlags_SpanAvailWidth))
       {
-      begin_rows("##PrismOptionsRows");
-      auto prism_slider = [&](const char* label, const char* id, float& value, float default_value, float min, float max, const char* name, const char* text, const char* enthusiast_text)
-      {
-         row(label);
-         slider_width();
-         if (ImGui::SliderFloat(id, &value, min, max, "%.2f"))
-            float_setting_changed(value, name);
-         tooltip(text, enthusiast_text);
-         reset_button(value, default_value, name);
-      };
-      prism_slider("Highlights", "##PrismHighlights", settings.PrismHighlights, defaults.PrismHighlights, 0.f, 2.f, "PrismHighlights",
-         "Strength of the highlights.", "Prism highlight_intensity.");
-      prism_slider("Highlight Definition", "##PrismHighlightDefinition", settings.PrismHighlightDefinition, defaults.PrismHighlightDefinition, 0.f, 2.f, "PrismHighlightDefinition",
-         "How much detail is kept in the bright areas.", "Prism highlight_definition.");
-      prism_slider("Shadows", "##PrismShadows", settings.PrismShadows, defaults.PrismShadows, 0.f, 2.f, "PrismShadows",
-         "Brightness of the shadows.", "Prism shadow_brightness.");
-      prism_slider("Shadow Softness", "##PrismShadowSoftness", settings.PrismShadowSoftness, defaults.PrismShadowSoftness, 0.f, 2.f, "PrismShadowSoftness",
-         "How smoothly the shadows roll off into the blacks.", "Prism shadow_softness.");
-      prism_slider("Contrast", "##PrismContrast", settings.PrismContrast, defaults.PrismContrast, 0.5f, 1.5f, "PrismContrast",
-         "Overall contrast.", "Prism contrast.");
-      prism_slider("Saturation", "##PrismSaturation", settings.PrismSaturation, defaults.PrismSaturation, 0.f, 2.f, "PrismSaturation",
-         "Overall color strength.", "Prism saturation.");
-      prism_slider("Highlight Saturation", "##PrismHighlightSaturation", settings.PrismHighlightSaturation, defaults.PrismHighlightSaturation, 0.f, 2.f, "PrismHighlightSaturation",
-         "Color strength of the bright areas.", "Prism highlight_saturation.");
-      prism_slider("Blowout", "##PrismBlowout", settings.PrismBlowout, defaults.PrismBlowout, 0.f, 1.f, "PrismBlowout",
-         "How much very bright colors wash out towards white.", "Prism blowout.");
-      prism_slider("Flare", "##PrismFlare", settings.PrismFlare, defaults.PrismFlare, 0.f, 1.f, "PrismFlare",
-         "Adds a veil of light lifting the darkest areas.", "The slider times 0.1 is passed to Prism as deep_shadow (flare).");
-      prism_slider("White Clip", "##PrismWhiteClip", settings.PrismWhiteClip, defaults.PrismWhiteClip, 10.f, 100.f, "PrismWhiteClip",
-         "The scene brightness (in paper whites) that reaches the display peak. Lower values make highlights brighter, higher values keep more detail in very bright areas.", "Prism tone_map_white_clip, in paper whites.");
-      {
-         static const char* const primaries_names[] ={"SS2 (authored)", "Prism Default", "High Integration (wide colors)", "Low Integration"};
-         int primaries = std::clamp(int(settings.PrismPrimaries + 0.5f), 0, 3);
-         row("Primaries");
-         slider_width();
-         if (ImGui::SliderInt("##PrismPrimaries",&primaries, 0, 3, primaries_names[primaries], ImGuiSliderFlags_NoInput))
+         begin_rows("##PrismOptionsRows");
+         auto prism_slider = [&](const char* label, const char* id, float& value, float default_value, float min, float max, const char* name, const char* text, const char* enthusiast_text)
          {
-            settings.PrismPrimaries = float(primaries);
-            float_setting_changed(settings.PrismPrimaries, "PrismPrimaries");
+            row(label);
+            slider_width();
+            if (ImGui::SliderFloat(id, &value, min, max, "%.2f"))
+               float_setting_changed(value, name);
+            tooltip(text, enthusiast_text);
+            reset_button(value, default_value, name);
+         };
+         prism_slider("Highlights", "##PrismHighlights", settings.PrismHighlights, defaults.PrismHighlights, 0.f, 2.f, "PrismHighlights",
+            "Strength of the highlights.", "Prism highlight_intensity.");
+         prism_slider("Highlight Definition", "##PrismHighlightDefinition", settings.PrismHighlightDefinition, defaults.PrismHighlightDefinition, 0.f, 2.f, "PrismHighlightDefinition",
+            "How much detail is kept in the bright areas.", "Prism highlight_definition.");
+         prism_slider("Shadows", "##PrismShadows", settings.PrismShadows, defaults.PrismShadows, 0.f, 2.f, "PrismShadows",
+            "Brightness of the shadows.", "Prism shadow_brightness.");
+         prism_slider("Shadow Softness", "##PrismShadowSoftness", settings.PrismShadowSoftness, defaults.PrismShadowSoftness, 0.f, 2.f, "PrismShadowSoftness",
+            "How smoothly the shadows roll off into the blacks.", "Prism shadow_softness.");
+         prism_slider("Contrast", "##PrismContrast", settings.PrismContrast, defaults.PrismContrast, 0.5f, 1.5f, "PrismContrast",
+            "Overall contrast.", "Prism contrast.");
+         prism_slider("Saturation", "##PrismSaturation", settings.PrismSaturation, defaults.PrismSaturation, 0.f, 2.f, "PrismSaturation",
+            "Overall color strength.", "Prism saturation.");
+         prism_slider("Highlight Saturation", "##PrismHighlightSaturation", settings.PrismHighlightSaturation, defaults.PrismHighlightSaturation, 0.f, 2.f, "PrismHighlightSaturation",
+            "Color strength of the bright areas.", "Prism highlight_saturation.");
+         prism_slider("Blowout", "##PrismBlowout", settings.PrismBlowout, defaults.PrismBlowout, 0.f, 1.f, "PrismBlowout",
+            "How much very bright colors wash out towards white.", "Prism blowout.");
+         prism_slider("Flare", "##PrismFlare", settings.PrismFlare, defaults.PrismFlare, 0.f, 1.f, "PrismFlare",
+            "Adds a veil of light lifting the darkest areas.", "The slider times 0.1 is passed to Prism as deep_shadow (flare).");
+         prism_slider("White Clip", "##PrismWhiteClip", settings.PrismWhiteClip, defaults.PrismWhiteClip, 10.f, 100.f, "PrismWhiteClip",
+            "The scene brightness (in paper whites) that reaches the display peak. Lower values make highlights brighter, higher values keep more detail in very bright areas.", "Prism tone_map_white_clip, in paper whites.");
+         {
+            static const char* const primaries_names[] = {"SS2 (authored)", "Prism Default", "High Integration (wide colors)", "Low Integration"};
+            int primaries = std::clamp(int(settings.PrismPrimaries + 0.5f), 0, 3);
+            row("Primaries");
+            slider_width();
+            if (ImGui::SliderInt("##PrismPrimaries", &primaries, 0, 3, primaries_names[primaries], ImGuiSliderFlags_NoInput))
+            {
+               settings.PrismPrimaries = float(primaries);
+               float_setting_changed(settings.PrismPrimaries, "PrismPrimaries");
+            }
+            tooltip("How far colors are allowed to spread into your display's wide color gamut.",
+               "Prism primaries mode: SS2 (authored) is the Prism Primary Tool preset for this game, Prism Default is the stock Prism set, High Integration spreads colors into the wide gamut, Low Integration does so less.");
+            reset_button(settings.PrismPrimaries, defaults.PrismPrimaries, "PrismPrimaries");
          }
-         tooltip("How far colors are allowed to spread into your display's wide color gamut.",
-            "Prism primaries mode: SS2 (authored) is the Prism Primary Tool preset for this game, Prism Default is the stock Prism set, High Integration spreads colors into the wide gamut, Low Integration does so less.");
-         reset_button(settings.PrismPrimaries, defaults.PrismPrimaries, "PrismPrimaries");
-      }
-      end_rows();
-      ImGui::TreePop();
+         end_rows();
+         ImGui::TreePop();
       }
       ImGui::Spacing();
       ImGui::EndDisabled();
@@ -1882,14 +1889,14 @@ public:
          begin_rows("##BloomOptionsRows");
          row("Intensity");
          slider_width();
-         if (ImGui::SliderFloat("##LumaBloomIntensity",&settings.LumaBloomIntensity, 0.f, 2.f, "%.2f"))
+         if (ImGui::SliderFloat("##LumaBloomIntensity", &settings.LumaBloomIntensity, 0.f, 2.f, "%.2f"))
             float_setting_changed(settings.LumaBloomIntensity, "LumaBloomIntensity");
          tooltip("How strong the glow is. At 1 it's about as strong as the game's own bloom.",
             "Multiplier of the bloom added to the scene, in linear. At 1 it adds about as much light as the game's bloom did.");
          reset_button(settings.LumaBloomIntensity, defaults.LumaBloomIntensity, "LumaBloomIntensity");
          row("Threshold");
          slider_width();
-         if (ImGui::SliderFloat("##LumaBloomThreshold",&settings.LumaBloomThreshold, 0.05f, 2.f, "%.2f"))
+         if (ImGui::SliderFloat("##LumaBloomThreshold", &settings.LumaBloomThreshold, 0.05f, 2.f, "%.2f"))
             float_setting_changed(settings.LumaBloomThreshold, "LumaBloomThreshold");
          tooltip("How bright something has to be before it glows. Lower values make more of the scene glow.",
             "Soft threshold on linear brightness, where 1 is paper white. The default (0.45) is the game's bloom threshold (0.7 in gamma space).");
@@ -1904,7 +1911,8 @@ public:
       {
          namespace MB = SS2MotionBlur;
          begin_rows("##MotionBlurRows");
-         const auto save_mode = [&]() { reshade::set_config_value(runtime, NAME, "MotionBlur", MB::g_mode); };
+         const auto save_mode = [&]()
+         { reshade::set_config_value(runtime, NAME, "MotionBlur", MB::g_mode); };
          bool motion_blur = MB::g_mode != 0;
          row("Motion Blur");
          if (ImGui::Checkbox("##MotionBlur", &motion_blur))
@@ -1953,28 +1961,28 @@ public:
                "Only the final reconstruction pass differs; the velocity setup and the tile passes are shared.");
             reset_int(MB::g_algorithm, MB::kDefaultAlgorithm, "MotionBlurAlgorithm");
             row("Frame Rate Independent");
-            if (ImGui::Checkbox("##MotionBlurFrameRateIndependent",&MB::g_frame_rate_independent))
+            if (ImGui::Checkbox("##MotionBlurFrameRateIndependent", &MB::g_frame_rate_independent))
                reshade::set_config_value(runtime, NAME, "MotionBlurFrameRateIndependent", MB::g_frame_rate_independent);
             tooltip("Keeps the blur the same at any frame rate, as if the game ran at 60 fps. Off blurs only by the motion of a single frame, which is tiny at high frame rates.",
                "Scales the velocity by 1/60 s over the smoothed real frame time (clamped to 0.25x-8x).");
             reset_toggle(MB::g_frame_rate_independent, MB::kDefaultFrameRateIndependent, "MotionBlurFrameRateIndependent");
             row("Shutter Angle");
             slider_width();
-            if (ImGui::SliderFloat("##MotionBlurShutter",&MB::g_shutter, 0.f, 360.f, "%.0f deg"))
+            if (ImGui::SliderFloat("##MotionBlurShutter", &MB::g_shutter, 0.f, 360.f, "%.0f deg"))
                reshade::set_config_value(runtime, NAME, "MotionBlurShutter", MB::g_shutter);
             tooltip("How long the virtual camera shutter stays open: longer streaks at higher values. 180 is the look of film.",
                "Kino's shutter angle: the blur length is the motion over the frame time times angle / 360, capped at 5% of the screen height.");
             reset_button(MB::g_shutter, MB::kDefaultShutter, "MotionBlurShutter");
             row("Object Strength");
             slider_width();
-            if (ImGui::SliderFloat("##MotionBlurObjectStrength",&MB::g_object_strength, 0.f, 4.f, "%.2fx"))
+            if (ImGui::SliderFloat("##MotionBlurObjectStrength", &MB::g_object_strength, 0.f, 4.f, "%.2fx"))
                reshade::set_config_value(runtime, NAME, "MotionBlurObjectStrength", MB::g_object_strength);
             tooltip("How strongly characters, enemies and other moving things are blurred.",
                "Multiplier of the objects' own motion (the motion vector minus the camera's reprojected motion).");
             reset_button(MB::g_object_strength, MB::kDefaultObjectStrength, "MotionBlurObjectStrength");
             row("Enemy Strength");
             slider_width();
-            if (ImGui::SliderFloat("##MotionBlurEnemyStrength",&MB::g_enemy_strength, 0.f, 4.f, "%.2fx"))
+            if (ImGui::SliderFloat("##MotionBlurEnemyStrength", &MB::g_enemy_strength, 0.f, 4.f, "%.2fx"))
                reshade::set_config_value(runtime, NAME, "MotionBlurEnemyStrength", MB::g_enemy_strength);
             tooltip("Motion blur of creatures (skinned characters). Turrets, cameras and other rigid objects follow Object Strength.",
                "Multiplier of the objects' own motion on the pixels the character mask marks (renderer MM draws of the world pass).");
@@ -1983,14 +1991,14 @@ public:
             {
                row("Camera Strength");
                slider_width();
-               if (ImGui::SliderFloat("##MotionBlurCameraStrength",&MB::g_camera_strength, 0.f, 2.f, "%.2fx"))
+               if (ImGui::SliderFloat("##MotionBlurCameraStrength", &MB::g_camera_strength, 0.f, 2.f, "%.2fx"))
                   reshade::set_config_value(runtime, NAME, "MotionBlurCameraStrength", MB::g_camera_strength);
                tooltip("How strongly the whole view is blurred when you turn or move.", "Multiplier of the camera's own motion (reprojected from the depth).");
                reset_button(MB::g_camera_strength, MB::kDefaultCameraStrength, "MotionBlurCameraStrength");
             }
             row("Max Blur Length");
             slider_width();
-            if (ImGui::SliderFloat("##MotionBlurMaxRadius",&MB::g_max_radius, 2.f, 10.f, "%.1f%%"))
+            if (ImGui::SliderFloat("##MotionBlurMaxRadius", &MB::g_max_radius, 2.f, 10.f, "%.1f%%"))
                reshade::set_config_value(runtime, NAME, "MotionBlurMaxRadius", MB::g_max_radius);
             tooltip("The longest blur streak, as a share of the screen height.", "Kino's maximum blur radius (5% there); also sizes the TileMax tiles.");
             reset_button(MB::g_max_radius, MB::kDefaultMaxRadius, "MotionBlurMaxRadius");
@@ -1998,7 +2006,7 @@ public:
             MB::g_quality = std::clamp(MB::g_quality, 0, MB::kQualityCount - 1);
             row("Quality");
             slider_width();
-            if (ImGui::SliderInt("##MotionBlurQuality",&MB::g_quality, 0, MB::kQualityCount - 1, quality_names[MB::g_quality], ImGuiSliderFlags_NoInput))
+            if (ImGui::SliderInt("##MotionBlurQuality", &MB::g_quality, 0, MB::kQualityCount - 1, quality_names[MB::g_quality], ImGuiSliderFlags_NoInput))
                reshade::set_config_value(runtime, NAME, "MotionBlurQuality", MB::g_quality);
             tooltip("How many samples smooth the blur: higher is smoother and costs more.",
                "Kino's sample count: 8 / 16 / 32 / 64 (its loop runs half of that along each direction).");
@@ -2075,7 +2083,6 @@ public:
       tooltip("Shows technical descriptions of how each option works instead of these short ones.",
          "Technical descriptions of how each option works. Off shows short, plain ones.");
       end_rows();
-
    }
 
 #if DEVELOPMENT

@@ -39,7 +39,10 @@ namespace SS2MotionHistory
    constexpr float kCutMaxAngleDegrees = 135.f;
 
    inline bool (*g_is_active)() = nullptr;
-   inline bool IsTrackingActive() { return !g_is_active || g_is_active(); }
+   inline bool IsTrackingActive()
+   {
+      return !g_is_active || g_is_active();
+   }
 
    struct Camera
    {

@@ -23,7 +23,10 @@ namespace SS2PEScan
       std::vector<uint8_t> mask;
       size_t anchor = 0;
 
-      bool Empty() const { return bytes.empty(); }
+      bool Empty() const
+      {
+         return bytes.empty();
+      }
    };
 
    inline bool SafeCopy(void* destination, const void* source, size_t size)
