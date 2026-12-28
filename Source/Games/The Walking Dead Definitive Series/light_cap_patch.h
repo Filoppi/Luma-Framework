@@ -1,7 +1,9 @@
 #pragma once
 
 #include <algorithm>
+#if DEVELOPMENT
 #include <atomic>
+#endif
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -18,8 +20,10 @@ namespace TelltaleLightCap
 {
    constexpr float kVanillaCap = 4.f;
    constexpr float kCap = 65504.f;
+#if DEVELOPMENT
    // Shaders patched so far (incremented with std::atomic_ref by the game's bytecode hook, exposed to the MCP in development builds)
    inline uint32_t g_patched_shaders = 0;
+#endif
 
    // Rewrites the matching "min" clamps in the SHEX/SHDR program tokens ("program", "size" bytes) in place. Returns the number of edits
    // (0 leaves "program" untouched). "program" is the SHEX/SHDR chunk data INCLUDING its version and length tokens (what

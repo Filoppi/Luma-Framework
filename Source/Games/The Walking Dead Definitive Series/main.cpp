@@ -1,18 +1,7 @@
-// Specify a define with the name of the game here (GAME_*).
-// This is optional but can be used to hardcode custom (per game) behaviours in the core library,
-// or other reasons. We can't automate it through the project define system (based on the project name) because
-// we need these defines to be upper case and space free.
 #define GAME_THE_WALKING_DEAD_DEFINITIVE_SERIES 1
 
-//// Define all the global "core" defines before including its files: ////
-
-// Enable support for Geometry Shaders (GS), rather rare.
 #define GEOMETRY_SHADER_SUPPORT 0
-
-// Enable to stop "You can now attach the debugger" popup.
 #define DISABLE_AUTO_DEBUGGER 0
-
-// DLSS/FSR/XeSS are toggled via the "Luma Properties" page in the project properties (UseLumaNGX/UseLumaFSR/UseLumaXeSS/UseLumaFSR4).
 
 // Gives "OnDrawOrDispatch()" the original draw in all builds (by default only DEVELOPMENT ones get it): the HDR10 output redirects the game's swapchain draws through it
 #define ENABLE_POST_DRAW_DISPATCH_CALLBACK 1
@@ -30,7 +19,7 @@
 
 struct TheWalkingDeadDefinitiveSeriesGameDeviceData final : public GameDeviceData
 {
-   // Guards the lazily created textures (never held across draws)
+   // Guards hdr10_scene_* creation and teardown (never held across draws or D3D creates)
    std::mutex resources_mutex;
 
    // HDR10 output: the game's draws on the swapchain go to this float texture instead (a 10 bit UNORM swapchain would clip the scene at SDR white),
@@ -38,6 +27,10 @@ struct TheWalkingDeadDefinitiveSeriesGameDeviceData final : public GameDeviceDat
    ComPtr<ID3D11Texture2D> hdr10_scene_texture;
    ComPtr<ID3D11RenderTargetView> hdr10_scene_rtv;
    ComPtr<ID3D11ShaderResourceView> hdr10_scene_srv;
+   // Saved SDR "Display Composition" shader so HDR10/SDR swaps stay reversible across reloads
+   com_ptr<ID3D11PixelShader> sdr_display_composition_ps;
+   // HDR output is always HDR10 (PQ BT.2020, 10 bit) when a display is in HDR; SDR keeps a 16 bit float (scRGB) swapchain
+   bool output_hdr10_active = false;
 
    // RCAS's SRV-bindable copy of the scene (the AA output), recreated on a size or format change
    ComPtr<ID3D11Texture2D> rcas_source_texture;
@@ -51,11 +44,15 @@ struct TheWalkingDeadDefinitiveSeriesGameDeviceData final : public GameDeviceDat
    unsigned int dlss_output_width = 0;
    unsigned int dlss_output_height = 0;
    SR::Type dlss_sr_type = SR::Type::None;
+   // This frame's sub-pixel jitter (in pixels, picked once per frame in "OnPresent()", only if SR drew last frame)
+   float dlss_jitter_x = 0.f;
+   float dlss_jitter_y = 0.f;
+   // True between the linear depth pass (0xE73685B0) and the AA resolve: draws testing against the scene depth then (e.g. the glow mask 0xAC6F9501) are scene draws too
+   bool scene_depth_phase = false;
 
    // The motion vectors after the FSR 4 copy fix-up pass (output size), and the scene's depth that the 0xE73685B0 draw writes (for the scene depth draws)
    ComPtr<ID3D11Texture2D> mvs_fixed_texture;
    ComPtr<ID3D11RenderTargetView> mvs_fixed_rtv;
-   ComPtr<ID3D11ShaderResourceView> mvs_fixed_srv;
    ComPtr<ID3D11Resource> scene_depth_resource;
 
    // UI separation (see "TryDrawUIOnUITexture()"): the game's scene grade ran this frame, so the draws to its scene or swapchain after it are UI.
@@ -69,7 +66,6 @@ struct TheWalkingDeadDefinitiveSeriesGameDeviceData final : public GameDeviceDat
    {
       ComPtr<ID3D11BlendState> original;
       ComPtr<ID3D11BlendState> patched;
-      bool sets_blend_factor = false; // The patched state reads the blend factor (alpha), which is then set to one
    };
    std::unordered_map<ID3D11BlendState*, UIBlendState> ui_blend_states;
 };
@@ -77,9 +73,6 @@ struct TheWalkingDeadDefinitiveSeriesGameDeviceData final : public GameDeviceDat
 // HDR10 output: the float scene, read by the display composition (its HLSL hardcodes t64, see "Luma_TWD_DisplayComposition.hlsl").
 // A slot the game and the core's composition don't use, so the binding from the frame's last swapchain draw lasts until "Present()".
 constexpr UINT hdr10_scene_slot = 64;
-// HDR output is always HDR10 (PQ BT.2020, 10 bit). The swapchain gets it when a display is in HDR at device creation ("OnInitDevice()"): with Windows
-// HDR off, a PQ swapchain would show a washed out picture, so SDR keeps a 16 bit float (scRGB) one, which Windows shows as SDR.
-bool g_output_hdr10_active = false; // What the swapchain was created with
 
 // RCAS sharpening strength applied after the game's anti-aliasing (0 = off), see "OnDrawOrDispatchTWD()"
 float g_rcas_sharpness = 0.f;
@@ -90,9 +83,7 @@ bool g_enthusiast_tooltips = false;
 constexpr uint32_t tonemap_type_hash = char_ptr_crc32("TONEMAP_TYPE");
 
 // DLSS (Super Resolution "DLSS" in Luma's settings) replaces the game's anti-aliasing resolve, see "TryDrawDLSS()".
-// The scene draws are shifted by this frame's sub-pixel jitter (in pixels, picked once per frame in "OnPresent()", only if DLSS drew last frame).
-float g_dlss_jitter_x = 0.f;
-float g_dlss_jitter_y = 0.f;
+#if DEVELOPMENT
 // Dev toggles flipping the sign of the motion vectors scale (off = negative, as in Just Cause 3)
 bool g_dlss_mv_flip_x = false;
 bool g_dlss_mv_flip_y = false;
@@ -105,8 +96,13 @@ bool g_dlss_hardware_depth = true;
 // DLSS draws of this frame, and of the last finished frame (exposed to the MCP as a counter)
 uint32_t g_dlss_draws_frame = 0;
 uint32_t g_dlss_draws_last_frame = 0;
-// True between the linear depth pass (0xE73685B0) and the AA resolve: draws testing against the scene depth then (e.g. the glow mask 0xAC6F9501) are scene draws too
-bool g_scene_depth_phase = false;
+#else
+constexpr bool g_dlss_mv_flip_x = false;
+constexpr bool g_dlss_mv_flip_y = false;
+constexpr bool g_dlss_mvs_jittered = false;
+constexpr bool g_dlss_mv_jitter_removal = true;
+constexpr bool g_dlss_hardware_depth = true;
+#endif
 
 #if LUMA_HAS_RECIPE_PROVIDERS
 // Safety net for the depth-of-field tonemap permutations without a HLSL replacement (see the recipe for details)
@@ -133,12 +129,55 @@ bool IsAdapterOutputInHDR(ID3D11Device* native_device)
    return false;
 }
 
-class TheWalkingDeadDefinitiveSeries final : public Game // Go view "Source/Core/includes/game.h" for all the overridable virtual functions
+class TheWalkingDeadDefinitiveSeries final : public Game
 {
-   // Optional helper to hide ugly casts
+   struct RenderTargetsState
+   {
+      ID3D11RenderTargetView* rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+      ID3D11DepthStencilView* dsv = nullptr;
+
+      RenderTargetsState() = default;
+      RenderTargetsState(const RenderTargetsState&) = delete;
+      RenderTargetsState& operator=(const RenderTargetsState&) = delete;
+
+      ~RenderTargetsState()
+      {
+         for (ID3D11RenderTargetView* rtv : rtvs)
+         {
+            if (rtv)
+               rtv->Release();
+         }
+         if (dsv)
+            dsv->Release();
+      }
+
+      void Capture(ID3D11DeviceContext* context)
+      {
+         context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, &dsv);
+      }
+   };
+
    static TheWalkingDeadDefinitiveSeriesGameDeviceData& GetGameDeviceData(DeviceData& device_data)
    {
       return *static_cast<TheWalkingDeadDefinitiveSeriesGameDeviceData*>(device_data.game);
+   }
+
+   // Expects "s_mutex_shader_objects" held exclusively
+   static void SyncDisplayCompositionShaderLocked(DeviceData& device_data)
+   {
+      auto& game_device_data = GetGameDeviceData(device_data);
+      auto& native_pixel_shaders = device_data.native_pixel_shaders;
+      const auto composition = native_pixel_shaders.find(CompileTimeStringHash("Display Composition"));
+      if (composition == native_pixel_shaders.end())
+         return;
+      const auto hdr10 = native_pixel_shaders.find(CompileTimeStringHash("TWD Display Composition HDR10"));
+      const bool has_hdr10 = hdr10 != native_pixel_shaders.end() && hdr10->second;
+      if (!game_device_data.sdr_display_composition_ps && composition->second && (!has_hdr10 || composition->second.get() != hdr10->second.get()))
+         game_device_data.sdr_display_composition_ps = composition->second;
+      if (game_device_data.output_hdr10_active && has_hdr10)
+         composition->second = hdr10->second;
+      else if (game_device_data.sdr_display_composition_ps)
+         composition->second = game_device_data.sdr_display_composition_ps;
    }
 
 public:
@@ -162,77 +201,58 @@ public:
          return nullptr;
       auto patched = std::make_unique<std::byte[]>(size);
       std::memcpy(patched.get(), program.data() + 8, size);
+#if DEVELOPMENT
       std::atomic_ref<uint32_t>(TelltaleLightCap::g_patched_shaders).fetch_add(1, std::memory_order_relaxed);
+#endif
       return patched;
    }
 
-   // You can define any data to initialize once here
    void OnInit(bool async) override
    {
 #if LUMA_HAS_RECIPE_PROVIDERS
       Patch::RegisterRecipe({
          .identity = kTonemapClipHDRRecipe,
-         .display_name = "Tonemap clip removal (HDR, unknown variants)",
-         .description = "Removes the white clip of the depth of field tonemaps that have no HLSL replacement (HDR only).",
+         .display_name = "Tonemap clip removal (HDR / SDR Tonemap, unreplaced variants)",
+         .description = "Removes the white clip of unreplaced tonemap variants (DOF and two-segment curve families) in HDR or SDR Tonemap mode.",
          .default_enabled = true,
          .visibility = Patch::RecipeVisibility::Always,
       });
 #endif
 #if DEVELOPMENT
       // For the MCP "luma_dev_values" tool
-      Mcp::RegisterToggles({{"DLSS MV Flip X", &g_dlss_mv_flip_x}, {"DLSS MV Flip Y", &g_dlss_mv_flip_y}, {"DLSS MVs Jittered", &g_dlss_mvs_jittered}, {"DLSS MV Jitter Removal", &g_dlss_mv_jitter_removal}, {"DLSS Hardware Depth", &g_dlss_hardware_depth}});
-      Mcp::RegisterCounters({{"dlss.draws", &g_dlss_draws_last_frame}});
+      Mcp::RegisterToggles({{"DLSS MV Flip X", &g_dlss_mv_flip_x}, {"DLSS MV Flip Y", &g_dlss_mv_flip_y}, {"DLSS MVs Jittered", &g_dlss_mvs_jittered}, {"DLSS MV Jitter Removal", &g_dlss_mv_jitter_removal}, { "DLSS Hardware Depth",
+                               &g_dlss_hardware_depth }});
+      Mcp::RegisterCounters({{ "dlss.draws",
+         &g_dlss_draws_last_frame }});
       // Pixel shaders whose 4.0 light clamp was lifted at creation (see "light_cap_patch.h")
-      Mcp::RegisterCounters({{"lightcap.patched_shaders", &TelltaleLightCap::g_patched_shaders}});
+      Mcp::RegisterCounters({{ "lightcap.patched_shaders",
+         &TelltaleLightCap::g_patched_shaders }});
 #endif
 
-      // You can add shader defines that will end up in the advanced settings for users to modify here.
-      // These will be defined in the shaders, so they can be used to do static branches in them.
-      // Ideally they should also be defined in the game's Settings.hlsl file.
       std::vector<ShaderDefineData> game_shader_defines_data = {
          {"TONEMAP_TYPE", /*default value*/ '1', true, false, /*tooltip*/ "0 - Vanilla SDR\n1 - Luma HDR (Vanilla+)", /*max value*/ 1},
       };
       shader_defines_data.append_range(game_shader_defines_data);
-      assert(shader_defines_data.size() < MAX_SHADER_DEFINES); // Make sure there's room for at least one extra custom define to add for development (this isn't really relevant outside of development)
+      assert(shader_defines_data.size() < MAX_SHADER_DEFINES);
 
-      // Define these according to the game's original technical details and the mod's implementation (see their declarations for more).
-      GetShaderDefineData(POST_PROCESS_SPACE_TYPE_HASH).SetDefaultValue('1'); // Linear: the game lights in linear and the vanilla swapchain is written through an sRGB view (hardware encode), so the post chain values are linear.
-      GetShaderDefineData(EARLY_DISPLAY_ENCODING_HASH).SetDefaultValue('0');  // Whether we do gamma correction and paper white scaling during post processing or we delay them until the final display composition pass
-      GetShaderDefineData(VANILLA_ENCODING_TYPE_HASH).SetDefaultValue('0');   // What SDR transfer curve was the game using? Most modern games used sRGB in SDR
-      GetShaderDefineData(GAMMA_CORRECTION_TYPE_HASH).SetDefaultValue('1');   // What SDR transfer curve to we want to emulate? This is relevant even if we work in linear space, as there can be a gamma mismatch on it
-      GetShaderDefineData(UI_DRAW_TYPE_HASH).SetDefaultValue('3');            // Separate: the mod draws the UI into Luma's UI texture (see OnDrawOrDispatch), for an independent UI paper white
+      GetShaderDefineData(POST_PROCESS_SPACE_TYPE_HASH).SetDefaultValue('1'); // Linear: the game lights in linear and writes the vanilla swapchain through an sRGB view.
+      GetShaderDefineData(EARLY_DISPLAY_ENCODING_HASH).SetDefaultValue('0');  // Delay gamma correction and paper white scaling until display composition.
+      GetShaderDefineData(VANILLA_ENCODING_TYPE_HASH).SetDefaultValue('0');   // Vanilla SDR used sRGB encoding.
+      GetShaderDefineData(GAMMA_CORRECTION_TYPE_HASH).SetDefaultValue('1');   // Emulate gamma 2.2 display response.
+      GetShaderDefineData(UI_DRAW_TYPE_HASH).SetDefaultValue('3');            // Separate: UI is redirected into Luma's UI texture for independent UI paper white.
 
-      // Customize the cbuffers indexes here. They should be between 0 and 13 ("D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - 1"),
-      // set them to invalid values (e.g. -1) to not set them (they won't be uploaded to the GPU, and thus not usable in shaders). All their values need to be different if they are valid.
-      // These will be automatically sent to the GPU for every shader pass the mod overrides.
-      // Lets the upscaler's texture mip bias reach the game's (anisotropic) material samplers (see "OnPresent()"); shadow comparisons keep theirs
-      enable_samplers_upgrade = true;
-      upgrade_comparison_samplers = false;
       luma_settings_cbuffer_index = 13;
-      luma_data_cbuffer_index = 12; // Needed for debugging textures and having custom per pass data (including handling the final pass properly).
-      luma_ui_cbuffer_index = -1;   // Optional, see "UI_DRAW_TYPE" (this is for type 1)
+      luma_data_cbuffer_index = 12;
+      luma_ui_cbuffer_index = -1;
 
-      // Init the game settings here, you could also load them from ini in "LoadConfigs()".
-      // These can be defined in a header shared between shaders and c++, and are sent to the GPU every time they change.
-      //
-      // It should be in "Shaders/Game/Includes/GameCBuffers.hlsl".
-      //
-      // To include it, the easiest way is adding as Forced Include within the Project Properties.
-      // C/C++ -> All Options -> Forced Include File --> "../../../Shaders/$(ProjectName)/Includes/GameCBuffers.hlsl;" (w/o quotation marks)
-      //
-      // Otherwise, manually add it to the project files and include that at the top (before anything else, as the game cb settings struct needs to be defined),
-      // or make a copy of it in c++ (making sure it's mirrored to hlsl), and define "LUMA_GAME_CB_STRUCTS" to avoid it being re-defined.
-      //
-      // Set "device_data.cb_luma_global_settings_dirty" to true if you changed values and need a re-upload to the GPU before OnPresent() (i.e. during OnDrawOrDispatch()).
       default_luma_global_game_settings.HighlightsRolloffStrength = cb_luma_global_settings.GameSettings.HighlightsRolloffStrength = 1.f;
       default_luma_global_game_settings.VanillaHueRestore = cb_luma_global_settings.GameSettings.VanillaHueRestore = 1.f;
       default_luma_global_game_settings.BloomMatchVanilla = cb_luma_global_settings.GameSettings.BloomMatchVanilla = 1;
       default_luma_global_game_settings.Dithering = cb_luma_global_settings.GameSettings.Dithering = 1.f;
       default_luma_global_game_settings.SDRTonemap = cb_luma_global_settings.GameSettings.SDRTonemap = 0.f;
 
-      // The display composition: Luma's (included unchanged) plus the HDR10 encoding ("Luma_TWD_DisplayComposition.hlsl")
-      // Its HDR10 variant (PQ, reading the mod's float scene) is swapped in once the swapchain is known to be HDR10 (see "OnDrawOrDispatch()"):
-      // the shaders compile at boot, before the display (and so the swapchain format) is known.
+      // The display composition: Luma's (included unchanged) plus the HDR10 encoding ("Luma_TWD_DisplayComposition.hlsl").
+      // Its HDR10 variant (PQ, reading the mod's float scene) is swapped in by "OnInitSwapchain()" / "OnNativeShadersRecreated()".
       native_shaders_definitions.erase(CompileTimeStringHash("Display Composition"));
       native_shaders_definitions.emplace(CompileTimeStringHash("Display Composition"), ShaderDefinition{"Luma_TWD_DisplayComposition", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, nullptr, {{"TWD_HDR10_OUTPUT", "0"}}});
       native_shaders_definitions.emplace(CompileTimeStringHash("TWD Display Composition HDR10"), ShaderDefinition{"Luma_TWD_DisplayComposition", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, nullptr, {{"TWD_HDR10_OUTPUT", "1"}}});
@@ -240,38 +260,60 @@ public:
       native_shaders_definitions.emplace(CompileTimeStringHash("TWD MV Fixup"), ShaderDefinition{"Luma_TWD_MVFixup", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, nullptr, {}});
    }
 
-   // This needs to be overridden with your own "GameDeviceData" sub-class (destruction is automatically handled)
+   void OnNativeShadersRecreated(DeviceData& device_data, const std::vector<NativeShaderReplacementData>& replacements) override
+   {
+      if (!device_data.game)
+         return;
+      auto& game_device_data = GetGameDeviceData(device_data);
+      for (const NativeShaderReplacementData& replacement : replacements)
+      {
+         if (replacement.type == reshade::api::pipeline_subobject_type::pixel_shader && replacement.key == CompileTimeStringHash("Display Composition"))
+            game_device_data.sdr_display_composition_ps = static_cast<ID3D11PixelShader*>(replacement.new_shader);
+      }
+      SyncDisplayCompositionShaderLocked(device_data);
+   }
+
    void OnCreateDevice(ID3D11Device* native_device, DeviceData& device_data) override
    {
       device_data.game = new TheWalkingDeadDefinitiveSeriesGameDeviceData;
    }
 
-   // Before the game creates its swapchain: pick its format (the first device decides, the swapchain can't change format later)
+   // Before the game creates its swapchain: pick its format (the swapchain can't change format later)
    void OnInitDevice(ID3D11Device* native_device, DeviceData& device_data) override
    {
 #if LUMA_HAS_RECIPE_PROVIDERS
-      // DisplayMode is at byte 32 of the settings (cb13[2].x), the recipe reads it from that element
+      constexpr uint32_t kRecipeSettingsElements = 8; // Matches "elements: 8" in TWD_TonemapClipHDR.recipe.yml
+      // DisplayMode is at cb13[2].x (byte offset 32); SDRTonemap is at .z of its row (byte offset % 16 == 8)
       constexpr size_t display_mode_offset = offsetof(CB::LumaGlobalSettings, DisplayMode);
-      static_assert(display_mode_offset % sizeof(float4) == 0); // Recipe selects the x component.
+      static_assert(display_mode_offset % sizeof(float4) == 0);
+      static_assert(display_mode_offset / sizeof(float4) < kRecipeSettingsElements);
+      constexpr size_t sdr_tonemap_offset = offsetof(CB::LumaGlobalSettings, GameSettings) + offsetof(CB::LumaGameSettings, SDRTonemap);
+      static_assert(sdr_tonemap_offset % sizeof(float4) == 8);
+      static_assert(sdr_tonemap_offset / sizeof(float4) < kRecipeSettingsElements);
       dxp::PatchOptions options;
       options.SetEnv("display_mode_element", uint32_t(display_mode_offset / sizeof(float4)));
+      options.SetEnv("sdr_tonemap_element", uint32_t(sdr_tonemap_offset / sizeof(float4)));
       Patch::SetOptions(device_data, CompileTimeStringHash(kTonemapClipHDRRecipe), std::move(options));
 #endif
 
-      static bool swapchain_format_decided = false;
-      if (swapchain_format_decided)
-         return;
-      swapchain_format_decided = true;
-      g_output_hdr10_active = IsAdapterOutputInHDR(native_device);
-      swapchain_upgrade_type = g_output_hdr10_active ? SwapchainUpgradeType::HDR10 : SwapchainUpgradeType::scRGB;
+      auto& game_device_data = GetGameDeviceData(device_data);
+      game_device_data.output_hdr10_active = IsAdapterOutputInHDR(native_device);
+      swapchain_upgrade_type = game_device_data.output_hdr10_active ? SwapchainUpgradeType::HDR10 : SwapchainUpgradeType::scRGB;
    }
 
    // The HDR10 handling follows the format the swapchain really got (in case it was created before "OnInitDevice()" picked it, or the upgrade failed)
    void OnInitSwapchain(reshade::api::swapchain* swapchain) override
    {
       reshade::api::device* const device = swapchain->get_device();
+      if (!device)
+         return;
+      DeviceData* const device_data = device->get_private_data<DeviceData>();
+      if (!device_data || !device_data->game)
+         return;
       const reshade::api::resource_desc desc = device->get_resource_desc(swapchain->get_current_back_buffer());
-      g_output_hdr10_active = desc.texture.format == reshade::api::format::r10g10b10a2_unorm;
+      GetGameDeviceData(*device_data).output_hdr10_active = desc.texture.format == reshade::api::format::r10g10b10a2_unorm;
+      const std::unique_lock lock(s_mutex_shader_objects);
+      SyncDisplayCompositionShaderLocked(*device_data);
    }
 
    // HDR10 output: the swapchain is 10 bit UNORM, which clips at 1 (SDR white), while the game composes its scene on it before the display composition
@@ -296,41 +338,35 @@ public:
       // Keep this exclusion list in sync with the mod's non tonemap shader replacements.
       // Only a patched draw right after the mask composite (the tonemap slot) counts, in case the recipe ever matches a non tonemap shader.
       const bool is_patched_tonemap = is_custom_pass && game_device_data.mask_composite_drawn && !game_device_data.ui_phase && !original_shader_hashes.Contains(0x0B62302E, reshade::api::shader_stage::pixel) && !original_shader_hashes.Contains(0x377DA97D, reshade::api::shader_stage::pixel) && !original_shader_hashes.Contains(0x60C4D3EE, reshade::api::shader_stage::pixel);
-      for (const uint32_t hash : ui_phase_start_pixel_shader_hashes)
+      bool is_ui_phase_start = is_patched_tonemap;
+      if (!is_ui_phase_start)
       {
-         if (is_patched_tonemap || original_shader_hashes.Contains(hash, reshade::api::shader_stage::pixel))
+         for (const uint32_t hash : ui_phase_start_pixel_shader_hashes)
          {
-            game_device_data.ui_scene_resource.reset();
-            ComPtr<ID3D11RenderTargetView> rtv;
-            native_device_context->OMGetRenderTargets(1, rtv.put(), nullptr);
-            if (rtv)
-               rtv->GetResource(game_device_data.ui_scene_resource.put());
-            game_device_data.ui_phase = true;
-            return false; // The grade itself isn't redirected
+            if (original_shader_hashes.Contains(hash, reshade::api::shader_stage::pixel))
+            {
+               is_ui_phase_start = true;
+               break;
+            }
          }
+      }
+      if (is_ui_phase_start)
+      {
+         game_device_data.ui_scene_resource.reset();
+         ComPtr<ID3D11RenderTargetView> rtv;
+         native_device_context->OMGetRenderTargets(1, rtv.put(), nullptr);
+         if (rtv)
+            rtv->GetResource(game_device_data.ui_scene_resource.put());
+         game_device_data.ui_phase = true;
+         return false; // The grade itself isn't redirected
       }
 
       // The final pass (copies the scene to the swapchain) isn't UI
       if (!game_device_data.ui_phase || !original_draw_dispatch_func || !device_data.ui_texture_rtv || GetShaderDefineCompiledNumericalValue(UI_DRAW_TYPE_HASH) < 3 || original_shader_hashes.Contains(0x60C4D3EE, reshade::api::shader_stage::pixel))
          return false;
 
-      // The targets, released on every exit
-      struct RenderTargetsState
-      {
-         ID3D11RenderTargetView* rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
-         ID3D11DepthStencilView* dsv = nullptr;
-         ~RenderTargetsState()
-         {
-            for (ID3D11RenderTargetView* rtv : rtvs)
-            {
-               if (rtv)
-                  rtv->Release();
-            }
-            if (dsv)
-               dsv->Release();
-         }
-      } targets;
-      native_device_context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, targets.rtvs, &targets.dsv);
+      RenderTargetsState targets;
+      targets.Capture(native_device_context);
       if (!targets.rtvs[0])
          return false;
 
@@ -340,8 +376,11 @@ public:
       if (!target_resource)
          return false;
       bool is_ui_target = target_resource.get() == game_device_data.ui_scene_resource.get();
-      if (!is_ui_target && game_device_data.hdr10_scene_texture)
-         is_ui_target = target_resource.get() == static_cast<ID3D11Resource*>(game_device_data.hdr10_scene_texture.get());
+      if (!is_ui_target)
+      {
+         const std::lock_guard lock(game_device_data.resources_mutex);
+         is_ui_target = game_device_data.hdr10_scene_texture && target_resource.get() == static_cast<ID3D11Resource*>(game_device_data.hdr10_scene_texture.get());
+      }
       if (!is_ui_target)
       {
          const std::shared_lock lock(device_data.mutex);
@@ -370,6 +409,14 @@ public:
                rt_desc.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
          }
 
+         // Without independent blending D3D11 applies RT0's blend to every target, so the patch below would leak onto the other targets
+         if (!desc.IndependentBlendEnable)
+         {
+            for (UINT i = 1; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++)
+               desc.RenderTarget[i] = desc.RenderTarget[0];
+            desc.IndependentBlendEnable = TRUE;
+         }
+
          D3D11_RENDER_TARGET_BLEND_DESC& rt = desc.RenderTarget[0];
          TheWalkingDeadDefinitiveSeriesGameDeviceData::UIBlendState entry;
          entry.original = blend_state;
@@ -390,32 +437,23 @@ public:
             if (rt.RenderTargetWriteMask & (D3D11_COLOR_WRITE_ENABLE_RED | D3D11_COLOR_WRITE_ENABLE_GREEN | D3D11_COLOR_WRITE_ENABLE_BLUE))
                rt.RenderTargetWriteMask = static_cast<UINT8>(rt.RenderTargetWriteMask | D3D11_COLOR_WRITE_ENABLE_ALPHA);
          }
-         else
+         else if (rt.RenderTargetWriteMask & (D3D11_COLOR_WRITE_ENABLE_RED | D3D11_COLOR_WRITE_ENABLE_GREEN | D3D11_COLOR_WRITE_ENABLE_BLUE))
          {
-            // Opaque UI: the alpha is written as one (from the blend factor, which is set to one for these draws)
-            rt.BlendEnable = TRUE;
-            rt.SrcBlend = D3D11_BLEND_ONE;
-            rt.DestBlend = D3D11_BLEND_ZERO;
-            rt.BlendOp = D3D11_BLEND_OP_ADD;
-            rt.SrcBlendAlpha = D3D11_BLEND_BLEND_FACTOR;
-            rt.DestBlendAlpha = D3D11_BLEND_ZERO;
-            rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+            // Opaque UI with color writes: write alpha too so depth/stencil-only UI draws don't stamp opaque alpha
             rt.RenderTargetWriteMask = static_cast<UINT8>(rt.RenderTargetWriteMask | D3D11_COLOR_WRITE_ENABLE_ALPHA);
-            entry.sets_blend_factor = true;
          }
          if (FAILED(native_device->CreateBlendState(&desc, entry.patched.put())))
             return false;
          blend_it = game_device_data.ui_blend_states.emplace(blend_state.get(), std::move(entry)).first;
       }
       const TheWalkingDeadDefinitiveSeriesGameDeviceData::UIBlendState& ui_blend = blend_it->second;
-      const FLOAT ui_blend_factor[4] = {1.f, 1.f, 1.f, 1.f};
 
       // Redirect RT0 to the UI texture (the other targets and the depth are kept as the game set them)
       ID3D11RenderTargetView* ui_rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
       std::copy(std::begin(targets.rtvs), std::end(targets.rtvs), ui_rtvs);
       ui_rtvs[0] = device_data.ui_texture_rtv.get();
       native_device_context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, ui_rtvs, targets.dsv);
-      native_device_context->OMSetBlendState(ui_blend.patched.get(), ui_blend.sets_blend_factor ? ui_blend_factor : blend_factor, sample_mask);
+      native_device_context->OMSetBlendState(ui_blend.patched.get(), blend_factor, sample_mask);
 
       (*original_draw_dispatch_func)();
 
@@ -430,18 +468,17 @@ public:
       if (TryDrawUIOnUITexture(native_device, native_device_context, device_data, stages, original_shader_hashes, is_custom_pass, original_draw_dispatch_func))
          return DrawOrDispatchOverrideType::Replaced;
 
-      if (!g_output_hdr10_active || !original_draw_dispatch_func || (stages & reshade::api::shader_stage::all_graphics) == 0)
+      if (!GetGameDeviceData(device_data).output_hdr10_active || !original_draw_dispatch_func || (stages & reshade::api::shader_stage::all_graphics) == 0)
          return OnDrawOrDispatchTWD(native_device, native_device_context, cmd_list_data, device_data, stages, original_shader_hashes, is_custom_pass, updated_cbuffers, original_draw_dispatch_func);
 
-      ID3D11RenderTargetView* rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
-      ID3D11DepthStencilView* dsv = nullptr;
-      native_device_context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, &dsv);
+      RenderTargetsState targets;
+      targets.Capture(native_device_context);
       bool targeting_swapchain = false;
       ComPtr<ID3D11Texture2D> back_buffer;
-      if (rtvs[0])
+      if (targets.rtvs[0])
       {
          ComPtr<ID3D11Resource> render_target;
-         rtvs[0]->GetResource(render_target.put());
+         targets.rtvs[0]->GetResource(render_target.put());
          {
             const std::shared_lock lock(device_data.mutex);
             targeting_swapchain = render_target && device_data.back_buffers.contains((uint64_t)render_target.get());
@@ -450,78 +487,60 @@ public:
             render_target->QueryInterface(IID_PPV_ARGS(back_buffer.put()));
       }
 
-      DrawOrDispatchOverrideType result;
-      ID3D11RenderTargetView* const scene_rtv = targeting_swapchain && back_buffer ? GetHDR10SceneRTV(native_device, device_data, back_buffer.get()) : nullptr;
-      if (!scene_rtv)
-      {
-         result = OnDrawOrDispatchTWD(native_device, native_device_context, cmd_list_data, device_data, stages, original_shader_hashes, is_custom_pass, updated_cbuffers, original_draw_dispatch_func);
-      }
-      else
-      {
-         // The float scene can't be bound as a resource while it's drawn on
-         ID3D11ShaderResourceView* const null_srv = nullptr;
-         native_device_context->PSSetShaderResources(hdr10_scene_slot, 1, &null_srv);
-         ID3D11RenderTargetView* redirected_rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
-         std::copy(std::begin(rtvs), std::end(rtvs), redirected_rtvs);
-         redirected_rtvs[0] = scene_rtv;
-         native_device_context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, redirected_rtvs, dsv);
+      ComPtr<ID3D11RenderTargetView> scene_rtv;
+      ComPtr<ID3D11ShaderResourceView> scene_srv;
+      if (!targeting_swapchain || !back_buffer || !GetHDR10SceneViews(native_device, device_data, back_buffer.get(), scene_rtv, scene_srv))
+         return OnDrawOrDispatchTWD(native_device, native_device_context, cmd_list_data, device_data, stages, original_shader_hashes, is_custom_pass, updated_cbuffers, original_draw_dispatch_func);
 
-         result = OnDrawOrDispatchTWD(native_device, native_device_context, cmd_list_data, device_data, stages, original_shader_hashes, is_custom_pass, updated_cbuffers, original_draw_dispatch_func);
-         if (result == DrawOrDispatchOverrideType::None)
+      // The float scene can't be bound as a resource while it's drawn on
+      ID3D11ShaderResourceView* const null_srv = nullptr;
+      native_device_context->PSSetShaderResources(hdr10_scene_slot, 1, &null_srv);
+      ID3D11RenderTargetView* redirected_rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+      std::copy(std::begin(targets.rtvs), std::end(targets.rtvs), redirected_rtvs);
+      redirected_rtvs[0] = scene_rtv.get();
+      native_device_context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, redirected_rtvs, targets.dsv);
+
+      DrawOrDispatchOverrideType result = OnDrawOrDispatchTWD(native_device, native_device_context, cmd_list_data, device_data, stages, original_shader_hashes, is_custom_pass, updated_cbuffers, original_draw_dispatch_func);
+      if (result == DrawOrDispatchOverrideType::None)
+      {
+         // What the core does before the draws it lets through (see "OnDraw_Custom()")
+         if (is_custom_pass && !updated_cbuffers)
          {
-            // What the core does before the draws it lets through (see "OnDraw_Custom()")
-            if (is_custom_pass && !updated_cbuffers)
-            {
-               SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaSettings);
-               SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaData);
-               updated_cbuffers = true;
-            }
-            (*original_draw_dispatch_func)();
-            result = DrawOrDispatchOverrideType::Replaced;
+            SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaSettings);
+            SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaData);
+            updated_cbuffers = true;
          }
-
-         // Back to the game's render targets, and the float scene to the composition
-         native_device_context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, dsv);
-         ID3D11ShaderResourceView* const scene_srv = GetGameDeviceData(device_data).hdr10_scene_srv.get();
-         native_device_context->PSSetShaderResources(hdr10_scene_slot, 1, &scene_srv);
-
-         // The display composition's HDR10 variant (compiled at boot like the default one, re-applied after shader reloads)
-         auto& native_pixel_shaders = device_data.native_pixel_shaders;
-         const std::unique_lock lock(s_mutex_shader_objects);
-         const auto hdr10_composition = native_pixel_shaders.find(CompileTimeStringHash("TWD Display Composition HDR10"));
-         const auto composition = native_pixel_shaders.find(CompileTimeStringHash("Display Composition"));
-         if (hdr10_composition != native_pixel_shaders.end() && hdr10_composition->second && composition != native_pixel_shaders.end() && composition->second.get() != hdr10_composition->second.get())
-         {
-            composition->second = hdr10_composition->second;
-         }
+         (*original_draw_dispatch_func)();
+         result = DrawOrDispatchOverrideType::Replaced;
       }
 
-      for (ID3D11RenderTargetView* rtv : rtvs)
-      {
-         if (rtv)
-            rtv->Release();
-      }
-      if (dsv)
-         dsv->Release();
+      // Back to the game's render targets, and the float scene to the composition
+      native_device_context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, targets.rtvs, targets.dsv);
+      ID3D11ShaderResourceView* const bound_scene_srv = scene_srv.get();
+      native_device_context->PSSetShaderResources(hdr10_scene_slot, 1, &bound_scene_srv);
       return result;
    }
 
-   // The float scene for the HDR10 output (see "OnDrawOrDispatch()"), (re)created at the swapchain's size
-   ID3D11RenderTargetView* GetHDR10SceneRTV(ID3D11Device* native_device, DeviceData& device_data, ID3D11Texture2D* back_buffer)
+   // The float scene for the HDR10 output (see "OnDrawOrDispatch()"), (re)created at the swapchain's size.
+   // D3D creation and destruction of replaced views happen outside "resources_mutex".
+   bool GetHDR10SceneViews(ID3D11Device* native_device, DeviceData& device_data, ID3D11Texture2D* back_buffer, ComPtr<ID3D11RenderTargetView>& out_rtv, ComPtr<ID3D11ShaderResourceView>& out_srv)
    {
       auto& game_device_data = GetGameDeviceData(device_data);
-      const std::lock_guard lock(game_device_data.resources_mutex);
       D3D11_TEXTURE2D_DESC back_buffer_desc;
       back_buffer->GetDesc(&back_buffer_desc);
-      if (game_device_data.hdr10_scene_texture)
       {
-         D3D11_TEXTURE2D_DESC desc;
-         game_device_data.hdr10_scene_texture->GetDesc(&desc);
-         if (desc.Width == back_buffer_desc.Width && desc.Height == back_buffer_desc.Height)
-            return game_device_data.hdr10_scene_rtv.get();
-         game_device_data.hdr10_scene_rtv.reset();
-         game_device_data.hdr10_scene_srv.reset();
-         game_device_data.hdr10_scene_texture.reset();
+         const std::lock_guard lock(game_device_data.resources_mutex);
+         if (game_device_data.hdr10_scene_texture && game_device_data.hdr10_scene_rtv && game_device_data.hdr10_scene_srv)
+         {
+            D3D11_TEXTURE2D_DESC desc;
+            game_device_data.hdr10_scene_texture->GetDesc(&desc);
+            if (desc.Width == back_buffer_desc.Width && desc.Height == back_buffer_desc.Height)
+            {
+               out_rtv = game_device_data.hdr10_scene_rtv;
+               out_srv = game_device_data.hdr10_scene_srv;
+               return true;
+            }
+         }
       }
       D3D11_TEXTURE2D_DESC desc = {};
       desc.Width = back_buffer_desc.Width;
@@ -532,14 +551,26 @@ public:
       desc.SampleDesc.Count = 1;
       desc.Usage = D3D11_USAGE_DEFAULT;
       desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-      if (FAILED(native_device->CreateTexture2D(&desc, nullptr, game_device_data.hdr10_scene_texture.put())) || FAILED(native_device->CreateRenderTargetView(game_device_data.hdr10_scene_texture.get(), nullptr, game_device_data.hdr10_scene_rtv.put())) || FAILED(native_device->CreateShaderResourceView(game_device_data.hdr10_scene_texture.get(), nullptr, game_device_data.hdr10_scene_srv.put())))
+      ComPtr<ID3D11Texture2D> new_texture;
+      ComPtr<ID3D11RenderTargetView> new_rtv;
+      ComPtr<ID3D11ShaderResourceView> new_srv;
+      if (FAILED(native_device->CreateTexture2D(&desc, nullptr, new_texture.put())) || FAILED(native_device->CreateRenderTargetView(new_texture.get(), nullptr, new_rtv.put())) || FAILED(native_device->CreateShaderResourceView(new_texture.get(), nullptr, new_srv.put())))
+         return false;
+      ComPtr<ID3D11Texture2D> old_texture;
+      ComPtr<ID3D11RenderTargetView> old_rtv;
+      ComPtr<ID3D11ShaderResourceView> old_srv;
       {
-         game_device_data.hdr10_scene_rtv.reset();
-         game_device_data.hdr10_scene_srv.reset();
-         game_device_data.hdr10_scene_texture.reset();
-         return nullptr;
+         const std::lock_guard lock(game_device_data.resources_mutex);
+         old_texture = std::move(game_device_data.hdr10_scene_texture);
+         old_rtv = std::move(game_device_data.hdr10_scene_rtv);
+         old_srv = std::move(game_device_data.hdr10_scene_srv);
+         game_device_data.hdr10_scene_texture = std::move(new_texture);
+         game_device_data.hdr10_scene_rtv = new_rtv;
+         game_device_data.hdr10_scene_srv = new_srv;
+         out_rtv = std::move(new_rtv);
+         out_srv = std::move(new_srv);
       }
-      return game_device_data.hdr10_scene_rtv.get();
+      return true;
    }
 
    // DLSS in place of the game's anti-aliasing resolve (0x1019BA56): the MSAA scene (t0) is resolved, then DLSS takes it with the motion vectors (t1),
@@ -605,11 +636,12 @@ public:
       { game_device_data.dlss_reset = true; return false; };
 
       // The resolved scene, same size as the output
+      const DXGI_FORMAT resolved_format = (scene_desc.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS) ? DXGI_FORMAT_R16G16B16A16_FLOAT : scene_desc.Format;
       if (game_device_data.dlss_resolved_texture)
       {
          D3D11_TEXTURE2D_DESC resolved_desc = {};
          game_device_data.dlss_resolved_texture->GetDesc(&resolved_desc);
-         if (resolved_desc.Width != output_desc.Width || resolved_desc.Height != output_desc.Height)
+         if (resolved_desc.Width != output_desc.Width || resolved_desc.Height != output_desc.Height || resolved_desc.Format != resolved_format)
             game_device_data.dlss_resolved_texture.reset();
       }
       if (!game_device_data.dlss_resolved_texture)
@@ -619,7 +651,7 @@ public:
          resolved_desc.Height = output_desc.Height;
          resolved_desc.MipLevels = 1;
          resolved_desc.ArraySize = 1;
-         resolved_desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+         resolved_desc.Format = resolved_format;
          resolved_desc.SampleDesc.Count = 1;
          resolved_desc.Usage = D3D11_USAGE_DEFAULT;
          resolved_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
@@ -664,27 +696,31 @@ public:
       settings_data.render_preset = dlss_render_preset;
       sr_implementation->UpdateSettings(sr_instance_data, native_device_context, settings_data);
 
-      ID3D11Resource* const motion_vectors = mvs_resource.get();
-
       DrawStateStack<DrawStateStackType::FullGraphics> draw_state_stack;
       DrawStateStack<DrawStateStackType::Compute> compute_state_stack;
       draw_state_stack.Cache(native_device_context, device_data.uav_max_count);
       compute_state_stack.Cache(native_device_context, device_data.uav_max_count);
 
-      native_device_context->ResolveSubresource(game_device_data.dlss_resolved_texture.get(), 0, scene_texture.get(), 0, DXGI_FORMAT_R16G16B16A16_FLOAT);
+      native_device_context->ResolveSubresource(game_device_data.dlss_resolved_texture.get(), 0, scene_texture.get(), 0, resolved_format);
 
       // FSR 4's DX12 path can't read the game's R16G16_SNORM motion vectors (ffxDispatch error 6), so it always gets the R16G16_FLOAT copy (the shader adds 0)
-      ID3D11Resource* dlss_motion_vectors = motion_vectors;
-      ID3D11VertexShader* const copy_vs = device_data.native_vertex_shaders[CompileTimeStringHash("Copy VS")].get();
-      ID3D11PixelShader* const mvs_fixup_ps = device_data.native_pixel_shaders[CompileTimeStringHash("TWD MV Fixup")].get();
+      ID3D11Resource* dlss_motion_vectors = mvs_resource.get();
+      com_ptr<ID3D11VertexShader> copy_vs;
+      com_ptr<ID3D11PixelShader> mvs_fixup_ps;
+      {
+         const std::shared_lock lock(s_mutex_shader_objects);
+         if (const auto it = device_data.native_vertex_shaders.find(CompileTimeStringHash("Copy VS")); it != device_data.native_vertex_shaders.end())
+            copy_vs = it->second;
+         if (const auto it = device_data.native_pixel_shaders.find(CompileTimeStringHash("TWD MV Fixup")); it != device_data.native_pixel_shaders.end())
+            mvs_fixup_ps = it->second;
+      }
       if ((g_dlss_mv_jitter_removal || device_data.sr_type == SR::Type::FSR_4) && copy_vs && mvs_fixup_ps)
       {
          D3D11_TEXTURE2D_DESC mvs_desc = {};
          if (game_device_data.mvs_fixed_texture)
             game_device_data.mvs_fixed_texture->GetDesc(&mvs_desc);
-         if (!game_device_data.mvs_fixed_texture || !game_device_data.mvs_fixed_rtv || !game_device_data.mvs_fixed_srv || mvs_desc.Width != output_desc.Width || mvs_desc.Height != output_desc.Height)
+         if (!game_device_data.mvs_fixed_texture || !game_device_data.mvs_fixed_rtv || mvs_desc.Width != output_desc.Width || mvs_desc.Height != output_desc.Height)
          {
-            game_device_data.mvs_fixed_srv.reset();
             game_device_data.mvs_fixed_rtv.reset();
             game_device_data.mvs_fixed_texture.reset();
             D3D11_TEXTURE2D_DESC fixed_desc = {};
@@ -696,10 +732,9 @@ public:
             fixed_desc.SampleDesc.Count = 1;
             fixed_desc.Usage = D3D11_USAGE_DEFAULT;
             fixed_desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-            if (FAILED(native_device->CreateTexture2D(&fixed_desc, nullptr, game_device_data.mvs_fixed_texture.put())) || FAILED(native_device->CreateRenderTargetView(game_device_data.mvs_fixed_texture.get(), nullptr, game_device_data.mvs_fixed_rtv.put())) || FAILED(native_device->CreateShaderResourceView(game_device_data.mvs_fixed_texture.get(), nullptr, game_device_data.mvs_fixed_srv.put())))
+            if (FAILED(native_device->CreateTexture2D(&fixed_desc, nullptr, game_device_data.mvs_fixed_texture.put())) || FAILED(native_device->CreateRenderTargetView(game_device_data.mvs_fixed_texture.get(), nullptr, game_device_data.mvs_fixed_rtv.put())))
             {
                // Falls back to the raw motion vectors below
-               game_device_data.mvs_fixed_srv.reset();
                game_device_data.mvs_fixed_rtv.reset();
                game_device_data.mvs_fixed_texture.reset();
             }
@@ -708,7 +743,7 @@ public:
          {
             // Inside the state cache, so the game's state is restored after
             SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, reshade::api::shader_stage::pixel, LumaConstantBufferType::LumaSettings);
-            DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), nullptr, copy_vs, mvs_fixup_ps, srv_mvs.get(), game_device_data.mvs_fixed_rtv.get(), output_desc.Width, output_desc.Height, false, "TWD MV Fixup");
+            DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), nullptr, copy_vs.get(), mvs_fixup_ps.get(), srv_mvs.get(), game_device_data.mvs_fixed_rtv.get(), output_desc.Width, output_desc.Height, false, "TWD MV Fixup");
             dlss_motion_vectors = game_device_data.mvs_fixed_texture.get();
          }
       }
@@ -719,8 +754,8 @@ public:
       draw_data.motion_vectors = dlss_motion_vectors;
       draw_data.depth_buffer = depth_resource.get();
       draw_data.pre_exposure = 0.f;
-      draw_data.jitter_x = g_dlss_jitter_x;
-      draw_data.jitter_y = g_dlss_jitter_y;
+      draw_data.jitter_x = game_device_data.dlss_jitter_x;
+      draw_data.jitter_y = game_device_data.dlss_jitter_y;
       draw_data.reset = reset;
       draw_data.near_plane = 0.1; // Same as Just Cause 3 (not from the game's CPU projection)
       draw_data.far_plane = 40000.0;
@@ -743,9 +778,11 @@ public:
                .BindFlags = D3D11_BIND_SHADER_RESOURCE,
             };
             const D3D11_SUBRESOURCE_DATA exposure_data = {.pSysMem = &device_data.sr_exposure_texture_value, .SysMemPitch = sizeof(float)};
-            native_device->CreateTexture2D(&exposure_desc, &exposure_data, &device_data.sr_exposure);
+            if (FAILED(native_device->CreateTexture2D(&exposure_desc, &exposure_data, &device_data.sr_exposure)))
+               device_data.sr_exposure.reset();
          }
-         draw_data.exposure = device_data.sr_exposure.get();
+         if (device_data.sr_exposure)
+            draw_data.exposure = device_data.sr_exposure.get();
       }
 
       const bool dlss_succeeded = sr_implementation->Draw(sr_instance_data, native_device_context, draw_data);
@@ -763,12 +800,16 @@ public:
       game_device_data.dlss_output_height = output_desc.Height;
       game_device_data.dlss_sr_type = device_data.sr_type;
       device_data.has_drawn_sr = true;
+#if DEVELOPMENT
       g_dlss_draws_frame++;
+#endif
       return true;
    }
 
    DrawOrDispatchOverrideType OnDrawOrDispatchTWD(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, reshade::api::shader_stage stages, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, bool is_custom_pass, bool& updated_cbuffers, std::function<void()>* original_draw_dispatch_func)
    {
+      if ((stages & reshade::api::shader_stage::all_graphics) == 0)
+         return DrawOrDispatchOverrideType::None;
       auto& game_device_data = GetGameDeviceData(device_data);
 
       // The linear depth pass: its DSV is the scene's depth, remembered for the scene depth draws (see "OnDrawOrDispatchTWD()" jitter)
@@ -782,12 +823,11 @@ public:
          game_device_data.scene_depth_resource.reset();
          if (dsv)
             dsv->GetResource(game_device_data.scene_depth_resource.put());
-         g_scene_depth_phase = true;
+         game_device_data.scene_depth_phase = true;
       }
 
       // DLSS jitter (the scene draws, the ones with the MSAA depth of the output size, are shifted by this frame's sub-pixel jitter, see "OnPresent()")
-      const bool jitter_active = g_dlss_jitter_x != 0.f || g_dlss_jitter_y != 0.f;
-      if (original_draw_dispatch_func && jitter_active)
+      if (original_draw_dispatch_func && (game_device_data.dlss_jitter_x != 0.f || game_device_data.dlss_jitter_y != 0.f))
       {
          ComPtr<ID3D11DepthStencilView> dsv;
          native_device_context->OMGetRenderTargets(0, nullptr, dsv.put());
@@ -801,10 +841,8 @@ public:
          if (dsv_texture)
             dsv_texture->GetDesc(&dsv_desc);
          const bool scene_msaa_draw = dsv_texture && dsv_desc.SampleDesc.Count > 1 && dsv_desc.Width == (UINT)(device_data.output_resolution.x + 0.5f) && dsv_desc.Height == (UINT)(device_data.output_resolution.y + 0.5f);
-         const bool scene_depth_draw = g_scene_depth_phase && !is_linear_depth_pass && dsv_resource && dsv_resource.get() == game_device_data.scene_depth_resource.get();
-         const bool scene_draw = scene_msaa_draw || scene_depth_draw;
-         const bool apply_jitter = jitter_active && scene_draw;
-         if (apply_jitter)
+         const bool scene_depth_draw = game_device_data.scene_depth_phase && !is_linear_depth_pass && dsv_resource && dsv_resource.get() == game_device_data.scene_depth_resource.get();
+         if (scene_msaa_draw || scene_depth_draw)
          {
             D3D11_VIEWPORT viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
             UINT viewport_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
@@ -815,13 +853,16 @@ public:
                for (UINT i = 0; i < viewport_count; i++)
                {
                   modified_viewports[i] = viewports[i];
-                  if (apply_jitter)
-                  {
-                     modified_viewports[i].TopLeftX += g_dlss_jitter_x;
-                     modified_viewports[i].TopLeftY += g_dlss_jitter_y;
-                  }
+                  modified_viewports[i].TopLeftX += game_device_data.dlss_jitter_x;
+                  modified_viewports[i].TopLeftY += game_device_data.dlss_jitter_y;
                }
                native_device_context->RSSetViewports(viewport_count, modified_viewports);
+               if (is_custom_pass && !updated_cbuffers)
+               {
+                  SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaSettings);
+                  SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaData);
+                  updated_cbuffers = true;
+               }
                (*original_draw_dispatch_func)();
                native_device_context->RSSetViewports(viewport_count, viewports);
                return DrawOrDispatchOverrideType::Replaced;
@@ -834,22 +875,21 @@ public:
       const bool is_aa_resolve = original_draw_dispatch_func && original_shader_hashes.Contains(pixel_shader_hash_aa_resolve, reshade::api::shader_stage::pixel);
       // DLSS replaces the resolve when it can (see "TryDrawDLSS()"); RCAS then sharpens RTV0 without drawing the resolve again
       if (is_aa_resolve)
-         g_scene_depth_phase = false;
+         game_device_data.scene_depth_phase = false;
       if (is_aa_resolve)
          device_data.taa_detected = true; // The overlay's SR tick: the game's AA resolve that DLSS replaces runs
       const bool dlss_drawn = is_aa_resolve && TryDrawDLSS(native_device, native_device_context, cmd_list_data, device_data, game_device_data);
       DrawOrDispatchOverrideType result = dlss_drawn ? DrawOrDispatchOverrideType::Replaced : DrawOrDispatchOverrideType::None;
       if (g_rcas_sharpness > 0.f && is_aa_resolve && PrepareRCAS(native_device, device_data))
       {
-         ID3D11RenderTargetView* rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
-         ID3D11DepthStencilView* dsv = nullptr;
-         native_device_context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, &dsv);
+         RenderTargetsState targets;
+         targets.Capture(native_device_context);
 
          ComPtr<ID3D11Texture2D> scene_texture;
-         if (rtvs[0])
+         if (targets.rtvs[0])
          {
             ComPtr<ID3D11Resource> scene_resource;
-            rtvs[0]->GetResource(scene_resource.put());
+            targets.rtvs[0]->GetResource(scene_resource.put());
             if (scene_resource)
                scene_resource->QueryInterface(IID_PPV_ARGS(scene_texture.put()));
          }
@@ -892,19 +932,11 @@ public:
             if (game_device_data.rcas_source_srv)
             {
                native_device_context->CopyResource(game_device_data.rcas_source_texture.get(), scene_texture.get());
-               DrawRCAS(native_device_context, device_data, game_device_data.rcas_source_srv.get(), rtvs[0], g_rcas_sharpness);
+               DrawRCAS(native_device_context, device_data, game_device_data.rcas_source_srv.get(), targets.rtvs[0], g_rcas_sharpness);
             }
             // Back to the game's render targets (DrawRCAS restores its own state)
-            native_device_context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, dsv);
+            native_device_context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, targets.rtvs, targets.dsv);
          }
-
-         for (ID3D11RenderTargetView* rtv : rtvs)
-         {
-            if (rtv)
-               rtv->Release();
-         }
-         if (dsv)
-            dsv->Release();
       }
 
       return result; // Don't cancel the original draw call unless it was replaced above
@@ -912,16 +944,14 @@ public:
    void OnPresent(ID3D11Device* native_device, DeviceData& device_data) override
    {
       auto& game_device_data = GetGameDeviceData(device_data);
-      g_scene_depth_phase = false;
+      game_device_data.scene_depth_phase = false;
       game_device_data.ui_phase = false;
       game_device_data.mask_composite_drawn = false;
       game_device_data.ui_scene_resource.reset();
 
       // DLSS: this frame's sub-pixel jitter for the scene draws of the next frame (picked once per frame, only if DLSS drew this frame)
-      g_dlss_jitter_x = 0.f;
-      g_dlss_jitter_y = 0.f;
-      cb_luma_global_settings.GameSettings.SRJitterX = 0.f;
-      cb_luma_global_settings.GameSettings.SRJitterY = 0.f;
+      game_device_data.dlss_jitter_x = 0.f;
+      game_device_data.dlss_jitter_y = 0.f;
       const SR::Type sr_type = device_data.sr_type;
       const bool sr_drawn = device_data.has_drawn_sr && sr_type != SR::Type::None && !device_data.sr_suppressed;
       if (sr_drawn)
@@ -930,13 +960,13 @@ public:
          auto* sr_instance_data = device_data.GetSRInstanceData();
          if (sr_implementation_it != sr_implementations.end() && sr_implementation_it->second && sr_instance_data)
          {
-            const unsigned int phase = cb_luma_global_settings.FrameIndex % unsigned int((std::max)(sr_implementation_it->second->GetJitterPhases(sr_instance_data), 1));
-            g_dlss_jitter_x = SR::HaltonSequence(phase, 2);
-            g_dlss_jitter_y = SR::HaltonSequence(phase, 3);
+            const unsigned int phase = cb_luma_global_settings.FrameIndex % static_cast<unsigned int>((std::max)(sr_implementation_it->second->GetJitterPhases(sr_instance_data), 1));
+            game_device_data.dlss_jitter_x = SR::HaltonSequence(phase, 2);
+            game_device_data.dlss_jitter_y = SR::HaltonSequence(phase, 3);
          }
       }
-      cb_luma_global_settings.GameSettings.SRJitterX = g_dlss_jitter_x;
-      cb_luma_global_settings.GameSettings.SRJitterY = g_dlss_jitter_y;
+      cb_luma_global_settings.GameSettings.SRJitterX = game_device_data.dlss_jitter_x;
+      cb_luma_global_settings.GameSettings.SRJitterY = game_device_data.dlss_jitter_y;
       device_data.render_resolution.x = device_data.output_resolution.x;
       device_data.render_resolution.y = device_data.output_resolution.y;
 
@@ -944,17 +974,24 @@ public:
       cb_luma_global_settings.SRType = sr_drawn ? static_cast<uint32_t>(sr_type) + 1 : 0;
       device_data.cb_luma_global_settings_dirty = true;
 
+#if DEVELOPMENT
       g_dlss_draws_last_frame = g_dlss_draws_frame;
       g_dlss_draws_frame = 0;
+#endif
       device_data.has_drawn_sr = false;
 
       // HDR10 output: the float scene starts the next frame black, as the swapchain would have been cleared (see "OnDrawOrDispatch()")
-      if (game_device_data.hdr10_scene_rtv)
+      ComPtr<ID3D11RenderTargetView> hdr10_rtv;
+      {
+         const std::lock_guard lock(game_device_data.resources_mutex);
+         hdr10_rtv = game_device_data.hdr10_scene_rtv;
+      }
+      if (hdr10_rtv)
       {
          ComPtr<ID3D11DeviceContext> native_device_context;
          native_device->GetImmediateContext(native_device_context.put());
          const FLOAT black[4] = {0.f, 0.f, 0.f, 0.f};
-         native_device_context->ClearRenderTargetView(game_device_data.hdr10_scene_rtv.get(), black);
+         native_device_context->ClearRenderTargetView(hdr10_rtv.get(), black);
       }
       device_data.has_drawn_main_post_processing = true;
    }
@@ -963,7 +1000,6 @@ public:
    {
       reshade::api::effect_runtime* runtime = nullptr;
 
-      // ReShade.ini is ready here, so load its values.
       reshade::get_config_value(runtime, NAME, "HighlightsRolloffStrength", cb_luma_global_settings.GameSettings.HighlightsRolloffStrength);
       reshade::get_config_value(runtime, NAME, "VanillaHueRestore", cb_luma_global_settings.GameSettings.VanillaHueRestore);
       reshade::get_config_value(runtime, NAME, "BloomMatchVanilla", cb_luma_global_settings.GameSettings.BloomMatchVanilla);
@@ -971,6 +1007,10 @@ public:
       reshade::get_config_value(runtime, NAME, "SDRTonemap", cb_luma_global_settings.GameSettings.SDRTonemap);
       reshade::get_config_value(runtime, NAME, "RCASSharpness", g_rcas_sharpness);
       reshade::get_config_value(runtime, NAME, "EnthusiastTooltips", g_enthusiast_tooltips);
+
+      cb_luma_global_settings.GameSettings.HighlightsRolloffStrength = std::clamp(cb_luma_global_settings.GameSettings.HighlightsRolloffStrength, 0.7f, 4.f);
+      cb_luma_global_settings.GameSettings.VanillaHueRestore = std::clamp(cb_luma_global_settings.GameSettings.VanillaHueRestore, 0.f, 1.f);
+      g_rcas_sharpness = std::clamp(g_rcas_sharpness, 0.f, 1.f);
    }
 
    void DrawImGuiSettings(DeviceData& device_data) override
@@ -1010,13 +1050,13 @@ public:
          "Restores hue (75%) and chroma toward the vanilla SDR tonemap of the same pixel. 1 = vanilla hues, 0 = raw HDR colors. Default 1.");
       if (DrawResetButton(cb_luma_global_settings.GameSettings.VanillaHueRestore, default_luma_global_game_settings.VanillaHueRestore, "VanillaHueRestore", runtime))
          device_data.cb_luma_global_settings_dirty = true;
-      if (ImGui::SliderFloat("Highlight Rolloff##HighlightsRolloffStrength", &cb_luma_global_settings.GameSettings.HighlightsRolloffStrength, 0.6f, 4.f, "%.2f"))
+      if (ImGui::SliderFloat("Highlight Rolloff##HighlightsRolloffStrength", &cb_luma_global_settings.GameSettings.HighlightsRolloffStrength, 0.7f, 4.f, "%.2f"))
       {
          reshade::set_config_value(runtime, NAME, "HighlightsRolloffStrength", cb_luma_global_settings.GameSettings.HighlightsRolloffStrength);
          device_data.cb_luma_global_settings_dirty = true;
       }
       tooltip("How gently the brightest highlights are eased into your display's peak brightness. Higher is softer and starts earlier, lower keeps more punch near the peak. Default 1.",
-         "Per channel C-infinity rolloff in the final HDR10 encode, anchored at 80% of the display peak (relative to paper white). Below about 0.65 it can overshoot the peak. Default 1.");
+         "Per channel C-infinity rolloff in the final HDR10 encode, anchored at paper white (or 80% of the display peak when peak < 1.25x paper white). Default 1.");
       if (DrawResetButton(cb_luma_global_settings.GameSettings.HighlightsRolloffStrength, default_luma_global_game_settings.HighlightsRolloffStrength, "HighlightsRolloffStrength", runtime))
          device_data.cb_luma_global_settings_dirty = true;
       ImGui::EndDisabled();
@@ -1036,8 +1076,8 @@ public:
          device_data.cb_luma_global_settings_dirty = true;
       ImGui::EndDisabled();
 
-      // SDR Output: HDR output is already dithered
-      begin_section("SDR Output", !hdr, "Off: HDR output is already dithered.");
+      // SDR Output: only applies in SDR with the Luma tonemap
+      begin_section("SDR Output", !hdr && luma_tonemap, hdr ? "Off: SDR output only." : needs_luma_tonemap);
       bool dithering = cb_luma_global_settings.GameSettings.Dithering > 0.f;
       if (ImGui::Checkbox("Dithering##Dithering", &dithering))
       {
@@ -1104,7 +1144,6 @@ public:
 
    void PrintImGuiAbout() override
    {
-      // Remember to credit Luma developers, the game mod creators, and all third party code that is used (plus, optionally, testers too)
       ImGui::Text("The Walking Dead Definitive Series Luma mod");
       ImGui::Text("Mod made by Ostad.");
       ImGui::Text("Upscaling: NVIDIA DLSS, AMD FidelityFX Super Resolution 3 and 4, and Intel XeSS.");
@@ -1113,20 +1152,16 @@ public:
    }
 };
 
-// This is where everything starts from, the very first call to the dll.
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved)
 {
    if (ul_reason_for_call == DLL_PROCESS_ATTACH)
    {
-      // Setup the globals (e.g. name etc). It's good to do this stuff before registering the ReShade addon, to make sure the names are up to date.
       const char* project_name = PROJECT_NAME;
-      const char* cleared_project_name = (project_name[0] == '_') ? (project_name + 1) : project_name; // Remove the potential "_" at the beginning. This can include spaces!
+      const char* cleared_project_name = (project_name[0] == '_') ? (project_name + 1) : project_name;
 
-      uint32_t mod_version = 1; // Increase this to reset the game settings and shader binaries after making large changes to your mod
+      uint32_t mod_version = 1;
       Globals::SetGlobals(cleared_project_name, "The Walking Dead Definitive Series Luma mod", "", mod_version);
 
-      // The following can be toggled in the dev settings (it generally only fully applies after changing the game's resolution).
-      // Default these to "false" for the mod to not do "anything" that might cause issues with the game by default.
       swapchain_format_upgrade_type = TextureFormatUpgradesType::AllowedEnabled;
       force_vanilla_swapchain_linear = true; // The game writes the swapchain through an sRGB view: vanilla output was sRGB encoded by the hardware.
       use_os_reference_white_level = false;  // Explicit Scene and UI Paper White sliders (the OS reference white mode only shows one), as the UI is separated
@@ -1135,7 +1170,6 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       ui_separation_format = DXGI_FORMAT_R16G16B16A16_FLOAT;
       ui_separation_use_ui_hashes_only = true;
       texture_format_upgrades_type = TextureFormatUpgradesType::AllowedEnabled;
-      // Texture upgrades (8 bit unorm and 11 bit float etc to 16 bit float)
       texture_upgrade_formats = {
          reshade::api::format::r8g8b8a8_unorm,
          reshade::api::format::r8g8b8a8_unorm_srgb,
@@ -1156,20 +1190,13 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 
          reshade::api::format::r11g11b10_float,
       };
-      // Set this to the size and type of the main color grading LUT you might want to upgrade (optional)
-      texture_format_upgrades_lut_size = 32;
-      texture_format_upgrades_lut_dimensions = LUTDimensions::_2D;
-      // In case the textures failed to upgrade, tweak the filtering conditions to be more lenient (e.g. aspect ratio checks etc).
       texture_format_upgrades_2d_size_filters = 0 | (uint32_t)TextureFormatUpgrades2DSizeFilters::SwapchainResolution | (uint32_t)TextureFormatUpgrades2DSizeFilters::SwapchainAspectRatio;
 
-      // Update samplers to override the mip bias
-      enable_samplers_upgrade = false;
+      // Lets the upscaler's texture mip bias reach the game's (anisotropic) material samplers (see "OnPresent()"); shadow comparisons keep theirs
+      enable_samplers_upgrade = true;
+      upgrade_comparison_samplers = false;
 
-#if DEVELOPMENT // If you want to track any shader names over time, you can hardcode them here by hash (they can be a useful reference in the pipeline)
-      forced_shader_names.emplace(std::stoul("FD2925B4", nullptr, 16), "Tracked Shader Name");
-#endif
-
-#if !DEVELOPMENT // Put shaders that a previous version of the mod used but has ever since been deleted here, so that users updating the mod from an older version won't accidentally load them
+#if !DEVELOPMENT
       old_shader_file_names.emplace("Bloom_0xDC9373A8.ps_5_0.hlsl");
       old_shader_file_names.emplace("Tonemap_0x70F2E90E_0xF0D113B3_0xB4511668_0x0855D3C9_0xF3B2850E_0x588F0A7D_0x71E80209_0x1AF00D20_0x2A9397C5_0x0A252228.ps_5_0.hlsl");
 #endif
@@ -1177,8 +1204,6 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       // The grade/tonemap permutations share "Tonemap_0x########.ps_5_0.hlsl" (a full hash list in the file name would pass the 260 character path limit)
       redirected_shader_hashes["Tonemap"] = {"70F2E90E", "F0D113B3", "B4511668", "0855D3C9", "F3B2850E", "588F0A7D", "71E80209", "1AF00D20", "2A9397C5", "0A252228", "70170639", "E5BFCF53", "F29AB300"};
 
-      // Create your game sub-class instance (it will be automatically destroyed on exit).
-      // You do not need to do this if you have no custom data to store.
       game = new TheWalkingDeadDefinitiveSeries();
    }
 
