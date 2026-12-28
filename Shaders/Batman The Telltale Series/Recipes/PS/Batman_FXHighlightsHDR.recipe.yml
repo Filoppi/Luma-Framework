@@ -1,0 +1,229 @@
+version: 1
+env:
+  # Cbuffer element of LumaGlobalSettings.DisplayMode (cb13[2].x). Supplied by main.cpp.
+  display_mode_element: 2
+  # Cbuffer element of GameSettings.FXHighlightBoost (.w, row 6 in dev / row 4 in release). Supplied by main.cpp.
+  fx_boost_element: 6
+steps:
+  # Expands bright particle/FX texels above paper white in HDR (DisplayMode == 1), preserving hue.
+  # Disabled at draw time when TONEMAP_TYPE == 0.
+  # Probes (no rewrite). All must match for the rewrite to apply.
+  - kind: apply_rule
+    name: probe_fx_fog
+    required: false
+    rewrite_mode: none
+    rule:
+      match:
+        - opcode: mad
+          operands:
+            - type: temp
+            - type: input
+              components: { selection_mode: swizzle, value: wwww }
+            - type: temp
+            - type: constant_buffer
+              immediates_u32: [2, 5]
+  - kind: apply_rule
+    name: probe_fx_desat_dp3
+    required: false
+    rewrite_mode: none
+    rule:
+      match:
+        - opcode: dp3
+          operands:
+            - type: temp
+            - type: temp
+            - type: immediate32
+              immediates_f32: [0.3, 0.59, 0.11, 0.0]
+  - kind: apply_rule
+    name: probe_fx_desat_mad
+    required: false
+    rewrite_mode: none
+    rule:
+      match:
+        - opcode: mad
+          operands:
+            - type: temp
+            - type: temp
+            - type: constant_buffer
+              immediates_u32: [0, 0]
+            - type: temp
+  - kind: apply_rule
+    name: probe_fx_final_mul
+    required: false
+    rewrite_mode: none
+    rule:
+      match:
+        - opcode: mul
+          operands:
+            - type: output
+              components: { selection_mode: mask, value: xyz }
+            - type: temp
+            - type: constant_buffer
+              immediates_u32: [1, 6]
+              components: { selection_mode: swizzle, value: xxxx }
+
+  # Temps and luma_settings (cb13[7], 112 bytes; fits both Release and Development).
+  - kind: add_resource
+    name: add_fx_highlight_resources
+    condition:
+      and:
+        - is: probe_fx_fog
+        - is: probe_fx_desat_dp3
+        - is: probe_fx_desat_mad
+        - is: probe_fx_final_mul
+    temps: [fx_t, fx_a]
+    cbuffers:
+      - handle: luma_settings
+        register_index: 13
+        elements: 7
+
+  # ---- Replaces "mul o0.xyz, rX.xyzx, cb1[6].xxxx" ----
+  - kind: apply_rule
+    name: hdr_expand_fx_highlights
+    rewrite_mode: replace
+    condition:
+      and:
+        - is: probe_fx_fog
+        - is: probe_fx_desat_dp3
+        - is: probe_fx_desat_mad
+        - is: probe_fx_final_mul
+    rule:
+      match:
+        - opcode: mul
+          operands:
+            - type: output
+              capture: fx_out
+              components: { selection_mode: mask, value: xyz }
+            - type: temp
+              capture: fx_src
+            - type: constant_buffer
+              immediates_u32: [1, 6]
+              capture: fx_scale
+              components: { selection_mode: swizzle, value: xxxx }
+      emit:
+        # t = rX * cb1[6].x (the vanilla colour)
+        - opcode: mul
+          operands:
+            - type: temp
+              handle: { name: fx_t }
+              components: { selection_mode: mask, value: xyz }
+            - capture: fx_src
+            - capture: fx_scale
+        # m = max(t.r, t.g, t.b)
+        - opcode: max
+          operands:
+            - type: temp
+              handle: { name: fx_a }
+              components: { selection_mode: mask, value: x }
+            - type: temp
+              handle: { name: fx_t }
+              components: { selection_mode: swizzle, value: xxxx }
+            - type: temp
+              handle: { name: fx_t }
+              components: { selection_mode: swizzle, value: yyyy }
+        - opcode: max
+          operands:
+            - type: temp
+              handle: { name: fx_a }
+              components: { selection_mode: mask, value: x }
+            - type: temp
+              handle: { name: fx_a }
+              components: { selection_mode: swizzle, value: xxxx }
+            - type: temp
+              handle: { name: fx_t }
+              components: { selection_mode: swizzle, value: zzzz }
+        # y = m - 0.6
+        - opcode: add
+          operands:
+            - type: temp
+              handle: { name: fx_a }
+              components: { selection_mode: mask, value: y }
+            - type: temp
+              handle: { name: fx_a }
+              components: { selection_mode: swizzle, value: xxxx }
+            - type: immediate32
+              immediates_f32: [-0.6, -0.6, -0.6, -0.6]
+        # y = saturate((m - 0.6) / 0.4)  (multiplied by 2.5, the same value)
+        - opcode: mul
+          saturate: true
+          operands:
+            - type: temp
+              handle: { name: fx_a }
+              components: { selection_mode: mask, value: y }
+            - type: temp
+              handle: { name: fx_a }
+              components: { selection_mode: swizzle, value: yyyy }
+            - type: immediate32
+              immediates_f32: [2.5, 2.5, 2.5, 2.5]
+        # y = e * e
+        - opcode: mul
+          operands:
+            - type: temp
+              handle: { name: fx_a }
+              components: { selection_mode: mask, value: y }
+            - type: temp
+              handle: { name: fx_a }
+              components: { selection_mode: swizzle, value: yyyy }
+            - type: temp
+              handle: { name: fx_a }
+              components: { selection_mode: swizzle, value: yyyy }
+        # z = FXHighlightBoost - 1
+        - opcode: add
+          operands:
+            - type: temp
+              handle: { name: fx_a }
+              components: { selection_mode: mask, value: z }
+            - type: constant_buffer
+              handle: { name: luma_settings, element_index: fx_boost_element }
+              components: { selection_mode: swizzle, value: wwww }
+            - type: immediate32
+              immediates_f32: [-1.0, -1.0, -1.0, -1.0]
+        # w = DisplayMode == 1 (all ones or zero)
+        - opcode: ieq
+          operands:
+            - type: temp
+              handle: { name: fx_a }
+              components: { selection_mode: mask, value: w }
+            - type: constant_buffer
+              handle: { name: luma_settings, element_index: display_mode_element }
+              components: { selection_mode: select, value: x }
+            - type: immediate32
+              immediates_u32: [1, 1, 1, 1]
+        # z = HDR ? FXHighlightBoost - 1 : 0
+        - opcode: movc
+          operands:
+            - type: temp
+              handle: { name: fx_a }
+              components: { selection_mode: mask, value: z }
+            - type: temp
+              handle: { name: fx_a }
+              components: { selection_mode: swizzle, value: wwww }
+            - type: temp
+              handle: { name: fx_a }
+              components: { selection_mode: swizzle, value: zzzz }
+            - type: immediate32
+              immediates_f32: [0.0, 0.0, 0.0, 0.0]
+        # z = 1 + e * e * g  (the scale; exactly 1 when not HDR)
+        - opcode: mad
+          operands:
+            - type: temp
+              handle: { name: fx_a }
+              components: { selection_mode: mask, value: z }
+            - type: temp
+              handle: { name: fx_a }
+              components: { selection_mode: swizzle, value: yyyy }
+            - type: temp
+              handle: { name: fx_a }
+              components: { selection_mode: swizzle, value: zzzz }
+            - type: immediate32
+              immediates_f32: [1.0, 1.0, 1.0, 1.0]
+        # o0.xyz = t * scale
+        - opcode: mul
+          operands:
+            - capture: fx_out
+            - type: temp
+              handle: { name: fx_t }
+              components: { selection_mode: swizzle, value: xyzx }
+            - type: temp
+              handle: { name: fx_a }
+              components: { selection_mode: swizzle, value: zzzz }

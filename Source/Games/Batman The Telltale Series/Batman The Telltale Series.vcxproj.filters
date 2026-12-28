@@ -1,0 +1,18 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <ClCompile Include="main.cpp" />
+    <ClCompile Include="..\..\Core\unity_build.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="constant_capture.h" />
+    <ClInclude Include="dxbc.h" />
+    <ClInclude Include="motion_vector_patch.h" />
+    <ClInclude Include="light_cap_patch.h" />
+    <ClInclude Include="prepass_family.h" />
+    <ClInclude Include="emissive_auto.h" />
+    <ClInclude Include="motion_vectors.h" />
+    <ClInclude Include="perf_timers.h" />
+    <ClInclude Include="texture_filtering.h" />
+  </ItemGroup>
+</Project>

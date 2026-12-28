@@ -1,0 +1,722 @@
+version: 1
+env:
+  # Cbuffer element of LumaGlobalSettings.DisplayMode (cb13[2].x). Supplied by main.cpp.
+  display_mode_element: 2
+  # Cbuffer element of GameSettings row 0 (6 in development builds, 4 in release).
+  # .y = VanillaHueRestore (0..1), .z = SDRTonemap (>0 enables SDR rolloff path). Supplied by main.cpp.
+  game_settings_element: 6
+steps:
+  # Expands curve tonemaps past SDR white when F = (DisplayMode == 1) OR (SDRTonemap > 0), and
+  # removes the levels mad_sat clip on cb1[10] under the same gate. Disabled at draw time when TONEMAP_TYPE == 0.
+  # Family 1: min rD.xyz, rS, cb1[37].wwww + ge ..., cb1[9].xxxx
+  # Family 2: min rD.xyz, rS, cb1[37].xyzx + ge ..., cb1[27].xyzx
+
+  # Probes (no rewrite).
+  - kind: apply_rule
+    name: probe_clamp_f1
+    required: false
+    rewrite_mode: none
+    rule:
+      match:
+        - opcode: min
+          operands:
+            - type: temp
+              components: { selection_mode: mask, value: xyz }
+            - type: temp
+            - type: constant_buffer
+              immediates_u32: [1, 37]
+              components: { selection_mode: swizzle, value: wwww }
+  - kind: apply_rule
+    name: probe_knee_f1
+    required: false
+    rewrite_mode: none
+    rule:
+      match:
+        - opcode: ge
+          operands:
+            - type: temp
+            - type: temp
+            - type: constant_buffer
+              immediates_u32: [1, 9]
+              components: { selection_mode: swizzle, value: xxxx }
+  - kind: apply_rule
+    name: probe_clamp_f2
+    required: false
+    rewrite_mode: none
+    rule:
+      match:
+        - opcode: min
+          operands:
+            - type: temp
+              components: { selection_mode: mask, value: xyz }
+            - type: temp
+            - type: constant_buffer
+              immediates_u32: [1, 37]
+              components: { selection_mode: swizzle, value: xyzx }
+  - kind: apply_rule
+    name: probe_knee_f2
+    required: false
+    rewrite_mode: none
+    rule:
+      match:
+        - opcode: ge
+          operands:
+            - type: temp
+            - type: temp
+            - type: constant_buffer
+              immediates_u32: [1, 27]
+              components: { selection_mode: swizzle, value: xyzx }
+  # The curve's last two instructions, consecutive: mad rG.xyz, rG.xyzx, rA, rB / div rG.xyz, rG.xyzx, rC.
+  - kind: apply_rule
+    name: probe_hue_pair
+    required: false
+    rewrite_mode: none
+    rule:
+      match:
+        - opcode: mad
+          operands:
+            - type: temp
+              components: { selection_mode: mask, value: xyz }
+            - type: temp
+              components: { selection_mode: swizzle, value: xyzx }
+            - type: temp
+            - type: temp
+        - opcode: div
+          operands:
+            - type: temp
+              components: { selection_mode: mask, value: xyz }
+            - type: temp
+              components: { selection_mode: swizzle, value: xyzx }
+            - type: temp
+  # Levels probe (mad_sat rD.xyz, rS, cb1[10].xxxx, cb1[10].yyyy).
+  - kind: apply_rule
+    name: probe_levels_cb1
+    required: false
+    rewrite_mode: none
+    rule:
+      match:
+        - opcode: mad
+          saturate: true
+          operands:
+            - type: temp
+              components: { selection_mode: mask, value: xyz }
+            - type: temp
+            - type: constant_buffer
+              immediates_u32: [1, 10]
+              components: { selection_mode: swizzle, value: xxxx }
+            - type: constant_buffer
+              immediates_u32: [1, 10]
+              components: { selection_mode: swizzle, value: yyyy }
+
+  # Shared flag temps + luma_settings (cb13[7], 112 bytes; fits both Release and Development).
+  # Levels-only shaders allocate only these 2 temps instead of all 13.
+  - kind: add_resource
+    name: add_luma_settings_and_flags
+    condition:
+      or:
+        - and:
+            - is: probe_clamp_f1
+            - is: probe_knee_f1
+            - is: probe_hue_pair
+        - and:
+            - is: probe_clamp_f2
+            - is: probe_knee_f2
+            - is: probe_hue_pair
+        - is: probe_levels_cb1
+    temps: [hdr_flag, sdr_flag]
+    cbuffers:
+      - handle: luma_settings
+        register_index: 13
+        elements: 7
+
+  # Extra temps used only by the curve tonemap expansion and hue restore rules.
+  - kind: add_resource
+    name: add_curve_temps
+    condition:
+      or:
+        - and:
+            - is: probe_clamp_f1
+            - is: probe_knee_f1
+            - is: probe_hue_pair
+        - and:
+            - is: probe_clamp_f2
+            - is: probe_knee_f2
+            - is: probe_hue_pair
+    temps: [clip_x, clip_m, clip_n, clip_d, clip_v, carry, hue_g, hue_y, hue_k, hue_h, hue_cm]
+
+  # ---- Site 1 (both curve families): replaces "min clip_dest.xyz, clip_src, cb1[37].{wwww|xyzx}" ----
+  - kind: apply_rule
+    name: hdr_expand_clamp
+    required: false
+    rewrite_mode: replace
+    condition:
+      or:
+        - and:
+            - is: probe_clamp_f1
+            - is: probe_knee_f1
+            - is: probe_hue_pair
+        - and:
+            - is: probe_clamp_f2
+            - is: probe_knee_f2
+            - is: probe_hue_pair
+    rule:
+      match:
+        - opcode: min
+          operands:
+            - type: temp
+              capture: clip_dest
+              components: { selection_mode: mask, value: xyz }
+            - type: temp
+              capture: clip_src
+            - type: constant_buffer
+              immediates_u32: [1, 37]
+              capture: clip_limit
+      emit:
+        # x = max(S, 0)
+        - opcode: max
+          operands:
+            - type: temp
+              handle: { name: clip_x }
+              components: { selection_mode: mask, value: xyz }
+            - capture: clip_src
+            - type: immediate32
+              immediates_f32: [0.0, 0.0, 0.0, 0.0]
+        # m = max(x.r, x.g, x.b)
+        - opcode: max
+          operands:
+            - type: temp
+              handle: { name: clip_m }
+              components: { selection_mode: mask, value: x }
+            - type: temp
+              handle: { name: clip_x }
+              components: { selection_mode: swizzle, value: xxxx }
+            - type: temp
+              handle: { name: clip_x }
+              components: { selection_mode: swizzle, value: yyyy }
+        - opcode: max
+          operands:
+            - type: temp
+              handle: { name: clip_m }
+              components: { selection_mode: mask, value: x }
+            - type: temp
+              handle: { name: clip_m }
+              components: { selection_mode: swizzle, value: xxxx }
+            - type: temp
+              handle: { name: clip_x }
+              components: { selection_mode: swizzle, value: zzzz }
+        # t = max(m - 0.5, 0)
+        - opcode: add
+          operands:
+            - type: temp
+              handle: { name: clip_m }
+              components: { selection_mode: mask, value: y }
+            - type: temp
+              handle: { name: clip_m }
+              components: { selection_mode: swizzle, value: xxxx }
+            - type: immediate32
+              immediates_f32: [-0.5, -0.5, -0.5, -0.5]
+        - opcode: max
+          operands:
+            - type: temp
+              handle: { name: clip_m }
+              components: { selection_mode: mask, value: y }
+            - type: temp
+              handle: { name: clip_m }
+              components: { selection_mode: swizzle, value: yyyy }
+            - type: immediate32
+              immediates_f32: [0.0, 0.0, 0.0, 0.0]
+        # z = 2*t*t
+        - opcode: mul
+          operands:
+            - type: temp
+              handle: { name: clip_m }
+              components: { selection_mode: mask, value: z }
+            - type: temp
+              handle: { name: clip_m }
+              components: { selection_mode: swizzle, value: yyyy }
+            - type: temp
+              handle: { name: clip_m }
+              components: { selection_mode: swizzle, value: yyyy }
+        - opcode: mul
+          operands:
+            - type: temp
+              handle: { name: clip_m }
+              components: { selection_mode: mask, value: z }
+            - type: temp
+              handle: { name: clip_m }
+              components: { selection_mode: swizzle, value: zzzz }
+            - type: immediate32
+              immediates_f32: [2.0, 2.0, 2.0, 2.0]
+        # w = 1 + 2*t
+        - opcode: mad
+          operands:
+            - type: temp
+              handle: { name: clip_m }
+              components: { selection_mode: mask, value: w }
+            - type: temp
+              handle: { name: clip_m }
+              components: { selection_mode: swizzle, value: yyyy }
+            - type: immediate32
+              immediates_f32: [2.0, 2.0, 2.0, 2.0]
+            - type: immediate32
+              immediates_f32: [1.0, 1.0, 1.0, 1.0]
+        # z = (2*t*t) / (1 + 2*t)
+        - opcode: div
+          operands:
+            - type: temp
+              handle: { name: clip_m }
+              components: { selection_mode: mask, value: z }
+            - type: temp
+              handle: { name: clip_m }
+              components: { selection_mode: swizzle, value: zzzz }
+            - type: temp
+              handle: { name: clip_m }
+              components: { selection_mode: swizzle, value: wwww }
+        # w = max(m, 0.5)
+        - opcode: max
+          operands:
+            - type: temp
+              handle: { name: clip_m }
+              components: { selection_mode: mask, value: w }
+            - type: temp
+              handle: { name: clip_m }
+              components: { selection_mode: swizzle, value: xxxx }
+            - type: immediate32
+              immediates_f32: [0.5, 0.5, 0.5, 0.5]
+        # z = (2*t*t / (1 + 2*t)) / max(m, 0.5)
+        - opcode: div
+          operands:
+            - type: temp
+              handle: { name: clip_m }
+              components: { selection_mode: mask, value: z }
+            - type: temp
+              handle: { name: clip_m }
+              components: { selection_mode: swizzle, value: zzzz }
+            - type: temp
+              handle: { name: clip_m }
+              components: { selection_mode: swizzle, value: wwww }
+        # z = scale = 1 - that
+        - opcode: mad
+          operands:
+            - type: temp
+              handle: { name: clip_m }
+              components: { selection_mode: mask, value: z }
+            - type: temp
+              handle: { name: clip_m }
+              components: { selection_mode: swizzle, value: zzzz }
+            - type: immediate32
+              immediates_f32: [-1.0, -1.0, -1.0, -1.0]
+            - type: immediate32
+              immediates_f32: [1.0, 1.0, 1.0, 1.0]
+        # n = x * scale
+        - opcode: mul
+          operands:
+            - type: temp
+              handle: { name: clip_n }
+              components: { selection_mode: mask, value: xyz }
+            - type: temp
+              handle: { name: clip_x }
+              components: { selection_mode: swizzle, value: xyzx }
+            - type: temp
+              handle: { name: clip_m }
+              components: { selection_mode: swizzle, value: zzzz }
+        # d.x = dot(x, W), d.y = dot(n, W), d.z = max(d.x - d.y, 0)
+        - opcode: dp3
+          operands:
+            - type: temp
+              handle: { name: clip_d }
+              components: { selection_mode: mask, value: x }
+            - type: temp
+              handle: { name: clip_x }
+              components: { selection_mode: swizzle, value: xyzx }
+            - type: immediate32
+              immediates_f32: [0.2126, 0.7152, 0.0722, 0.0]
+        - opcode: dp3
+          operands:
+            - type: temp
+              handle: { name: clip_d }
+              components: { selection_mode: mask, value: y }
+            - type: temp
+              handle: { name: clip_n }
+              components: { selection_mode: swizzle, value: xyzx }
+            - type: immediate32
+              immediates_f32: [0.2126, 0.7152, 0.0722, 0.0]
+        - opcode: mad
+          operands:
+            - type: temp
+              handle: { name: clip_d }
+              components: { selection_mode: mask, value: z }
+            - type: temp
+              handle: { name: clip_d }
+              components: { selection_mode: swizzle, value: yyyy }
+            - type: immediate32
+              immediates_f32: [-1.0, -1.0, -1.0, -1.0]
+            - type: temp
+              handle: { name: clip_d }
+              components: { selection_mode: swizzle, value: xxxx }
+        - opcode: max
+          operands:
+            - type: temp
+              handle: { name: clip_d }
+              components: { selection_mode: mask, value: z }
+            - type: temp
+              handle: { name: clip_d }
+              components: { selection_mode: swizzle, value: zzzz }
+            - type: immediate32
+              immediates_f32: [0.0, 0.0, 0.0, 0.0]
+        # F = (DisplayMode == 1) OR (SDRTonemap > 0)
+        - opcode: ieq
+          operands:
+            - type: temp
+              handle: { name: hdr_flag }
+              components: { selection_mode: mask, value: x }
+            - type: constant_buffer
+              handle: { name: luma_settings, element_index: display_mode_element }
+              components: { selection_mode: select, value: x }
+            - type: immediate32
+              immediates_u32: [1, 1, 1, 1]
+        - opcode: ilt
+          operands:
+            - type: temp
+              handle: { name: sdr_flag }
+              components: { selection_mode: mask, value: x }
+            - type: immediate32
+              immediates_u32: [0, 0, 0, 0]
+            - type: constant_buffer
+              handle: { name: luma_settings, element_index: game_settings_element }
+              components: { selection_mode: select, value: z }
+        - opcode: or
+          operands:
+            - type: temp
+              handle: { name: hdr_flag }
+              components: { selection_mode: mask, value: x }
+            - type: temp
+              handle: { name: hdr_flag }
+              components: { selection_mode: swizzle, value: xxxx }
+            - type: temp
+              handle: { name: sdr_flag }
+              components: { selection_mode: swizzle, value: xxxx }
+        # carry = F ? d : 0
+        - opcode: movc
+          operands:
+            - type: temp
+              handle: { name: carry }
+              components: { selection_mode: mask, value: x }
+            - type: temp
+              handle: { name: hdr_flag }
+              components: { selection_mode: swizzle, value: xxxx }
+            - type: temp
+              handle: { name: clip_d }
+              components: { selection_mode: swizzle, value: zzzz }
+            - type: immediate32
+              immediates_f32: [0.0, 0.0, 0.0, 0.0]
+        # v = min(S, LIM) (the vanilla result, used when not F)
+        - opcode: min
+          operands:
+            - type: temp
+              handle: { name: clip_v }
+              components: { selection_mode: mask, value: xyz }
+            - capture: clip_src
+            - capture: clip_limit
+        # D = F ? n : v
+        - opcode: movc
+          operands:
+            - capture: clip_dest
+            - type: temp
+              handle: { name: hdr_flag }
+              components: { selection_mode: swizzle, value: xxxx }
+            - type: temp
+              handle: { name: clip_n }
+              components: { selection_mode: swizzle, value: xyzx }
+            - type: temp
+              handle: { name: clip_v }
+              components: { selection_mode: swizzle, value: xyzx }
+
+  # ---- Site 2 (both families): replaces the div in the curve's final mad/div pair ----
+  # Matches the same mad + div pair as probe_hue_pair and rewrites only instruction 1 (div).
+  - kind: apply_rule
+    name: hdr_hue_restore_div
+    required: false
+    rewrite_mode: replace_range
+    range_start_offset: 1
+    range_end_offset: 1
+    condition:
+      is: hdr_expand_clamp
+    rule:
+      match:
+        - opcode: mad
+          operands:
+            - type: temp
+              components: { selection_mode: mask, value: xyz }
+            - type: temp
+              components: { selection_mode: swizzle, value: xyzx }
+            - type: temp
+            - type: temp
+        - opcode: div
+          operands:
+            - type: temp
+              capture: hue_dst
+              components: { selection_mode: mask, value: xyz }
+            - type: temp
+              capture: hue_src
+              components: { selection_mode: swizzle, value: xyzx }
+            - type: temp
+              capture: hue_c
+      emit:
+        # g = G = vanilla quotient
+        - opcode: div
+          operands:
+            - type: temp
+              handle: { name: hue_g }
+              components: { selection_mode: mask, value: xyz }
+            - capture: hue_src
+            - capture: hue_c
+        # y.x = Yg = dot(G, W)
+        - opcode: dp3
+          operands:
+            - type: temp
+              handle: { name: hue_y }
+              components: { selection_mode: mask, value: x }
+            - type: temp
+              handle: { name: hue_g }
+              components: { selection_mode: swizzle, value: xyzx }
+            - type: immediate32
+              immediates_f32: [0.2126, 0.7152, 0.0722, 0.0]
+        # y.y = Ynew = Yg + carry
+        - opcode: add
+          operands:
+            - type: temp
+              handle: { name: hue_y }
+              components: { selection_mode: mask, value: y }
+            - type: temp
+              handle: { name: hue_y }
+              components: { selection_mode: swizzle, value: xxxx }
+            - type: temp
+              handle: { name: carry }
+              components: { selection_mode: swizzle, value: xxxx }
+        # k = max(Ynew / max(Yg, 1e-6), 1)
+        - opcode: max
+          operands:
+            - type: temp
+              handle: { name: hue_k }
+              components: { selection_mode: mask, value: x }
+            - type: temp
+              handle: { name: hue_y }
+              components: { selection_mode: swizzle, value: xxxx }
+            - type: immediate32
+              immediates_f32: [0.000001, 0.000001, 0.000001, 0.000001]
+        - opcode: div
+          operands:
+            - type: temp
+              handle: { name: hue_k }
+              components: { selection_mode: mask, value: x }
+            - type: temp
+              handle: { name: hue_y }
+              components: { selection_mode: swizzle, value: yyyy }
+            - type: temp
+              handle: { name: hue_k }
+              components: { selection_mode: swizzle, value: xxxx }
+        - opcode: max
+          operands:
+            - type: temp
+              handle: { name: hue_k }
+              components: { selection_mode: mask, value: x }
+            - type: temp
+              handle: { name: hue_k }
+              components: { selection_mode: swizzle, value: xxxx }
+            - type: immediate32
+              immediates_f32: [1.0, 1.0, 1.0, 1.0]
+        # k.y = log2(k)
+        - opcode: log
+          operands:
+            - type: temp
+              handle: { name: hue_k }
+              components: { selection_mode: mask, value: y }
+            - type: temp
+              handle: { name: hue_k }
+              components: { selection_mode: swizzle, value: xxxx }
+        # k.z = e = 1 - VanillaHueRestore * 0.3333333
+        - opcode: mad
+          operands:
+            - type: temp
+              handle: { name: hue_k }
+              components: { selection_mode: mask, value: z }
+            - type: constant_buffer
+              handle: { name: luma_settings, element_index: game_settings_element }
+              components: { selection_mode: select, value: y }
+            - type: immediate32
+              immediates_f32: [-0.3333333, -0.3333333, -0.3333333, -0.3333333]
+            - type: immediate32
+              immediates_f32: [1.0, 1.0, 1.0, 1.0]
+        # k.y = log2(k) * e, then f = exp2(k.y)
+        - opcode: mul
+          operands:
+            - type: temp
+              handle: { name: hue_k }
+              components: { selection_mode: mask, value: y }
+            - type: temp
+              handle: { name: hue_k }
+              components: { selection_mode: swizzle, value: yyyy }
+            - type: temp
+              handle: { name: hue_k }
+              components: { selection_mode: swizzle, value: zzzz }
+        - opcode: exp
+          operands:
+            - type: temp
+              handle: { name: hue_k }
+              components: { selection_mode: mask, value: y }
+            - type: temp
+              handle: { name: hue_k }
+              components: { selection_mode: swizzle, value: yyyy }
+        # h = (G - Yg)
+        - opcode: mad
+          operands:
+            - type: temp
+              handle: { name: hue_h }
+              components: { selection_mode: mask, value: xyz }
+            - type: temp
+              handle: { name: hue_y }
+              components: { selection_mode: swizzle, value: xxxx }
+            - type: immediate32
+              immediates_f32: [-1.0, -1.0, -1.0, -1.0]
+            - type: temp
+              handle: { name: hue_g }
+              components: { selection_mode: swizzle, value: xyzx }
+        # h = (G - Yg) * f + Ynew = H
+        - opcode: mad
+          operands:
+            - type: temp
+              handle: { name: hue_h }
+              components: { selection_mode: mask, value: xyz }
+            - type: temp
+              handle: { name: hue_h }
+              components: { selection_mode: swizzle, value: xyzx }
+            - type: temp
+              handle: { name: hue_k }
+              components: { selection_mode: swizzle, value: yyyy }
+            - type: temp
+              handle: { name: hue_y }
+              components: { selection_mode: swizzle, value: yyyy }
+        # cm.x = (carry > 0)
+        - opcode: lt
+          operands:
+            - type: temp
+              handle: { name: hue_cm }
+              components: { selection_mode: mask, value: x }
+            - type: immediate32
+              immediates_f32: [0.0, 0.0, 0.0, 0.0]
+            - type: temp
+              handle: { name: carry }
+              components: { selection_mode: swizzle, value: xxxx }
+        # D = (carry > 0) ? H : G
+        - opcode: movc
+          operands:
+            - capture: hue_dst
+            - type: temp
+              handle: { name: hue_cm }
+              components: { selection_mode: swizzle, value: xxxx }
+            - type: temp
+              handle: { name: hue_h }
+              components: { selection_mode: swizzle, value: xyzx }
+            - type: temp
+              handle: { name: hue_g }
+              components: { selection_mode: swizzle, value: xyzx }
+
+  # ---- Levels clip removal (cb1[10], gated on F = DisplayMode == 1 OR SDRTonemap > 0) ----
+  # Uses only hdr_flag and sdr_flag so dest == src stays safe without reading the captured dest.
+  - kind: apply_rule
+    name: remove_tonemap_levels_clip_hdr_cb1
+    required: false
+    match_mode: match_all
+    rewrite_mode: replace
+    condition:
+      is: probe_levels_cb1
+    rule:
+      match:
+        - opcode: mad
+          saturate: true
+          operands:
+            - type: temp
+              capture: levels_dest
+              components: { selection_mode: mask, value: xyz }
+            - type: temp
+              capture: levels_src
+            - type: constant_buffer
+              immediates_u32: [1, 10]
+              capture: levels_a
+              components: { selection_mode: swizzle, value: xxxx }
+            - type: constant_buffer
+              immediates_u32: [1, 10]
+              capture: levels_b
+              components: { selection_mode: swizzle, value: yyyy }
+      emit:
+        - opcode: mad
+          operands:
+            - type: temp
+              handle: { name: hdr_flag }
+              components: { selection_mode: mask, value: xyz }
+            - capture: levels_src
+            - capture: levels_a
+            - capture: levels_b
+        - opcode: max
+          operands:
+            - type: temp
+              handle: { name: hdr_flag }
+              components: { selection_mode: mask, value: xyz }
+            - type: temp
+              handle: { name: hdr_flag }
+              components: { selection_mode: swizzle, value: xyzx }
+            - type: immediate32
+              immediates_u32: [0, 0, 0, 0]
+        - opcode: ieq
+          operands:
+            - type: temp
+              handle: { name: hdr_flag }
+              components: { selection_mode: mask, value: w }
+            - type: constant_buffer
+              handle: { name: luma_settings, element_index: display_mode_element }
+              components: { selection_mode: select, value: x }
+            - type: immediate32
+              immediates_u32: [1]
+        - opcode: ilt
+          operands:
+            - type: temp
+              handle: { name: sdr_flag }
+              components: { selection_mode: mask, value: w }
+            - type: immediate32
+              immediates_u32: [0, 0, 0, 0]
+            - type: constant_buffer
+              handle: { name: luma_settings, element_index: game_settings_element }
+              components: { selection_mode: select, value: z }
+        - opcode: or
+          operands:
+            - type: temp
+              handle: { name: hdr_flag }
+              components: { selection_mode: mask, value: w }
+            - type: temp
+              handle: { name: hdr_flag }
+              components: { selection_mode: swizzle, value: wwww }
+            - type: temp
+              handle: { name: sdr_flag }
+              components: { selection_mode: swizzle, value: wwww }
+        - opcode: movc
+          operands:
+            - type: temp
+              handle: { name: hdr_flag }
+              components: { selection_mode: mask, value: w }
+            - type: temp
+              handle: { name: hdr_flag }
+              components: { selection_mode: swizzle, value: wwww }
+            - type: immediate32
+              immediates_f32: [0.0, 0.0, 0.0, 1.0e+30]
+            - type: immediate32
+              immediates_f32: [0.0, 0.0, 0.0, 1.0]
+        - opcode: min
+          operands:
+            - capture: levels_dest
+            - type: temp
+              handle: { name: hdr_flag }
+              components: { selection_mode: swizzle, value: xyzx }
+            - type: temp
+              handle: { name: hdr_flag }
+              components: { selection_mode: swizzle, value: wwww }
