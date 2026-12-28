@@ -44,7 +44,7 @@ namespace ConstantCapture
    inline uint32_t g_map_discard_frame = 0;
    // Set by the bloom prefilter draw: the draws after it are not scene draws
    inline bool g_bloom_prefilter_seen = false;
-   inline uint32_t g_frame = 0;
+   inline std::atomic<uint32_t> g_frame = 0;
 
    // A constant buffer's CPU copy. "bytes" is its last known contents (ByteWidth long); "staging" is the memory the game writes
    // while it is mapped (a pointer into it is handed to the game, the real mapped pointer is never read).
@@ -95,9 +95,9 @@ namespace ConstantCapture
 
    // The "destroy_resource" event: a destroyed buffer's address can come back for another buffer. Takes only g_destroyed_mutex and makes no
    // D3D call, so it is safe on any thread, including one that holds g_shadows_mutex or g_records_mutex.
-   inline void OnDestroyResource(reshade::api::device* /*device*/, reshade::api::resource resource)
+   inline void OnDestroyResource(reshade::api::device* device, reshade::api::resource resource)
    {
-      if (resource.handle == 0)
+      if (!device || device->get_api() != reshade::api::device_api::d3d11 || resource.handle == 0)
          return;
       {
          const std::lock_guard lock(g_destroyed_mutex);
@@ -106,6 +106,37 @@ namespace ConstantCapture
       }
       g_destroyed_shadows_pending = true;
       g_destroyed_records_pending = true;
+   }
+
+   // Releases all captured state when the D3D11 device is destroyed.
+   inline void OnDestroyDevice()
+   {
+      {
+         const std::lock_guard lock(g_shadows_mutex);
+         g_shadows.clear();
+         g_map_write_only_frame = 0;
+         g_map_discard_frame = 0;
+      }
+      {
+         const std::lock_guard lock(g_records_mutex);
+         g_records.clear();
+         g_previous_records.clear();
+         g_rows.clear();
+         g_previous_rows.clear();
+         g_records_frame = 0;
+         g_prev_found_frame = 0;
+         g_cb_static_bound_frame = 0;
+         for (UINT i = 0; i < kVertexSlots; i++)
+            g_no_shadow_frame[i] = 0;
+      }
+      {
+         const std::lock_guard lock(g_destroyed_mutex);
+         g_destroyed_shadows.clear();
+         g_destroyed_records.clear();
+      }
+      g_destroyed_shadows_pending = false;
+      g_destroyed_records_pending = false;
+      g_bloom_prefilter_seen = false;
    }
 
    // Caller holds g_shadows_mutex. Drops the shadows of destroyed buffers (a mapped one is kept: the game still writes into its staging memory).
@@ -183,9 +214,10 @@ namespace ConstantCapture
    // The "map_buffer_region" event, before the game's Map returns: a write_discard or write_only (NO_OVERWRITE) map of a constant buffer is
    // redirected to a staging copy of the mapped range, seeded from the shadow (so the bytes the game leaves alone keep their value). The
    // real mapped pointer is only written at Unmap, never read. Discard maps are whole rewrites (offset 0); write_only maps can be ranges.
-   inline void OnMapBufferRegion(reshade::api::device* /*device*/, reshade::api::resource resource, uint64_t offset, uint64_t size, reshade::api::map_access access, void** data)
+   // A write_only map on a buffer with no valid shadow is left unredirected so untouched bytes in the real buffer are never overwritten.
+   inline void OnMapBufferRegion(reshade::api::device* device, reshade::api::resource resource, uint64_t offset, uint64_t size, reshade::api::map_access access, void** data)
    {
-      if (!data || !*data)
+      if (!device || device->get_api() != reshade::api::device_api::d3d11 || !data || !*data)
          return;
       const bool discard = access == reshade::api::map_access::write_discard;
       const bool write_only = access == reshade::api::map_access::write_only;
@@ -210,7 +242,11 @@ namespace ConstantCapture
       if (discard)
          g_map_discard_frame++;
       else
+      {
          g_map_write_only_frame++;
+         if (!shadow.valid)
+            return; // Contents unknown: redirecting to zeroed staging would clobber untouched bytes at Unmap
+      }
       // Discard maps are whole rewrites; write_only maps cover "size" bytes from "offset" (0 or the rest of the buffer if unknown)
       const uint64_t remaining = uint64_t(byte_width) - offset;
       const uint64_t length = discard || size == 0 ? (discard ? byte_width : remaining) : (std::min)(size, remaining);
@@ -222,8 +258,10 @@ namespace ConstantCapture
    }
 
    // The "unmap_buffer_region" event, before the game's Unmap: the staging copy goes to the real mapping and to the shadow.
-   inline void OnUnmapBufferRegion(reshade::api::device* /*device*/, reshade::api::resource resource)
+   inline void OnUnmapBufferRegion(reshade::api::device* device, reshade::api::resource resource)
    {
+      if (!device || device->get_api() != reshade::api::device_api::d3d11)
+         return;
       const std::lock_guard lock(g_shadows_mutex);
       DrainDestroyedShadows();
       const auto it = g_shadows.find(resource.handle);
@@ -234,14 +272,14 @@ namespace ConstantCapture
       std::memcpy(shadow.bytes.data() + shadow.mapped_offset, shadow.staging.data(), shadow.mapped_length);
       if (shadow.mapped_offset == 0 && shadow.mapped_length == shadow.bytes.size())
          shadow.valid = true; // A whole rewrite: the shadow is the game's view of the buffer
-      shadow.last_written = g_frame;
+      shadow.last_written = g_frame.load(std::memory_order_relaxed);
    }
 
    // The "update_buffer_region" event (before an UpdateSubresource runs): the shadow takes the written range.
    // A partial update of a buffer with no known contents leaves it invalid.
-   inline bool OnUpdateBufferRegion(reshade::api::device* /*device*/, const void* data, reshade::api::resource resource, uint64_t offset, uint64_t size)
+   inline bool OnUpdateBufferRegion(reshade::api::device* device, const void* data, reshade::api::resource resource, uint64_t offset, uint64_t size)
    {
-      if (!data)
+      if (!device || device->get_api() != reshade::api::device_api::d3d11 || !data)
          return false;
       uint32_t byte_width = 0;
       if (!AsConstantBuffer(resource.handle, byte_width))
@@ -259,7 +297,7 @@ namespace ConstantCapture
       const uint64_t copy_size = (std::min)(size, uint64_t(byte_width) - offset);
       std::memcpy(shadow.bytes.data() + offset, data, size_t(copy_size));
       shadow.valid = shadow.valid || (offset == 0 && copy_size == byte_width);
-      shadow.last_written = g_frame;
+      shadow.last_written = g_frame.load(std::memory_order_relaxed);
       return false; // Not canceled: the update still runs
    }
 
@@ -352,7 +390,7 @@ namespace ConstantCapture
                continue;
             const auto shadow_it = g_shadows.find(slot.buffer);
             if (shadow_it != g_shadows.end())
-               shadow_it->second.last_used = g_frame;
+               shadow_it->second.last_used = g_frame.load(std::memory_order_relaxed);
             if (shadow_it == g_shadows.end() || !shadow_it->second.valid)
             {
                if (declared[i])
@@ -489,20 +527,26 @@ namespace ConstantCapture
    // Once per frame ("OnPresent()"): this frame's records become the previous ones, shadows not written for a while are dropped.
    inline void OnPresent()
    {
-      uint32_t shadows_with_data = 0;
+      const uint32_t frame = g_frame.load(std::memory_order_relaxed);
       {
          const std::lock_guard lock(g_shadows_mutex);
          DrainDestroyedShadows();
+         uint32_t shadows_with_data = 0;
          for (auto it = g_shadows.begin(); it != g_shadows.end();)
          {
             if (it->second.valid)
                shadows_with_data++;
             const uint32_t last_active = (std::max)(it->second.last_written, it->second.last_used);
-            if (!it->second.mapped && g_frame - last_active > kShadowPruneFrames)
+            if (!it->second.mapped && frame - last_active > kShadowPruneFrames)
                it = g_shadows.erase(it);
             else
                ++it;
          }
+         g_cb_shadows_last_frame = shadows_with_data;
+         g_map_write_only_last_frame = g_map_write_only_frame;
+         g_map_write_only_frame = 0;
+         g_map_discard_last_frame = g_map_discard_frame;
+         g_map_discard_frame = 0;
       }
       {
          const std::lock_guard lock(g_records_mutex);
@@ -522,25 +566,20 @@ namespace ConstantCapture
             it->second.clear();
             ++it;
          }
+         g_cb_static_bound_last_frame = g_cb_static_bound_frame;
+         g_cb_static_bound_frame = 0;
+         for (UINT i = 0; i < kVertexSlots; i++)
+         {
+            g_no_shadow_last_frame[i] = g_no_shadow_frame[i];
+            g_no_shadow_frame[i] = 0;
+         }
+         g_records_last_frame = g_records_frame;
+         g_records_frame = 0;
+         g_prev_found_last_frame = g_prev_found_frame;
+         g_prev_found_frame = 0;
       }
 
-      g_cb_shadows_last_frame = shadows_with_data;
-      g_map_write_only_last_frame = g_map_write_only_frame;
-      g_map_write_only_frame = 0;
-      g_map_discard_last_frame = g_map_discard_frame;
-      g_map_discard_frame = 0;
-      g_cb_static_bound_last_frame = g_cb_static_bound_frame;
-      g_cb_static_bound_frame = 0;
-      for (UINT i = 0; i < kVertexSlots; i++)
-      {
-         g_no_shadow_last_frame[i] = g_no_shadow_frame[i];
-         g_no_shadow_frame[i] = 0;
-      }
-      g_records_last_frame = g_records_frame;
-      g_records_frame = 0;
-      g_prev_found_last_frame = g_prev_found_frame;
-      g_prev_found_frame = 0;
       g_bloom_prefilter_seen = false;
-      g_frame++;
+      g_frame.fetch_add(1, std::memory_order_relaxed);
    }
 } // namespace ConstantCapture

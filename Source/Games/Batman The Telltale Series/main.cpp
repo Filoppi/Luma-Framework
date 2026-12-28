@@ -55,6 +55,15 @@ struct RenderScaleStretchBuffer
    bool skip_logged = false;
 };
 
+// Constant row patch buffers (owned by GameDeviceData so they are released before device teardown)
+struct RowPatchBuffers
+{
+   ComPtr<ID3D11Buffer> copy;
+   UINT copy_bytes = 0;
+   ComPtr<ID3D11Buffer> inv_size;
+   UINT width = 0, height = 0;
+};
+
 struct BatmanTheTelltaleSeriesGameDeviceData final : public GameDeviceData
 {
    // The mod's sampler variants (anisotropic filtering, render scale mip bias, see "texture_filtering.h"); released with the device data
@@ -122,6 +131,8 @@ struct BatmanTheTelltaleSeriesGameDeviceData final : public GameDeviceData
    RenderScaleStretchBuffer rs_stretch_linear_depth, rs_stretch_ao, rs_stretch_glow, rs_stretch_depth, rs_stretch_prepass;
    ComPtr<ID3D11Buffer> rs_stretch_constants;
    ComPtr<ID3D11DepthStencilState> rs_stretch_depth_state;
+   RowPatchBuffers rs_light_grid_row_patch;
+   RowPatchBuffers rs_prepass_row_patch;
 
    // The game's glow mask (PS slot 1 of the bloom prefilter draw), forwarded to the bloom composite at PS slot 5 (see "OnDrawOrDispatchBatman()"). Reset in "OnPresent()".
    ComPtr<ID3D11ShaderResourceView> emissive_mask_srv;
@@ -236,24 +247,11 @@ uint32_t g_rs_light_grid_patched_frame = 0, g_rs_light_grid_patched = 0;
 // monitor texture, are rendered before the main scene), so with last frame's count known only the dispatch of that index is patched. Unknown (0): every dispatch is.
 uint32_t g_light_grid_dispatches_frame = 0, g_light_grid_dispatches_last = 0;
 
-// The mod's per thread buffers of a constant row patch (no lock, created outside of any lock, not captured by the handlers)
-struct RowPatchBuffers
-{
-   ID3D11Device* device = nullptr;
-   ComPtr<ID3D11Buffer> copy;
-   UINT copy_bytes = 0;
-   ComPtr<ID3D11Buffer> inv_size;
-   UINT width = 0, height = 0;
-};
-
 // Copies "rows" rows of the bound constant range of "original" (from "first_constant") into "buffers.copy" and writes (1 / render width, 1 / render height) over the 2 floats at byte
 // "byte_in_row" of row "row" (a row of the range). The game's buffer is untouched. False if the copy can't be built.
 bool BuildRowPatchedCopy(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, RowPatchBuffers& buffers, ID3D11Buffer* original, UINT first_constant, UINT rows, UINT row, UINT byte_in_row, UINT render_width, UINT render_height)
 {
    const UINT copy_bytes = rows * 16;
-   if (buffers.device != native_device)
-      buffers = {};
-   buffers.device = native_device;
    if (!buffers.copy || buffers.copy_bytes != copy_bytes || !buffers.inv_size || buffers.width != render_width || buffers.height != render_height)
    {
       const BatmanMotionVectors::CreatingOwnObjects creating_own_objects;
@@ -292,10 +290,8 @@ bool BuildRowPatchedCopy(ID3D11Device* native_device, ID3D11DeviceContext* nativ
 }
 
 // Dispatches with the patched constants. Returns false (nothing changed, the caller runs the dispatch as it is) if the bound buffer can't be copied.
-bool DispatchLightGridAtRenderSize(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, UINT render_width, UINT render_height, std::function<void()>& original_draw_dispatch_func)
+bool DispatchLightGridAtRenderSize(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, RowPatchBuffers& buffers, UINT render_width, UINT render_height, std::function<void()>& original_draw_dispatch_func)
 {
-   thread_local RowPatchBuffers buffers;
-
    ComPtr<ID3D11DeviceContext1> context1;
    if (FAILED(native_device_context->QueryInterface(IID_PPV_ARGS(context1.put()))) || !context1)
       return false;
@@ -368,10 +364,9 @@ bool ReadsOnlyStaticTextures(ID3D11DeviceContext* native_device_context)
 class PrepassConstantsScope
 {
 public:
-   PrepassConstantsScope(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, UINT render_width, UINT render_height)
+   PrepassConstantsScope(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, RowPatchBuffers& buffers, UINT render_width, UINT render_height)
        : context(native_device_context)
    {
-      thread_local RowPatchBuffers buffers;
       if (FAILED(native_device_context->QueryInterface(IID_PPV_ARGS(context1.put()))) || !context1)
          return;
       context1->PSGetConstantBuffers1(0, 1, original.put(), &first_constant, &num_constants);
@@ -471,6 +466,8 @@ bool IsAdapterOutputInHDR(ID3D11Device* native_device)
 void OnInitPipelineMotionVectors(reshade::api::device* device, reshade::api::pipeline_layout layout, uint32_t subobject_count, const reshade::api::pipeline_subobject* subobjects, reshade::api::pipeline pipeline)
 {
    (void)layout;
+   if (!device || device->get_api() != reshade::api::device_api::d3d11)
+      return;
    DeviceData* device_data = device->get_private_data<DeviceData>();
    if (!device_data || !device_data->game)
       return;
@@ -481,6 +478,8 @@ void OnInitPipelineMotionVectors(reshade::api::device* device, reshade::api::pip
 
 void OnDestroyPipelineMotionVectors(reshade::api::device* device, reshade::api::pipeline pipeline)
 {
+   if (!device || device->get_api() != reshade::api::device_api::d3d11)
+      return;
    DeviceData* device_data = device->get_private_data<DeviceData>();
    if (!device_data || !device_data->game)
       return;
@@ -639,6 +638,12 @@ public:
    void OnCreateDevice(ID3D11Device* native_device, DeviceData& device_data) override
    {
       device_data.game = new BatmanTheTelltaleSeriesGameDeviceData;
+   }
+
+   void OnDestroyDeviceData(DeviceData& device_data) override
+   {
+      ConstantCapture::OnDestroyDevice();
+      Game::OnDestroyDeviceData(device_data);
    }
 
    // Before the game creates its swapchain: pick its format (the first device decides, the swapchain can't change format later)
@@ -1294,7 +1299,7 @@ public:
          native_device_context->Draw(4, 0);
       }
 
-      draw_state_stack.Restore(native_device_context, device_data.uav_max_count);
+      draw_state_stack.Restore(native_device_context);
    }
 
    // DLSS in place of the game's anti-aliasing, at the first bloom prefilter draw (0x82CC606A) of a frame, before it runs. The input is the scene the prefilter reads (its t0:
@@ -1422,8 +1427,8 @@ public:
       ID3D11ComputeShader* const fill_shader = fill_shader_it != device_data.native_compute_shaders.end() ? fill_shader_it->second.get() : nullptr;
       if (!BatmanMotionVectors::Fill(native_device, native_device_context, game_device_data.batman_mv, depth_texture.get(), fill_shader, render_width, render_height))
       {
-         draw_state_stack.Restore(native_device_context, device_data.uav_max_count);
-         compute_state_stack.Restore(native_device_context, device_data.uav_max_count);
+         draw_state_stack.Restore(native_device_context);
+         compute_state_stack.Restore(native_device_context);
          BatmanMotionVectors::LogOnce(reshade::log::level::warning, "Batman: DLSS skipped, motion vectors fill refused");
          return fail("motion vectors fill refused");
       }
@@ -1468,8 +1473,8 @@ public:
 
       const bool dlss_succeeded = sr_implementation->Draw(sr_instance_data, native_device_context, draw_data);
 
-      draw_state_stack.Restore(native_device_context, device_data.uav_max_count);
-      compute_state_stack.Restore(native_device_context, device_data.uav_max_count);
+      draw_state_stack.Restore(native_device_context);
+      compute_state_stack.Restore(native_device_context);
 
       if (!dlss_succeeded)
       {
@@ -1543,7 +1548,7 @@ public:
                // Only the main view's grid (the last one of the frame, by last frame's count) runs at the render size
                const uint32_t grid_index = g_light_grid_dispatches_frame++;
                const bool main_view_grid = g_light_grid_dispatches_last == 0 || grid_index + 1 == g_light_grid_dispatches_last;
-               if (render_scale_pre_upscaler && main_view_grid && DispatchLightGridAtRenderSize(native_device, native_device_context, g_render_width, g_render_height, *original_draw_dispatch_func))
+               if (render_scale_pre_upscaler && main_view_grid && DispatchLightGridAtRenderSize(native_device, native_device_context, game_device_data.rs_light_grid_row_patch, g_render_width, g_render_height, *original_draw_dispatch_func))
                   return DrawOrDispatchOverrideType::Replaced;
                break;
             }
@@ -1639,7 +1644,7 @@ public:
       std::optional<PrepassConstantsScope> prepass_constants;
       if (is_graphics_draw && render_scale_pre_upscaler && main_view_dsv && g_render_width > 0 && g_render_height > 0 && BatmanMotionVectors::IsPrepassFamily(game_device_data.batman_mv, cmd_list_data.pipeline_state_original_pixel_shader.handle))
       {
-         prepass_constants.emplace(native_device, native_device_context, g_render_width, g_render_height);
+         prepass_constants.emplace(native_device, native_device_context, game_device_data.rs_prepass_row_patch, g_render_width, g_render_height);
          if (!prepass_constants->bound)
             BatmanMotionVectors::LogOnce(reshade::log::level::warning, "Batman: render scale, a depth prepass draw couldn't get the render size constants (left unpatched)");
          // Its RT0 is taken back to full size after the upscaler (see "StretchRenderScaleBuffers()")
