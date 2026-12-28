@@ -15,10 +15,14 @@ namespace BatmanEmissiveAuto
    constexpr double reference_boost = 2.0;      // The default Emissive Boost, tuned on the reference display
    constexpr double min_boost = 1.0;
    constexpr double max_boost = 4.0;
+   constexpr double min_rolloff_strength = 0.7; // Above ln(2) ~= 0.693 so CInfinityRollOff stays strictly monotonic
 
    // The display rolloff of "Luma_Batman_DisplayComposition.hlsl" (in paper whites, max channel). Identity below the anchor, asymptotic to the peak above it.
    inline double DisplayRolloff(double x, double peak, double strength)
    {
+      if (peak <= 0.0)
+         return x;
+      strength = (std::max)(strength, min_rolloff_strength);
       const double anchor = (std::min)(1.0, 0.8 * peak);
       const double distance = x - anchor;
       if (distance <= 0.0)
@@ -32,6 +36,9 @@ namespace BatmanEmissiveAuto
    // The input that "DisplayRolloff()" maps to "y" (which must be below the peak), by bisection
    inline double InverseDisplayRolloff(double y, double peak, double strength)
    {
+      if (peak <= 0.0)
+         return y;
+      strength = (std::max)(strength, min_rolloff_strength);
       const double anchor = (std::min)(1.0, 0.8 * peak);
       if (y <= anchor)
          return y;

@@ -32,6 +32,7 @@ float3 BloomTap(float2 uv, float s)
   float3 scene = t0.SampleLevel(s0, uv, 0).xyz;
   float rawMask = t1.SampleLevel(s1, uv, 0).x;
   scene = ApplyEmissiveBoost(scene, rawMask);
+  scene = max(scene, 0.0);
   if (s <= 0.0)
   {
     scene = min(scene, 1.0);
@@ -92,11 +93,11 @@ void main(
 
   // Karis average: each group is weighted by 1 / (1 + luma), so single bright taps cannot dominate.
   float3 lumaW = float3(0.2126, 0.7152, 0.0722);
-  float kInner = 0.5 / (1.0 + dot(gInner, lumaW));
-  float kTL = 0.125 / (1.0 + dot(gTL, lumaW));
-  float kTR = 0.125 / (1.0 + dot(gTR, lumaW));
-  float kBL = 0.125 / (1.0 + dot(gBL, lumaW));
-  float kBR = 0.125 / (1.0 + dot(gBR, lumaW));
+  float kInner = 0.5 / (1.0 + max(dot(gInner, lumaW), 0.0));
+  float kTL = 0.125 / (1.0 + max(dot(gTL, lumaW), 0.0));
+  float kTR = 0.125 / (1.0 + max(dot(gTR, lumaW), 0.0));
+  float kBL = 0.125 / (1.0 + max(dot(gBL, lumaW), 0.0));
+  float kBR = 0.125 / (1.0 + max(dot(gBR, lumaW), 0.0));
   float3 bloom = (gInner * kInner + gTL * kTL + gTR * kTR + gBL * kBL + gBR * kBR)
                / (kInner + kTL + kTR + kBL + kBR);
 

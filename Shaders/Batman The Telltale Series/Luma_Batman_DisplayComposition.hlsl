@@ -19,18 +19,31 @@
 // Rolls the highlights off in BT.2020 (both modes below), in units of the scene paper white: 1 = scene paper white, the peak is "PeakWhiteNits / GamePaperWhiteNits".
 float3 BatmanHighlightsRolloff(float3 colorBT2020, float whiteNits)
 {
-	float peak = LumaSettings.PeakWhiteNits / whiteNits;
-	float anchor = min(1.0, 0.8 * peak);
-	float strength = max(LumaSettings.GameSettings.HighlightsRolloffStrength, 0.6); // Below ~0.65 the curve slightly overshoots the peak (0.6: +1%) and stops being monotonic; 0.5 overshoots by 5%
-	// 1 = per channel (very bright colors desaturate toward white near the peak, like the vanilla per channel curve), 0 = max channel (keeps hue and saturation).
-	if (LumaSettings.GameSettings.HighlightsRolloffMode == 1)
-		return Tonemap::CInfinityRollOff::Apply(colorBT2020, (float3)peak, (float3)anchor, strength);
-	return Tonemap::CInfinityRollOff::MaxChannel(colorBT2020, peak, anchor, strength);
+	float3 result = colorBT2020;
+#if TONEMAP_TYPE >= 1
+	if (LumaSettings.DisplayMode == 1 && LumaSettings.PeakWhiteNits > 0.0 && whiteNits > 0.0)
+	{
+		float peak = LumaSettings.PeakWhiteNits / whiteNits;
+		float anchor = min(1.0, 0.8 * peak);
+		float strength = max(LumaSettings.GameSettings.HighlightsRolloffStrength, 0.7); // >= 0.7 (> ln(2)) keeps CInfinityRollOff strictly monotonic without overshooting peak
+		// 1 = per channel (very bright colors desaturate toward white near the peak, like the vanilla per channel curve), 0 = max channel (keeps hue and saturation).
+		if (LumaSettings.GameSettings.HighlightsRolloffMode == 1)
+			result = Tonemap::CInfinityRollOff::Apply(colorBT2020, (float3)peak, (float3)anchor, strength);
+		else
+			result = Tonemap::CInfinityRollOff::MaxChannel(colorBT2020, peak, anchor, strength);
+	}
+#endif
+	return result;
 }
 // Scene color (linear BT.709, 1 = scene paper white) in, rolled off scene color out
 float3 BatmanSceneRolloff(float3 sceneColor)
 {
-	return BT2020_To_BT709(BatmanHighlightsRolloff(BT709_To_BT2020(sceneColor), GamePaperWhiteNits));
+	float3 result = sceneColor;
+#if TONEMAP_TYPE >= 1
+	if (LumaSettings.DisplayMode == 1)
+		result = BT2020_To_BT709(BatmanHighlightsRolloff(BT709_To_BT2020(sceneColor), GamePaperWhiteNits));
+#endif
+	return result;
 }
 #if BATMAN_HDR10_OUTPUT // The global composition's "sourceTexture" (t0, the swapchain copy) reads the float scene instead
 #define t0 t64
@@ -74,12 +87,14 @@ float4 main(float4 pos : SV_Position) : SV_Target0
 	ApplyDithering(pq, uv, true, 1.0, 10u, LumaSettings.FrameIndex, true);
 	color.rgb = saturate(pq);
 #else // !BATMAN_HDR10_OUTPUT
-	if (LumaSettings.DisplayMode != 1 && LumaSettings.GameSettings.Dithering > 0.0)
+#if TONEMAP_TYPE >= 1
+	if (LumaSettings.DisplayMode == 0 && LumaSettings.GameSettings.Dithering > 0.0)
 	{
 		float3 encoded = linear_to_sRGB_gamma(saturate(color.rgb), GCT_NONE);
 		ApplyDithering(encoded, uv, true, 1.0, 8u, LumaSettings.FrameIndex, true);
 		color.rgb = gamma_sRGB_to_linear(saturate(encoded), GCT_NONE);
 	}
+#endif // TONEMAP_TYPE >= 1
 #endif // BATMAN_HDR10_OUTPUT
 	return color;
 }

@@ -22,6 +22,7 @@ SamplerState linearSampler : register(s0);
 #if DEVELOPMENT
 bool DrawDebugTexture(float3 pos, inout float4 outColor, float gamePaperWhite, float UIPaperWhite)
 {
+	bool drew = false;
 	bool _texture2D = (LumaData.CustomData2 & (1 << 13)) != 0; // "_" as the name is seemengly taken in hlsl
 	bool _texture3D = (LumaData.CustomData2 & (1 << 14)) != 0;
 	bool _texture1D = !_texture2D && !_texture3D; // We don't have a flag for "no texture", we simply unbind all of them
@@ -236,10 +237,10 @@ bool DrawDebugTexture(float3 pos, inout float4 outColor, float gamePaperWhite, f
 		if (validTexel || !backgroundPassthrough)
 		{
 			outColor = color * gamePaperWhite; // Scale by user paper white brightness just to make it more visible
-			return true;
+			drew = true;
 		}
     }
-	return false;
+	return drew;
 }
 #endif
 
@@ -429,8 +430,9 @@ float4 main(float4 pos : SV_Position) : SV_Target0
 		color.rgb = BatmanSceneRolloff(color.rgb);
 #endif
 		color.rgb *= gamePaperWhite;
-		return float4(color.rgb, color.a);
 	}
+	else
+	{
 
 	float postLinearizationScale = 1.0;
 	
@@ -612,6 +614,7 @@ float4 main(float4 pos : SV_Position) : SV_Target0
 		}
 		
 		color.rgb *= gamePaperWhite;
+	}
 	}
 
 #if 0 // Test

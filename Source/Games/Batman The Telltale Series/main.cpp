@@ -626,12 +626,25 @@ public:
       default_luma_global_game_settings.Dithering = cb_luma_global_settings.GameSettings.Dithering = 1.f;
       default_luma_global_game_settings.SDRTonemap = cb_luma_global_settings.GameSettings.SDRTonemap = 0.f;
 
-      // The display composition: Luma's (included unchanged) plus the HDR10 encoding ("Luma_Batman_DisplayComposition.hlsl")
-      // Its HDR10 variant (PQ, reading the mod's float scene) is swapped in once the swapchain is known to be HDR10 (see "OnDrawOrDispatch()"):
-      // the shaders compile at boot, before the display (and so the swapchain format) is known.
+      // The display composition: scRGB and HDR10 variants kept separately so switching back and forth stays reversible
       native_shaders_definitions.erase(CompileTimeStringHash("Display Composition"));
       native_shaders_definitions.emplace(CompileTimeStringHash("Display Composition"), ShaderDefinition{"Luma_Batman_DisplayComposition", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, nullptr, {{"BATMAN_HDR10_OUTPUT", "0"}}});
+      native_shaders_definitions.emplace(CompileTimeStringHash("Batman Display Composition scRGB"), ShaderDefinition{"Luma_Batman_DisplayComposition", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, nullptr, {{"BATMAN_HDR10_OUTPUT", "0"}}});
       native_shaders_definitions.emplace(CompileTimeStringHash("Batman Display Composition HDR10"), ShaderDefinition{"Luma_Batman_DisplayComposition", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, nullptr, {{"BATMAN_HDR10_OUTPUT", "1"}}});
+   }
+
+   // Keeps Core's "Display Composition" slot pointing at the active HDR10 or scRGB variant (survives shader reloads and swapchain recreations)
+   static void SyncDisplayCompositionShader(DeviceData& device_data)
+   {
+      auto& native_pixel_shaders = device_data.native_pixel_shaders;
+      const std::unique_lock lock(s_mutex_shader_objects);
+      const uint32_t desired_key = g_output_hdr10_active ? CompileTimeStringHash("Batman Display Composition HDR10") : CompileTimeStringHash("Batman Display Composition scRGB");
+      const auto desired = native_pixel_shaders.find(desired_key);
+      const auto composition = native_pixel_shaders.find(CompileTimeStringHash("Display Composition"));
+      if (desired != native_pixel_shaders.end() && desired->second && composition != native_pixel_shaders.end() && composition->second.get() != desired->second.get())
+      {
+         composition->second = desired->second;
+      }
    }
 
    // This needs to be overridden with your own "GameDeviceData" sub-class (destruction is automatically handled)
@@ -671,10 +684,6 @@ public:
       Patch::SetOptions(device_data, CompileTimeStringHash(kFXHighlightsHDRRecipe), std::move(fx_options));
 #endif
 
-      static bool swapchain_format_decided = false;
-      if (swapchain_format_decided)
-         return;
-      swapchain_format_decided = true;
       g_output_hdr10_active = IsAdapterOutputInHDR(native_device);
       swapchain_upgrade_type = g_output_hdr10_active ? SwapchainUpgradeType::HDR10 : SwapchainUpgradeType::scRGB;
    }
@@ -685,6 +694,21 @@ public:
       reshade::api::device* const device = swapchain->get_device();
       const reshade::api::resource_desc desc = device->get_resource_desc(swapchain->get_current_back_buffer());
       g_output_hdr10_active = desc.texture.format == reshade::api::format::r10g10b10a2_unorm;
+      if (DeviceData* const device_data = device->get_private_data<DeviceData>())
+         SyncDisplayCompositionShader(*device_data);
+   }
+
+   // Bypass DXP recipe clones when TONEMAP_TYPE == 0 ("Vanilla SDR") so all shader patches match the original game
+   DrawOrDispatchOverrideType OnDrawOrDispatchCustomPipeline(ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, std::function<void()>* original_draw_dispatch_func) override
+   {
+      (void)device_data;
+      (void)original_shader_hashes;
+      (void)original_draw_dispatch_func;
+      if (GetShaderDefineCompiledNumericalValue(tonemap_type_hash) == 0 && Shader::GetShaderOrigin(cmd_list_data, reshade::api::shader_stage::pixel) == Shader::CloneOrigin::Patch)
+      {
+         Shader::UsePipelineVariant(cmd_list_data, native_device_context, reshade::api::shader_stage::pixel, Shader::PipelineVariant::Original);
+      }
+      return DrawOrDispatchOverrideType::None;
    }
 
    // HDR10 output: the swapchain is 10 bit UNORM, which clips at 1 (SDR white), while the game composes its scene on it before the display composition
@@ -957,15 +981,8 @@ public:
          ID3D11ShaderResourceView* const scene_srv = GetGameDeviceData(device_data).hdr10_scene_srv.get();
          native_device_context->PSSetShaderResources(hdr10_scene_slot, 1, &scene_srv);
 
-         // The display composition's HDR10 variant (compiled at boot like the default one, re-applied after shader reloads)
-         auto& native_pixel_shaders = device_data.native_pixel_shaders;
-         const std::unique_lock lock(s_mutex_shader_objects);
-         const auto hdr10_composition = native_pixel_shaders.find(CompileTimeStringHash("Batman Display Composition HDR10"));
-         const auto composition = native_pixel_shaders.find(CompileTimeStringHash("Display Composition"));
-         if (hdr10_composition != native_pixel_shaders.end() && hdr10_composition->second && composition != native_pixel_shaders.end() && composition->second.get() != hdr10_composition->second.get())
-         {
-            composition->second = hdr10_composition->second;
-         }
+         // Keep the display composition shader synchronized after shader reloads
+         SyncDisplayCompositionShader(device_data);
       }
       return result;
    }
@@ -1881,7 +1898,7 @@ public:
       if (!g_emissive_boost_auto)
          return g_emissive_boost_user;
       const double white_nits = double(cb_luma_global_settings.ScenePaperWhite); // Scene white only: UI brightness must not change material boosts
-      const double strength = (std::max)(double(cb_luma_global_settings.GameSettings.HighlightsRolloffStrength), 0.6);
+      const double strength = (std::max)(double(cb_luma_global_settings.GameSettings.HighlightsRolloffStrength), BatmanEmissiveAuto::min_rolloff_strength);
       return BatmanEmissiveAuto::AutoEmissiveBoost(cb_luma_global_settings.ScenePeakWhite, white_nits, strength);
    }
 
@@ -1891,7 +1908,7 @@ public:
       if (!g_sky_boost_auto)
          return g_sky_boost_user;
       const double white_nits = double(cb_luma_global_settings.ScenePaperWhite); // Scene white only: UI brightness must not change material boosts
-      const double strength = (std::max)(double(cb_luma_global_settings.GameSettings.HighlightsRolloffStrength), 0.6);
+      const double strength = (std::max)(double(cb_luma_global_settings.GameSettings.HighlightsRolloffStrength), BatmanEmissiveAuto::min_rolloff_strength);
       return BatmanEmissiveAuto::AutoSkyHighlightBoost(cb_luma_global_settings.ScenePeakWhite, white_nits, strength);
    }
 
@@ -1901,7 +1918,7 @@ public:
       if (!g_fx_boost_auto)
          return g_fx_boost_user;
       const double white_nits = double(cb_luma_global_settings.ScenePaperWhite); // Scene white only: UI brightness must not change material boosts
-      const double strength = (std::max)(double(cb_luma_global_settings.GameSettings.HighlightsRolloffStrength), 0.6);
+      const double strength = (std::max)(double(cb_luma_global_settings.GameSettings.HighlightsRolloffStrength), BatmanEmissiveAuto::min_rolloff_strength);
       return BatmanEmissiveAuto::AutoFXHighlightBoost(cb_luma_global_settings.ScenePeakWhite, white_nits, strength);
    }
 
@@ -2065,13 +2082,29 @@ public:
       g_skin_prev_invalid_frame = 0;
       g_skin_buffers = uint32_t(game_device_data.skinned_previous.size());
 
-      // HDR10 output: the float scene starts the next frame black, as the swapchain would have been cleared (see "OnDrawOrDispatch()")
-      if (game_device_data.hdr10_scene_rtv)
+      // HDR10 output: keep the active display composition variant synced, and clear the float scene only while HDR10 output is active
+      SyncDisplayCompositionShader(device_data);
+      if (g_output_hdr10_active)
       {
-         ComPtr<ID3D11DeviceContext> native_device_context;
-         native_device->GetImmediateContext(native_device_context.put());
-         const FLOAT black[4] = {0.f, 0.f, 0.f, 0.f};
-         native_device_context->ClearRenderTargetView(game_device_data.hdr10_scene_rtv.get(), black);
+         ID3D11RenderTargetView* scene_rtv = nullptr;
+         {
+            const std::lock_guard lock(game_device_data.resources_mutex);
+            scene_rtv = game_device_data.hdr10_scene_rtv.get();
+         }
+         if (scene_rtv)
+         {
+            ComPtr<ID3D11DeviceContext> native_device_context;
+            native_device->GetImmediateContext(native_device_context.put());
+            const FLOAT black[4] = {0.f, 0.f, 0.f, 0.f};
+            native_device_context->ClearRenderTargetView(scene_rtv, black);
+         }
+      }
+      else
+      {
+         const std::lock_guard lock(game_device_data.resources_mutex);
+         game_device_data.hdr10_scene_rtv.reset();
+         game_device_data.hdr10_scene_srv.reset();
+         game_device_data.hdr10_scene_texture.reset();
       }
       device_data.has_drawn_main_post_processing = true;
    }
@@ -2082,7 +2115,7 @@ public:
 
       // ReShade.ini is ready here, so load its values.
       reshade::get_config_value(runtime, NAME, "HighlightsRolloffStrength", cb_luma_global_settings.GameSettings.HighlightsRolloffStrength);
-      cb_luma_global_settings.GameSettings.HighlightsRolloffStrength = std::clamp(cb_luma_global_settings.GameSettings.HighlightsRolloffStrength, 0.6f, 4.f);
+      cb_luma_global_settings.GameSettings.HighlightsRolloffStrength = std::clamp(cb_luma_global_settings.GameSettings.HighlightsRolloffStrength, float(BatmanEmissiveAuto::min_rolloff_strength), 4.f);
       reshade::get_config_value(runtime, NAME, "HighlightsRolloffMode", cb_luma_global_settings.GameSettings.HighlightsRolloffMode);
       if (cb_luma_global_settings.GameSettings.HighlightsRolloffMode > 1) cb_luma_global_settings.GameSettings.HighlightsRolloffMode = 1;
       reshade::get_config_value(runtime, NAME, "VanillaHueRestore", cb_luma_global_settings.GameSettings.VanillaHueRestore);
@@ -2161,13 +2194,13 @@ public:
          "Restores hue (75%) and chroma toward the vanilla SDR tonemap of the same pixel. 1 = vanilla hues, 0 = raw HDR colors. Default: 1.");
       if (DrawResetButton(cb_luma_global_settings.GameSettings.VanillaHueRestore, default_luma_global_game_settings.VanillaHueRestore, "VanillaHueRestore", runtime))
          device_data.cb_luma_global_settings_dirty = true;
-      if (ImGui::SliderFloat("Rolloff Strength##HighlightsRolloffStrength", &cb_luma_global_settings.GameSettings.HighlightsRolloffStrength, 0.6f, 4.f, "%.2f", ImGuiSliderFlags_AlwaysClamp))
+      if (ImGui::SliderFloat("Rolloff Strength##HighlightsRolloffStrength", &cb_luma_global_settings.GameSettings.HighlightsRolloffStrength, float(BatmanEmissiveAuto::min_rolloff_strength), 4.f, "%.2f", ImGuiSliderFlags_AlwaysClamp))
       {
          reshade::set_config_value(runtime, NAME, "HighlightsRolloffStrength", cb_luma_global_settings.GameSettings.HighlightsRolloffStrength);
          device_data.cb_luma_global_settings_dirty = true;
       }
       tooltip("How gently the brightest highlights are eased into your display's peak brightness. Higher is softer, lower keeps more punch near the peak. The curve starts rolling off at the scene paper white (or at 80% of the peak on dim displays, below about 250 nits). Default: 1.",
-         "C-infinity rolloff of the scene in BT.2020, run in the display composition before the UI is composed, in units of the scene paper white (UI brightness does not affect it). Identity below the anchor = min(1, 0.8 x peak / paper white), asymptotic to peak / paper white above it. The value is the curve's compression strength; below about 0.65 it can overshoot the peak. Default: 1.");
+         "C-infinity rolloff of the scene in BT.2020, run in the display composition before the UI is composed, in units of the scene paper white (UI brightness does not affect it). Identity below the anchor = min(1, 0.8 x peak / paper white), asymptotic to peak / paper white above it. The value is the curve's compression strength (minimum 0.7 keeps the curve monotonic). Default: 1.");
       if (DrawResetButton(cb_luma_global_settings.GameSettings.HighlightsRolloffStrength, default_luma_global_game_settings.HighlightsRolloffStrength, "HighlightsRolloffStrength", runtime))
          device_data.cb_luma_global_settings_dirty = true;
       ImGui::EndDisabled();
@@ -2285,8 +2318,8 @@ public:
       DrawResetButton(g_rcas_sharpness, default_rcas_sharpness, "RCASSharpness", runtime);
       ImGui::EndDisabled();
 
-      // SDR Output: HDR output is already dithered
-      begin_section("SDR Output", !hdr, "Off: HDR output is already dithered.");
+      // SDR Output: requires Luma tonemap and SDR output
+      begin_section("SDR Output", luma_tonemap && !hdr, luma_tonemap ? "Off: HDR output is already dithered." : needs_luma_tonemap);
       bool dithering = cb_luma_global_settings.GameSettings.Dithering > 0.f;
       if (ImGui::Checkbox("Dithering##Dithering", &dithering))
       {
