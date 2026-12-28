@@ -1,0 +1,16 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <ClCompile Include="main.cpp" />
+    <ClCompile Include="..\..\Core\unity_build.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="camera_history.h" />
+    <ClInclude Include="engine_cvars.h" />
+    <ClInclude Include="jitter.h" />
+    <ClInclude Include="motion_blur.h" />
+    <ClInclude Include="motion_vectors.h" />
+    <ClInclude Include="mv_warp_test.h" />
+    <ClInclude Include="super_resolution.h" />
+  </ItemGroup>
+</Project>
