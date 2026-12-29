@@ -36,7 +36,9 @@ static float ComputeConservativeSrMipLodBias(float render_scale)
 {
    if (render_scale <= 0.05f || render_scale >= 0.99f)
       return 0.0f;
-   return std::clamp(0.5f * std::log2f(render_scale), -0.5f, 0.0f);
+   const float raw = std::clamp(0.5f * std::log2f(render_scale), -0.5f, 0.0f);
+   // Quantise to 0.05 so the sampler cache sees at most 11 discrete keys (never hits D3D11's 4096 limit).
+   return std::roundf(raw * 20.0f) / 20.0f;
 }
 
 // Adopts a reference we already own (Get* returns +1) without adding another one.
@@ -206,7 +208,70 @@ struct DigimonSTTSGameDeviceData final : public GameDeviceData
 };
 
 // --- Production scene CB collection state -------------------------------------------
-// Globals referenced by the release scene-CB collection path (formerly #if !DEVELOPMENT).
+// Serialises SR upscale state accesses between the render thread (Capture*/RunFinalUpscale)
+// and the present thread (live render-scale rebuilds / backend switches). Never held while
+// calling apply_view_res().
+static std::mutex s_sr_upscale_mutex;
+
+// Releases the transient SR textures that depend on the render size. Size-independent objects
+// (linearize_cs, fallback_mv_cs, composite_params) are kept.
+static void ResetUpscaleTransientState(DigimonSTTSGameDeviceData& game_device_data)
+{
+   auto& state = game_device_data.upscale;
+   state.captured = false;
+   state.scene_w = 0;
+   state.scene_h = 0;
+   state.mv_copy.reset();
+   state.depth_copy.reset();
+   state.mv_copy_uav.reset();
+   state.mv_copy_uav_owner = nullptr;
+   state.depth_copy_uav.reset();
+   state.depth_copy_uav_owner = nullptr;
+   state.fallback_depth_raw.reset();
+   state.fallback_depth_srv.reset();
+   state.fallback_depth_srv_owner = nullptr;
+   state.fallback_w = 0;
+   state.fallback_h = 0;
+   state.fallback_depth_ready = false;
+   state.fallback_cam_prev_ready = false;
+   state.upscale_out.reset();
+   state.upscale_srv.reset();
+   state.upscale_srv_owner = nullptr;
+   state.linear_in.reset();
+   state.linear_in_uav.reset();
+   state.linear_in_uav_owner = nullptr;
+   state.logged = false;
+}
+
+// Wait for the GPU to finish all queued work on the immediate context, with a hard 200 ms cap
+// so a stuck GPU can never freeze the present thread.
+static void DrainGpuImmediateContext(ID3D11Device* native_device)
+{
+   if (native_device == nullptr)
+      return;
+   com_ptr<ID3D11DeviceContext> imm_ctx;
+   native_device->GetImmediateContext(&imm_ctx);
+   if (imm_ctx.get() == nullptr)
+      return;
+   imm_ctx->Flush();
+   D3D11_QUERY_DESC qd = {};
+   qd.Query = D3D11_QUERY_EVENT;
+   com_ptr<ID3D11Query> event_query;
+   if (FAILED(native_device->CreateQuery(&qd, &event_query)) || event_query.get() == nullptr)
+      return;
+   imm_ctx->End(event_query.get());
+   const DWORD start = GetTickCount();
+   BOOL done = FALSE;
+   while (GetTickCount() - start < 200)
+   {
+      if (imm_ctx->GetData(event_query.get(), &done, sizeof(done), 0) == S_OK && done)
+         break;
+      SwitchToThread();
+   }
+   if (!done)
+      imm_ctx->Flush();
+}
+
 static volatile LONG g_patch_draw_index = 0;
 static volatile LONG g_sweep_sole = 0;
 static volatile LONG g_force_sweep_map = 0;
@@ -427,6 +492,7 @@ public:
       if (ReadIniFloat("RenderScale", float_value) && float_value > 0.05f && float_value <= 1.0f)
       {
          s_view_scale = float_value;
+         s_pending_scale = float_value;
          s_applied_scale = float_value;
       }
 
@@ -476,8 +542,8 @@ public:
    {
       // RC-M2: seed the sampler mip LOD bias for the current render scale;
       // OnPresent keeps it in sync afterwards.
-      const bool sr_active = (device_data.sr_type != SR::Type::None) && (s_view_scale > 0.05f) && (s_view_scale < 0.99f);
-      device_data.texture_mip_lod_bias_offset = sr_active ? ComputeConservativeSrMipLodBias(s_view_scale) : 0.0f;
+      const bool sr_active = (device_data.sr_type != SR::Type::None) && (s_applied_scale > 0.05f) && (s_applied_scale < 0.99f);
+      device_data.texture_mip_lod_bias_offset = sr_active ? ComputeConservativeSrMipLodBias(s_applied_scale) : 0.0f;
    }
 
    void OnInitSwapchain(reshade::api::swapchain* swapchain) override
@@ -677,6 +743,12 @@ public:
                              CommandListData& cmd_list_data, DeviceData& device_data,
                              bool& updated_cbuffers, std::function<void()>* original_draw_dispatch_func)
    {
+      if (InterlockedCompareExchange(&s_sr_cooldown_frames, 0, 0) > 0)
+         return false; // graph just rebuilt: let the engine draw untouched first
+      std::lock_guard<std::mutex> sr_lock(s_sr_upscale_mutex);
+      if (InterlockedCompareExchange(&s_sr_cooldown_frames, 0, 0) > 0)
+         return false;
+
       com_ptr<ID3D11RenderTargetView> rtvs[3];
       native_device_context->OMGetRenderTargets(3, &rtvs[0], nullptr);
 
@@ -819,6 +891,11 @@ public:
    static void CaptureFallbackDepthAndCamera(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context,
                                              DigimonSTTSGameDeviceData& game_device_data, bool want_cam_ref)
    {
+      if (InterlockedCompareExchange(&s_sr_cooldown_frames, 0, 0) > 0)
+         return;
+      std::lock_guard<std::mutex> sr_lock(s_sr_upscale_mutex);
+      if (InterlockedCompareExchange(&s_sr_cooldown_frames, 0, 0) > 0)
+         return;
       auto& state = game_device_data.upscale;
       ID3D11ShaderResourceView* raw_srv = nullptr;
       native_device_context->PSGetShaderResources(0, 1, &raw_srv);
@@ -1106,75 +1183,36 @@ public:
       return true;
    }
 
-   // corrupted heap object (fault at addon+0x53FFB, inside Luma's shader registry
-   // vector, one frame after a save load). Tear the instance down and create a new
-   // one for the new sizes; the upscale state is re-captured on the next frame.
-   void RecreateSrInstance(ID3D11Device* native_device, DeviceData& device_data, DigimonSTTSGameDeviceData& game_device_data)
-   {
-      auto& state = game_device_data.upscale;
-      state.captured = false;
-      state.scene_w = 0;
-      state.scene_h = 0;
-      state.mv_copy.reset();
-      state.depth_copy.reset();
-      state.mv_copy_uav.reset();
-      state.mv_copy_uav_owner = nullptr;
-      state.depth_copy_uav.reset();
-      state.depth_copy_uav_owner = nullptr;
-      state.fallback_depth_raw.reset();
-      state.fallback_depth_srv.reset();
-      state.fallback_depth_srv_owner = nullptr;
-      state.fallback_w = 0;
-      state.fallback_h = 0;
-      state.fallback_depth_ready = false;
-      state.fallback_cam_prev_ready = false;
-      state.upscale_out.reset();
-      state.upscale_srv.reset();
-      state.upscale_srv_owner = nullptr;
-      // Drop the pre-linearized input with the rest of the upscale state.
-      state.linear_in.reset();
-      state.linear_in_uav.reset();
-      state.linear_in_uav_owner = nullptr;
-      state.logged = false;
-
-      auto impl_it = sr_implementations.find(device_data.sr_type);
-      SR::InstanceData* instance_data = device_data.GetSRInstanceData();
-      if (impl_it == sr_implementations.end() || impl_it->second == nullptr || instance_data == nullptr)
-         return;
-      com_ptr<IDXGIDevice> dxgi_device;
-      com_ptr<IDXGIAdapter> adapter;
-      if (SUCCEEDED(native_device->QueryInterface(&dxgi_device)) && dxgi_device.get() != nullptr)
-         dxgi_device->GetAdapter(&adapter);
-      impl_it->second->Deinit(instance_data, native_device);
-      instance_data = nullptr;
-      impl_it->second->Init(instance_data, native_device, adapter.get());
-      device_data.sr_implementations_instances[device_data.sr_type] = instance_data;
-      char recreate_buffer[160];
-      sprintf_s(recreate_buffer, "SR: SR backend re-created for %ux%u (supported=%d)",
-         (unsigned)g_graph_width, (unsigned)g_graph_height,
-         (instance_data != nullptr && instance_data->is_supported) ? 1 : 0);
-      reshade::log::message(reshade::log::level::info, recreate_buffer);
-   }
+   // NOTE: the old RecreateSrInstance() called DLSS Deinit (NGX Shutdown1) + Init on every
+   // render-scale change, which permanently leaked ~319 MiB VRAM per back-and-forth. The
+   // feature/context is now rebuilt by core's UpdateSettings() (which releases the old feature
+   // first) on the first frame after the cooldown, so no backend teardown is needed here.
 
    bool RunFinalUpscale(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context,
                         DeviceData& device_data, DigimonSTTSGameDeviceData& game_device_data,
                         std::function<void()>* original_draw_dispatch_func)
    {
-      auto& state = game_device_data.upscale;
       InterlockedIncrement(&g_up_calls);
       if (!g_enable_sr || device_data.sr_type == SR::Type::None || original_draw_dispatch_func == nullptr)
          return false;
-      if (!state.captured && state.fallback_depth_ready && s_sr_cooldown_frames <= 0)
+      if (InterlockedCompareExchange(&s_sr_cooldown_frames, 0, 0) > 0)
+      {
+         InterlockedIncrement(&g_up_cooldown);
+         return false; // graph was just rebuilt in place; let the engine settle first
+      }
+      std::lock_guard<std::mutex> sr_lock(s_sr_upscale_mutex);
+      if (InterlockedCompareExchange(&s_sr_cooldown_frames, 0, 0) > 0)
+      {
+         InterlockedIncrement(&g_up_cooldown);
+         return false;
+      }
+      auto& state = game_device_data.upscale;
+      if (!state.captured && state.fallback_depth_ready)
          SynthesizeFallbackUpscaleInputs(native_device, native_device_context, game_device_data);
       if (!state.captured)
       {
          InterlockedIncrement(&g_up_no_capture);
          return false;
-      }
-      if (s_sr_cooldown_frames > 0)
-      {
-         InterlockedIncrement(&g_up_cooldown);
-         return false; // graph was just rebuilt in place; let the engine settle first
       }
 
       com_ptr<ID3D11RenderTargetView> rtv;
@@ -1217,6 +1255,32 @@ public:
       if (source_resource.get() == nullptr)
          return false;
 
+      // Transition frames can have a source texture whose size does not match the captured scene
+      // size; never feed such a mismatch to DLSS/FSR3 (it would read out of bounds).
+      UINT source_tex_w = 0;
+      UINT source_tex_h = 0;
+      {
+         com_ptr<ID3D11Texture2D> source_tex;
+         if (SUCCEEDED(source_resource->QueryInterface(&source_tex)) && source_tex.get() != nullptr)
+         {
+            D3D11_TEXTURE2D_DESC source_tex_desc = {};
+            source_tex->GetDesc(&source_tex_desc);
+            source_tex_w = source_tex_desc.Width;
+            source_tex_h = source_tex_desc.Height;
+         }
+      }
+
+      // Reject inconsistent transition frames before the linearize pass so a mismatched source
+      // never triggers EnsureTexture(linear_in) reallocation or a compute dispatch.
+      const UINT out_w = out_desc.Width;
+      const UINT out_h = out_desc.Height;
+      if (state.scene_w < 64 || state.scene_h < 64 || out_w < 64 || out_h < 64 ||
+          state.scene_w > out_w || state.scene_h > out_h ||
+          source_tex_w != state.scene_w || source_tex_h != state.scene_h)
+      {
+         InterlockedIncrement(&g_up_size);
+         return false; // inconsistent transition frame: fall back to the original composite
+      }
 
       // Linearize the gamma 2.2 composite source into an R16G16B16A16_FLOAT texture with a
       // tiny lazily compiled compute shader so DLSS consumes linear HDR input. The composite
@@ -1323,8 +1387,6 @@ public:
          }
       }
 
-      const UINT out_w = out_desc.Width;
-      const UINT out_h = out_desc.Height;
       if (!EnsureTexture(native_device, state.upscale_out, DXGI_FORMAT_R16G16B16A16_FLOAT, out_w, out_h,
                          D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS))
          return false;
@@ -1340,6 +1402,10 @@ public:
             return false;
          state.upscale_srv_owner = state.upscale_out.get();
       }
+
+      if (state.mv_copy.get() == nullptr || state.depth_copy.get() == nullptr ||
+          state.upscale_out.get() == nullptr)
+         return false;
 
       auto sr_it = sr_implementations.find(device_data.sr_type);
       if (sr_it == sr_implementations.end() || sr_it->second.get() == nullptr)
@@ -1989,19 +2055,44 @@ public:
       // RC-M2: keep the sampler mip LOD bias in sync with the active render scale (steady state:
       // one float compare; switching SR off or changing the render scale resets/adapts).
       {
-         const bool sr_active = (device_data.sr_type != SR::Type::None) && (s_view_scale > 0.05f) && (s_view_scale < 0.99f);
-         const float target_lod_bias = sr_active ? ComputeConservativeSrMipLodBias(s_view_scale) : 0.0f;
+         const bool sr_active = (device_data.sr_type != SR::Type::None) && (s_applied_scale > 0.05f) && (s_applied_scale < 0.99f);
+         const float target_lod_bias = sr_active ? ComputeConservativeSrMipLodBias(s_applied_scale) : 0.0f;
          if (std::fabs(device_data.texture_mip_lod_bias_offset - target_lod_bias) > 1e-4f)
             device_data.texture_mip_lod_bias_offset = target_lod_bias;
       }
+      auto& game_device_data = GetGameDeviceData(device_data);
       // Frame boundary: the only safe place to tear down and rebuild engine resources.
-      ApplyPendingViewScale();
+      float target_scale = 0.0f;
+      uint32_t target_src_w = 0, target_src_h = 0, target_flag = 0;
+      if (ShouldApplyPendingViewScale(target_scale, target_src_w, target_src_h, target_flag))
+      {
+         // Step A: stop the render thread from entering SR immediately.
+         InterlockedExchange(&s_sr_cooldown_frames, 8);
+         // Step B: wait for any in-flight capture/upscale on the render thread to exit, then
+         // drop the transient size-dependent textures while holding the mutex.
+         {
+            std::lock_guard<std::mutex> sr_lock(s_sr_upscale_mutex);
+            ResetUpscaleTransientState(game_device_data);
+         }
+         // Step C: drain the GPU so apply_view_res() cannot tear down RTs still in use.
+         DrainGpuImmediateContext(native_device);
+         // Step D: rebuild the engine view without holding any SR lock.
+         CommitPendingViewScale(target_scale, target_src_w, target_src_h, target_flag);
+         // Step E: clear stale engine RT selections that referenced the destroyed targets.
+         ResetP42Selection();
+         ResetScenePlan();
+         // Step F: no DLSS/FSR Deinit+Init here; UpdateSettings() rebuilds the feature safely.
+         char reset_buffer[192];
+         sprintf_s(reset_buffer,
+            "SR: SR transient state reset for %ux%u (feature will rebind cleanly on next active frame)",
+            (unsigned)g_graph_width, (unsigned)g_graph_height);
+         reshade::log::message(reshade::log::level::info, reset_buffer);
+      }
       // 86: only skip sub-pixel jitter when SR is disabled or unavailable; 1.0x DLAA still needs jitter.
       InterlockedExchange(&g_sr_bypass,
          (!g_enable_sr || device_data.sr_type == SR::Type::None) ? 1 : 0);
       if (s_sr_cooldown_frames > 0)
          InterlockedDecrement(&s_sr_cooldown_frames);
-      auto& game_device_data = GetGameDeviceData(device_data);
 
       // A panel switch between DLSS and FSR keeps our upscale state (a full size
       // output texture plus a captured MV/depth pair) from the previous backend.
@@ -2012,27 +2103,13 @@ public:
          {
             if (s_last_sr_type != -1)
             {
-               auto& st = game_device_data.upscale;
-               st.captured = false;
-               st.scene_w = 0;
-               st.scene_h = 0;
-               st.mv_copy.reset();
-               st.depth_copy.reset();
-               st.mv_copy_uav.reset();
-               st.mv_copy_uav_owner = nullptr;
-               st.depth_copy_uav.reset();
-               st.depth_copy_uav_owner = nullptr;
-               st.fallback_depth_raw.reset();
-               st.fallback_depth_srv.reset();
-               st.fallback_depth_srv_owner = nullptr;
-               st.fallback_w = 0;
-               st.fallback_h = 0;
-               st.fallback_depth_ready = false;
-               st.fallback_cam_prev_ready = false;
-               st.upscale_out.reset();
-               st.upscale_srv.reset();
-               st.upscale_srv_owner = nullptr;
-               st.logged = false;
+               InterlockedExchange(&s_sr_cooldown_frames, 6);
+               {
+                  std::lock_guard<std::mutex> sr_lock(s_sr_upscale_mutex);
+                  ResetUpscaleTransientState(game_device_data);
+               }
+               DrainGpuImmediateContext(native_device);
+               InterlockedExchange(&s_sr_reset_pending, 1);
                char switch_buffer[160];
                sprintf_s(switch_buffer, "SR: backend switched %d -> %d at runtime",
                   s_last_sr_type, (int)device_data.sr_type);
@@ -2040,12 +2117,6 @@ public:
             }
             s_last_sr_type = (int)device_data.sr_type;
          }
-      }
-      if (InterlockedExchange(&s_sr_recreate_pending, 0) != 0)
-      {
-#if ENABLE_SR
-         RecreateSrInstance(native_device, device_data, game_device_data);
-#endif
       }
 
       // Frame boundary: the binding table is rebuilt every frame, so the draw counter restarts here.
@@ -2155,6 +2226,7 @@ public:
           float_value > 0.05f && float_value <= 1.0f)
       {
          s_view_scale = float_value;
+         s_pending_scale = float_value;
          s_applied_scale = float_value;
       }
       if (reshade::get_config_value(runtime, s_sr_config_section, "JitterMode", int_value) &&
@@ -2196,11 +2268,12 @@ public:
 
       // ---- upscale quality (render scale) ----
       static float s_scale_slider = -1.0f;
-      if (s_scale_slider < 0.0f)
-         s_scale_slider = s_view_scale;
+      if (s_scale_slider < 0.0f || InterlockedCompareExchange(&s_slider_active, 0, 0) == 0)
+         s_scale_slider = s_pending_scale;
       ImGui::Text("Upscale quality");
       if (ImGui::SliderFloat("##sr_render_scale", &s_scale_slider, 0.5f, 1.0f, "%.3f"))
          RequestViewScaleChange(s_scale_slider);
+      SetViewScaleSliderActive(ImGui::IsItemActive());
       ImGui::Text("  render %ux%u -> output %ux%u  (%.2fx)", (unsigned)g_graph_width,
          (unsigned)g_graph_height, (unsigned)device_data.output_resolution.x,
          (unsigned)device_data.output_resolution.y,
